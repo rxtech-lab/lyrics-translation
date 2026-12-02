@@ -1,6 +1,6 @@
 # Lyric Studio
 
-Native SwiftUI document app for macOS 26+, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../rxlab/RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
+Native SwiftUI document app for Apple Silicon Macs running macOS 26 or later, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../rxlab/RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
 
 1. Add original lyrics in the Original sheet.
 2. Set the target language and each specialist's client/model in Agents. Model pickers load through RxAgentSDK, with a Provider default option. Codex and Claude use availableModels() (including SDK-managed cache/fallback behavior). ACP uses SDK process/JSON-RPC APIs for initialize + session/new discovery, supporting grouped configOptions and legacy availableModels, with a 30-second timeout and process cleanup; no prompt is sent. Reload models retries discovery. Install and authenticate Codex/Claude Code separately; ACP accepts an absolute executable path and newline-separated arguments.

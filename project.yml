@@ -1,6 +1,7 @@
 name: LyricStudio
 settings:
   base:
+    ARCHS: arm64
     DEVELOPMENT_TEAM: T7GYB573Y6
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: Apple Development

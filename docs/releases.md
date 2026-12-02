@@ -3,9 +3,9 @@
 The Git remote is `https://github.com/rxtech-lab/lyrics-translation.git`.
 
 - **Create Release** previews the next version on pushes to `main`. Manually dispatch it on `main` to have semantic-release analyze commits since the last release, select the version, generate release notes, and create a `vX.Y.Z` tag and publish the GitHub release immediately. No version input is needed. It explicitly dispatches macOS Release at the new tag (GitHub's built-in token cannot trigger another push workflow). Other branches cannot publish through this workflow.
-- **macOS Release** also runs for independently pushed `v*` tags. Only stable semantic versions are accepted. It archives a universal Mac app, signs Sparkle helpers, notarizes/staples the app and DMG, validates the Ed25519 feed signature, uploads the DMG to the GitHub release, and deploys the update site.
+- **macOS Release** also runs for independently pushed `v*` tags. Only stable semantic versions are accepted. It archives an Apple Silicon app, signs Sparkle helpers, notarizes/staples the app and DMG, verifies the appcast signature and Apple Silicon requirement, uploads the DMG to the GitHub release, and deploys the update site.
 
-XcodeGen (`project.yml`) is the source of truth for the Xcode project. Use `xcodegen generate --spec project.yml` after changes. Sparkle is filtered to macOS. Debug/local builds without a public key do not start the updater.
+XcodeGen (`project.yml`) is the source of truth for the Xcode project. Use `xcodegen generate --spec project.yml` after changes. The project builds for `arm64`, the macOS architecture provided by MotionSwift. Sparkle is filtered to macOS. Debug/local builds without a public key do not start the updater.
 
 ## Commit-driven versions
 

@@ -24,11 +24,12 @@ def validate(feed_path, archive_path, plist_path, download_prefix):
     assert item.findtext(ns + "version") == app["CFBundleVersion"] == os.environ["BUILD_NUMBER"], "Wrong build number"
     assert item.findtext(ns + "shortVersionString") == app["CFBundleShortVersionString"] == os.environ["VERSION"].removeprefix("v"), "Wrong marketing version"
     assert item.findtext(ns + "minimumSystemVersion") == "26.0", "Wrong minimum macOS version"
+    assert item.findtext(ns + "hardwareRequirements") == "arm64", "Missing Apple Silicon requirement"
     assert app["SUFeedURL"] == "https://update.lyrics.rxlab.app/appcast.xml", "Wrong feed URL"
     assert item.findtext(ns + "releaseNotesLink") == "https://update.lyrics.rxlab.app/LyricStudio.html", "Wrong release notes URL"
     key = Ed25519PublicKey.from_public_bytes(base64.b64decode(app["SUPublicEDKey"], validate=True))
     key.verify(base64.b64decode(enclosure.get(ns + "edSignature", ""), validate=True), archive.read_bytes())
-    print("Verified appcast URLs, versions, minimum OS, length and EdDSA signature against the app's public key")
+    print("Verified appcast URLs, versions, system requirements, length and EdDSA signature against the app's public key")
 
 
 if __name__ == "__main__":
