@@ -1,7 +1,6 @@
 import Foundation
 import ImageIO
 import RxAgentSDK
-import RxRemotion
 
 /// Project folder the video director edits through sandboxed file tools, plus a check that compiles and test-renders it.
 ///
@@ -18,7 +17,7 @@ import RxRemotion
     /// Short description of each tool call, for the progress overlay.
     var onActivity: ((String) -> Void)?
     private(set) var checks = 0
-    private let engine = RemotionEngine()
+    private let engine = MotionVideoEngine()
     private let probeFrame: Int
     private let requiresArtwork: Bool
     private let artwork: ArtworkConfiguration

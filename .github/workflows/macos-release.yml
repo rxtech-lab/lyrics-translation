@@ -50,13 +50,6 @@ jobs:
           repository: rxtech-lab/RxAgentSDK
           token: ${{ secrets.RELEASE_TOKEN }}
           path: dependencies/RxAgentSDK
-      - uses: actions/checkout@v7
-        with:
-          repository: rxtech-lab/film-workflow
-          # LyricStudio still uses RxRemotion, removed in film-workflow's MotionSwift migration.
-          ref: 9f17540c7dad1d902731b343ca3647ffbc02a02c
-          token: ${{ secrets.RELEASE_TOKEN }}
-          path: dependencies/film-workflow
       - name: Configure CI package paths
         run: |
           sed -i '' 's|../rxlab/|dependencies/|g' project.yml
@@ -96,9 +89,12 @@ jobs:
           python3 scripts/ci/test_resolve_signing_identity.py
           python3 scripts/ci/resolve-signing-identity.py "$RUNNER_TEMP/MACOS_PROVISIONING_PROFILE_BASE64.plist"
       - name: Archive and sign
+        env:
+          # MotionSwift's upstream test fixtures are not needed by the app.
+          GIT_LFS_SKIP_SMUDGE: '1'
         run: |
           xcodegen generate --spec project.yml
-          xcodebuild -project LyricStudio.xcodeproj -scheme LyricStudio -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" LYRICSTUDIO_PROVISIONING_PROFILE="$LYRICSTUDIO_PROVISIONING_PROFILE" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" archive
+          xcodebuild -project LyricStudio.xcodeproj -scheme LyricStudio -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" LYRICSTUDIO_PROVISIONING_PROFILE="$LYRICSTUDIO_PROVISIONING_PROFILE" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" archive
           bash scripts/ci/sign-sparkle.sh
       - name: Package and notarize
         run: bash scripts/ci/notary.sh

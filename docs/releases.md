@@ -3,9 +3,9 @@
 The Git remote is `https://github.com/rxtech-lab/lyrics-translation.git`.
 
 - **Create Release** previews the next version on pushes to `main`. Manually dispatch it on `main` to have semantic-release analyze commits since the last release, select the version, generate release notes, and create a `vX.Y.Z` tag and publish the GitHub release immediately. No version input is needed. It explicitly dispatches macOS Release at the new tag (GitHub's built-in token cannot trigger another push workflow). Other branches cannot publish through this workflow.
-- **macOS Release** also runs for independently pushed `v*` tags. Only stable semantic versions are accepted. It archives a universal Mac app, signs Sparkle helpers, notarizes/staples the app and DMG, validates the Ed25519 feed signature, uploads the DMG to the GitHub release, and deploys the update site.
+- **macOS Release** also runs for independently pushed `v*` tags. Only stable semantic versions are accepted. It archives an Apple Silicon app, signs Sparkle helpers, notarizes/staples the app and DMG, verifies the appcast signature and Apple Silicon requirement, uploads the DMG to the GitHub release, and deploys the update site.
 
-XcodeGen (`project.yml`) is the source of truth for the Xcode project. Use `xcodegen generate --spec project.yml` after changes. Sparkle is filtered to macOS. Debug/local builds without a public key do not start the updater.
+XcodeGen (`project.yml`) is the source of truth for the Xcode project. Use `xcodegen generate --spec project.yml` after changes. The project builds for `arm64`, the macOS architecture provided by MotionSwift. Sparkle is filtered to macOS. Debug/local builds without a public key do not start the updater.
 
 ## Commit-driven versions
 
@@ -57,7 +57,7 @@ Feed tests: install Python `cryptography` and run `python3 scripts/ci/test_valid
 
 ## Lyrics-specific setup
 
-Set `DEPENDENCIES_TOKEN` to a token with read access to rxtech-lab/RxAgentSDK and rxtech-lab/film-workflow. CI checks these out under dependencies and rewrites only the CI copy of project.yml. Use an Xcode toolchain supporting Swift 6.3. The app uses associated domains; configure Developer ID provisioning for that capability if required by signing.
+Set `RELEASE_TOKEN` to a token with read access to `rxtech-lab/RxAgentSDK`. CI checks it out under `dependencies` and rewrites its path in the CI copy of `project.yml`. Swift Package Manager resolves MotionSwift from its tagged release. Use an Xcode toolchain supporting Swift 6.3. The app uses associated domains. Configure Developer ID provisioning for that capability if required by signing.
 
 The website download points to https://update.lyrics.rxlab.app/LyricStudio.dmg, populated with each successful release. It is unavailable until the first release deploys.
 

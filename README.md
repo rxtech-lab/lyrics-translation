@@ -1,6 +1,6 @@
 # Lyric Studio
 
-Native SwiftUI document app for macOS 26+, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../rxlab/RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
+Native SwiftUI document app for Apple Silicon Macs running macOS 26 or later, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../rxlab/RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
 
 1. Add original lyrics in the Original sheet.
 2. Set the target language and each specialist's client/model in Agents. Model pickers load through RxAgentSDK, with a Provider default option. Codex and Claude use availableModels() (including SDK-managed cache/fallback behavior). ACP uses SDK process/JSON-RPC APIs for initialize + session/new discovery, supporting grouped configOptions and legacy availableModels, with a 30-second timeout and process cleanup; no prompt is sent. Reload models retries discovery. Install and authenticate Codex/Claude Code separately; ACP accepts an absolute executable path and newline-separated arguments.
@@ -22,7 +22,7 @@ Validation: unsigned Debug Xcode build passed. Live provider runs, cancellation 
 
 Open **Lyric Video** in the toolbar and choose Original or Translation. Use **Preview with Apple Music** for the song linked in Karaoke, or import a local audio recording matching the karaoke timings. Apple Music previews follow the MusicKit playback clock and support play, pause and restart; closing the sheet pauses playback. Use **Import Audio for Export** to switch to exportable local audio. All words in the selected track need ordered start/end timings within the recording. The full-height sheet previews animated word highlights, line entrances, a moving gradient and the other language as subtitles. Play, pause or restart, then **Export MP4** for 1920×1080, 30 fps H.264 video with audio. Preparation/export progress appears in an overlay with cancellation. Apple Music streams are not embedded; supply an audio file.
 
-Uses the sibling `../rxlab/film-workflow/Packages/RxRemotion` package (RxRemotion and RxRemotionUI), with bundled Remotion compiled in WebKit and native AVFoundation export. No Node runtime, API key or upload is needed. Temporary compositions and audio copies are removed when the sheet closes; video settings/audio selection are session-only.
+Lyric video previews and exports use [MotionSwift](https://github.com/rxtech-lab/MotionSwift) and its bundled TypeScript compiler. Swift Package Manager downloads the compiler resources and native renderer. Video compilation and rendering run locally without a Node runtime, API key, or upload. Temporary compositions and audio copies are removed when the sheet closes. Video settings and audio selection are session-only.
 
 Apple Music lyric-video integration: unsigned Debug build passed; live MusicKit authorization, playback synchronization and movie export have not been verified in this change.
 

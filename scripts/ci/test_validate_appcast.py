@@ -36,6 +36,7 @@ class ArchiveSignatureTests(unittest.TestCase):
         self.feed.write_text(f'''<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
             <sparkle:version>42</sparkle:version><sparkle:shortVersionString>2.0.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <sparkle:releaseNotesLink>https://update.lyrics.rxlab.app/LyricStudio.html</sparkle:releaseNotesLink>
             <enclosure url="{self.prefix}LyricStudio.dmg" length="{self.archive.stat().st_size}" sparkle:edSignature="{signature}"/>
             </item></channel></rss>''')
@@ -67,6 +68,14 @@ class ArchiveSignatureTests(unittest.TestCase):
         tree.find("./channel/item/enclosure").set("url", "https://example.com/untrusted.dmg")
         tree.write(self.feed)
         with self.assertRaisesRegex(AssertionError, "Wrong download URL"):
+            self.validate()
+
+    def test_rejects_feed_without_apple_silicon_requirement(self):
+        tree = ET.parse(self.feed)
+        item = tree.find("./channel/item")
+        item.remove(item.find("{http://www.andymatuschak.org/xml-namespaces/sparkle}hardwareRequirements"))
+        tree.write(self.feed)
+        with self.assertRaisesRegex(AssertionError, "Missing Apple Silicon requirement"):
             self.validate()
 
 
