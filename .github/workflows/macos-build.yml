@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: rxtech-lab/film-workflow
+          # LyricStudio still uses RxRemotion, removed in film-workflow's MotionSwift migration.
+          ref: 9f17540c7dad1d902731b343ca3647ffbc02a02c
           token: ${{ secrets.RELEASE_TOKEN }}
           path: dependencies/film-workflow
       - name: Configure CI package paths
