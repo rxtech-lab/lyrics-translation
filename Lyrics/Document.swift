@@ -55,7 +55,7 @@ struct AgentSetting: Codable, Identifiable {
     var executable = ""
     var arguments = ""
 }
-/// Remotion project written by the video director agent; it reads timings from song.json at render time.
+/// Remotion-compatible project rendered by MotionSwift. It reads timings from song.json at render time.
 struct LyricVideoScript: Codable, Identifiable {
     var id = UUID()
     var track: String

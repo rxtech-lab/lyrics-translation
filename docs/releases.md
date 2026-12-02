@@ -57,7 +57,7 @@ Feed tests: install Python `cryptography` and run `python3 scripts/ci/test_valid
 
 ## Lyrics-specific setup
 
-Set `DEPENDENCIES_TOKEN` to a token with read access to rxtech-lab/RxAgentSDK and rxtech-lab/film-workflow. CI checks these out under dependencies and rewrites only the CI copy of project.yml. Use an Xcode toolchain supporting Swift 6.3. The app uses associated domains; configure Developer ID provisioning for that capability if required by signing.
+Set `RELEASE_TOKEN` to a token with read access to `rxtech-lab/RxAgentSDK`. CI checks it out under `dependencies` and rewrites its path in the CI copy of `project.yml`. Swift Package Manager resolves MotionSwift from its tagged release. Use an Xcode toolchain supporting Swift 6.3. The app uses associated domains. Configure Developer ID provisioning for that capability if required by signing.
 
 The website download points to https://update.lyrics.rxlab.app/LyricStudio.dmg, populated with each successful release. It is unavailable until the first release deploys.
 

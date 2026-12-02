@@ -28,19 +28,20 @@
 		6D6657BB8EF3B12FCE99CE2B /* PreviewSong.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD429D8797E7AA3D1D58321 /* PreviewSong.swift */; };
 		6E96C8552782097642AB7F4D /* RxAuthSwift in Frameworks */ = {isa = PBXBuildFile; productRef = E91B2566DCAA7C68C7A68B09 /* RxAuthSwift */; };
 		74B243B5BEEE8A26055490C3 /* KaraokeSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E501A98DEDF6ECFFDAC261DD /* KaraokeSheet.swift */; };
-		7A4C94B90629D9BB64153419 /* RxRemotionUI in Frameworks */ = {isa = PBXBuildFile; productRef = 7C2A9F417AF35748C941C562 /* RxRemotionUI */; };
+		7A4C94B90629D9BB64153419 /* MotionCompiler in Frameworks */ = {isa = PBXBuildFile; productRef = E125451F5B717B08750A124B /* MotionCompiler */; };
 		7DBD61F5B5C753D1E0A5139E /* Karaoke.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E31492533949AE6A15F18A4 /* Karaoke.swift */; };
 		832181EA8B3F4361FEDC32F3 /* WordTimingEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 219CD9B1B06537457D4B6188 /* WordTimingEditor.swift */; };
 		8722A7C049BC90E73E79DBF7 /* ConversationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A15FC477F95AB0B95522A4E /* ConversationStore.swift */; };
 		89D1AD934BE137A98C97C062 /* WaveformRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 630D685B788D3808B3E63081 /* WaveformRecorder.swift */; };
 		94E18EECDC650FDFDAC3874A /* TranslationJobsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83D0B1C807E6D21B4023FAD1 /* TranslationJobsSheet.swift */; };
 		9F40E2FD316116000B92767E /* OriginalLyricsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA6052EA2FAA44CEB23C2801 /* OriginalLyricsSheet.swift */; };
-		AAD8DD77D05D1932C666E734 /* RxRemotion in Frameworks */ = {isa = PBXBuildFile; productRef = C6343E09BC494AD52431802F /* RxRemotion */; };
+		AAD8DD77D05D1932C666E734 /* MotionSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 39BCAC7E406CE204A837FFE3 /* MotionSwift */; };
 		AB02F319A10D30F3F881239C /* PreviewSong.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD429D8797E7AA3D1D58321 /* PreviewSong.swift */; };
 		ABB399659EC4E8834EE82B37 /* VideoStreaming.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1541E111FD049B36BAB7EA98 /* VideoStreaming.swift */; };
 		AF70D523BD619EE6772941F7 /* VideoUploadProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAF77473FAF7A660A0FA291D /* VideoUploadProgress.swift */; };
 		B17C33B070D6112B945FB1B6 /* VideoWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47CD25FE45F6B79F60ACB127 /* VideoWorkspace.swift */; };
 		B1E72B7318602565F58A9F70 /* AgentModelPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BDDEB133AA863719362729D /* AgentModelPicker.swift */; };
+		B567809EA9ABE7B787DD326B /* MotionVideoEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84F1380C0BA73716C4D88AF /* MotionVideoEngine.swift */; };
 		B723A70C67E80792575A1524 /* ArtworkSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A8D1ED7B674BE4B2ABCD34 /* ArtworkSettingsSheet.swift */; };
 		BD4498008C0D2A03FB33EF41 /* icon.icon in Resources */ = {isa = PBXBuildFile; fileRef = E124E93C894B82AC4A039346 /* icon.icon */; };
 		CD1F3B7F728A4C1EFD0335CB /* AppUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */; };
@@ -115,12 +116,12 @@
 		82BB4D11DC1CE5A3EF9486ED /* LyricPreview.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LyricPreview.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		83D0B1C807E6D21B4023FAD1 /* TranslationJobsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationJobsSheet.swift; sourceTree = "<group>"; };
 		86C9703B6195DDB42295188F /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
-		91259A3A75691461BFE1EEC0 /* RxRemotion */ = {isa = PBXFileReference; lastKnownFileType = folder; name = RxRemotion; path = "../rxlab/film-workflow/Packages/RxRemotion"; sourceTree = SOURCE_ROOT; };
 		A30D3031AE88B40531CE5997 /* TranslationTeamSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationTeamSheet.swift; sourceTree = "<group>"; };
 		A4D25FA07E7B2859B11423BE /* ShareLyricsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareLyricsSheet.swift; sourceTree = "<group>"; };
 		A8B95D185B8E16EFA2F1A255 /* MusicPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlayback.swift; sourceTree = "<group>"; };
 		ACF9A0F2818E5AAFAD3C9F85 /* SplitLineSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplitLineSheet.swift; sourceTree = "<group>"; };
 		B1DCB0966AD67998C3FBF3C1 /* LyricThumbnail.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LyricThumbnail.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B84F1380C0BA73716C4D88AF /* MotionVideoEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionVideoEngine.swift; sourceTree = "<group>"; };
 		BB04147AB4FDCE71EEE9CEF9 /* TranslateLinesSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslateLinesSheet.swift; sourceTree = "<group>"; };
 		BBDCBB177FCC372589BE7F21 /* LineDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LineDetailView.swift; sourceTree = "<group>"; };
 		C4C4639BE06F78D37767F04E /* KaraokeVideoStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KaraokeVideoStyle.swift; sourceTree = "<group>"; };
@@ -150,8 +151,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				3B41A5B4ECD4536045E0A69F /* Sparkle in Frameworks */,
-				AAD8DD77D05D1932C666E734 /* RxRemotion in Frameworks */,
-				7A4C94B90629D9BB64153419 /* RxRemotionUI in Frameworks */,
+				AAD8DD77D05D1932C666E734 /* MotionSwift in Frameworks */,
+				7A4C94B90629D9BB64153419 /* MotionCompiler in Frameworks */,
 				6E96C8552782097642AB7F4D /* RxAuthSwift in Frameworks */,
 				F8C918D6252180D7AF4156B6 /* RxAuthSwiftUI in Frameworks */,
 				D7DDC65F73AAA39B7C33A1C4 /* RxAgentSDK in Frameworks */,
@@ -186,6 +187,7 @@
 				05CB0701BA4A6D9E8B4E7C30 /* LocalCacheFiles.swift */,
 				EC954C373C7F7FDCBB58DD93 /* LyricDocument.icns */,
 				6AF417908B8B2C1220140EE5 /* LyricVideoSheet.swift */,
+				B84F1380C0BA73716C4D88AF /* MotionVideoEngine.swift */,
 				A8B95D185B8E16EFA2F1A255 /* MusicPlayback.swift */,
 				FA6052EA2FAA44CEB23C2801 /* OriginalLyricsSheet.swift */,
 				86C9703B6195DDB42295188F /* Pipeline.swift */,
@@ -244,7 +246,6 @@
 			isa = PBXGroup;
 			children = (
 				079AB2FDB3F1309C5E9485D7 /* RxAgentSDK */,
-				91259A3A75691461BFE1EEC0 /* RxRemotion */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -289,8 +290,8 @@
 			name = LyricStudio;
 			packageProductDependencies = (
 				AFC197A608F37BC706C8CC85 /* Sparkle */,
-				C6343E09BC494AD52431802F /* RxRemotion */,
-				7C2A9F417AF35748C941C562 /* RxRemotionUI */,
+				39BCAC7E406CE204A837FFE3 /* MotionSwift */,
+				E125451F5B717B08750A124B /* MotionCompiler */,
 				E91B2566DCAA7C68C7A68B09 /* RxAuthSwift */,
 				D99A1D7CF9A001859AA4D7C7 /* RxAuthSwiftUI */,
 				995BE55FF01C334E1473E084 /* RxAgentSDK */,
@@ -366,10 +367,10 @@
 			mainGroup = 42D530BB399DF1BBB93A659A;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				2141436DB91DB16D4DFD0E74 /* XCRemoteSwiftPackageReference "MotionSwift" */,
 				DEBEA83D62C817FA31C46089 /* XCRemoteSwiftPackageReference "RxAuthSwift" */,
 				F6A96384F8369290DC827460 /* XCRemoteSwiftPackageReference "Sparkle" */,
 				36C8F76C4044D16327D391A3 /* XCLocalSwiftPackageReference "../rxlab/RxAgentSDK" */,
-				FDC7724B1CD0F6C3A677FF17 /* XCLocalSwiftPackageReference "../rxlab/film-workflow/Packages/RxRemotion" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1875EB348A6BF8D7E0839DB4 /* Products */;
@@ -437,6 +438,7 @@
 				48D8342B68BC1F550A017A5E /* LineDetailView.swift in Sources */,
 				2B41D193BE22DB07CCB38468 /* LocalCacheFiles.swift in Sources */,
 				28CCD6FC3A1CDFC4B8404061 /* LyricVideoSheet.swift in Sources */,
+				B567809EA9ABE7B787DD326B /* MotionVideoEngine.swift in Sources */,
 				66A25B69EE1A823DFE35A357 /* MusicPlayback.swift in Sources */,
 				9F40E2FD316116000B92767E /* OriginalLyricsSheet.swift in Sources */,
 				54F53F3655BABAED6C7FA4BE /* Pipeline.swift in Sources */,
@@ -762,13 +764,17 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../rxlab/RxAgentSDK;
 		};
-		FDC7724B1CD0F6C3A677FF17 /* XCLocalSwiftPackageReference "../rxlab/film-workflow/Packages/RxRemotion" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = "../rxlab/film-workflow/Packages/RxRemotion";
-		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		2141436DB91DB16D4DFD0E74 /* XCRemoteSwiftPackageReference "MotionSwift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/rxtech-lab/MotionSwift.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.2.0;
+			};
+		};
 		DEBEA83D62C817FA31C46089 /* XCRemoteSwiftPackageReference "RxAuthSwift" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/rxtech-lab/RxAuthSwift";
@@ -788,9 +794,10 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		7C2A9F417AF35748C941C562 /* RxRemotionUI */ = {
+		39BCAC7E406CE204A837FFE3 /* MotionSwift */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = RxRemotionUI;
+			package = 2141436DB91DB16D4DFD0E74 /* XCRemoteSwiftPackageReference "MotionSwift" */;
+			productName = MotionSwift;
 		};
 		995BE55FF01C334E1473E084 /* RxAgentSDK */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -801,14 +808,15 @@
 			package = F6A96384F8369290DC827460 /* XCRemoteSwiftPackageReference "Sparkle" */;
 			productName = Sparkle;
 		};
-		C6343E09BC494AD52431802F /* RxRemotion */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = RxRemotion;
-		};
 		D99A1D7CF9A001859AA4D7C7 /* RxAuthSwiftUI */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = DEBEA83D62C817FA31C46089 /* XCRemoteSwiftPackageReference "RxAuthSwift" */;
 			productName = RxAuthSwiftUI;
+		};
+		E125451F5B717B08750A124B /* MotionCompiler */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2141436DB91DB16D4DFD0E74 /* XCRemoteSwiftPackageReference "MotionSwift" */;
+			productName = MotionCompiler;
 		};
 		E91B2566DCAA7C68C7A68B09 /* RxAuthSwift */ = {
 			isa = XCSwiftPackageProductDependency;

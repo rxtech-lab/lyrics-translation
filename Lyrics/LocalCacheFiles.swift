@@ -25,7 +25,7 @@ enum LocalCache: String, CaseIterable, Identifiable, Sendable {
         case .network: "Cached web responses and downloaded artwork."
         case .waveforms: "Recorded waveforms. Listen to the recording again to rebuild them."
         case .videoFiles: "Temporary previews, audio copies, render workspaces, and videos prepared for upload."
-        case .compiledVideo: "Compiled video scripts. These rebuild when needed. This cache is shared with other RxRemotion apps."
+        case .compiledVideo: "Legacy compiled video scripts from earlier versions of LyricStudio and other apps that shared the cache."
         case .temporaryFiles: "Temporary artwork and exported sharing images."
         }
     }

@@ -1,16 +1,14 @@
 import SwiftUI
 import AppKit
-import RxRemotion
-import RxRemotionUI
 
 /// A rendered karaoke preview of the open song, made by the lyric video sheet with its lyrics, timings and audio.
 struct KaraokePreviewBuild {
-    let session: RemotionPreviewSession
+    let session: MotionVideoPreviewSession
     let folder: URL
     /// Where playback starts: just before the first sung line.
     let start: Double
 }
-typealias KaraokePreviewBuilder = @MainActor (KaraokeVideoStyle, RemotionEngine) async throws -> KaraokePreviewBuild
+typealias KaraokePreviewBuilder = @MainActor (KaraokeVideoStyle, MotionVideoEngine) async throws -> KaraokePreviewBuild
 
 /// Settings for the built-in karaoke lyric video: a fixed backdrop with a word-by-word color wipe.
 /// Saved inside the video as src/karaoke.json, which the template reads.
@@ -130,8 +128,8 @@ struct KaraokeVideoStyle: Codable, Equatable {
     /// Deterministic karaoke template; every value it varies comes from karaoke.json.
     private static let template = #"""
     // Style: Karaoke — fixed backdrop with a word-by-word color wipe.
-    import React, {memo, useLayoutEffect, useMemo, useRef, useState} from 'react';
-    import {AbsoluteFill, Audio, staticFile, useCurrentFrame, interpolate, Easing, delayRender, continueRender} from 'remotion';
+    import React, {memo} from 'react';
+    import {AbsoluteFill, Audio, staticFile, useCurrentFrame, interpolate, Easing} from 'remotion';
     import song from './song.json';
     import style from './karaoke.json';
 
@@ -188,28 +186,43 @@ struct KaraokeVideoStyle: Codable, Equatable {
     const fadeOf = (p, t) => Math.min(interpolate(t, [p.show, p.show + fade], [0, 1], clamp), interpolate(t, [p.hide - fade, p.hide], [1, 0], clamp));
 
     const wordFill = (w, t) => w.end > w.start ? interpolate(t, [w.start, w.end], [0, 100], clamp) : t >= w.start ? 100 : 0;
-    const Word = memo(({w, t}) => {
+    const Word = memo(({w, t, size}) => {
       const body = w.text.replace(/\s+$/, '');
       const gap = w.text.slice(body.length);
       const fill = wordFill(w, t);
-      const color = fill >= 100 ? style.sungColor : style.unsungColor;
-      return <>
-        <span style={{display: 'inline-block', whiteSpace: 'pre',
-          backgroundImage: fill > 0 && fill < 100 ? `linear-gradient(90deg, ${style.sungColor} ${fill}%, ${style.unsungColor} ${fill}%)` : undefined,
-          WebkitBackgroundClip: 'text', backgroundClip: 'text', color: fill > 0 && fill < 100 ? 'transparent' : color,
-          WebkitTextFillColor: fill > 0 && fill < 100 ? 'transparent' : color}}>{body}</span>
-        {gap ? <span style={{whiteSpace: 'pre'}}>{gap}</span> : null}
-      </>;
-    }, (a, b) => a.w === b.w && wordFill(a.w, a.t) === wordFill(b.w, b.t));
+      return <div style={{position: 'relative', flexShrink: 0, marginRight: estimate(gap, size), whiteSpace: 'nowrap'}}>
+        <div style={{color: fill >= 100 ? style.sungColor : style.unsungColor}}>{body}</div>
+        {fill > 0 && fill < 100 ? <div style={{position: 'absolute', left: 0, top: 0, width: '100%',
+          color: style.sungColor, clipPath: `inset(0 ${100 - fill}% 0 0)`}}>{body}</div> : null}
+      </div>;
+    }, (a, b) => a.w === b.w && a.size === b.size && wordFill(a.w, a.t) === wordFill(b.w, b.t));
+
+    // Use the same row geometry for layout and scrolling, including before the first frame is painted.
+    const lineLayout = lines.map((line, i) => {
+      const scale = joined[i] ? smaller : 1;
+      const size = sizeOf(line.track) * scale;
+      const subtitleSize = sizeOf(line.track === 'translation' ? 'original' : 'translation') * scale;
+      const speakerSize = style.speakerSize * scale;
+      const rows = [[]];
+      let width = 0;
+      for (const word of line.words ?? []) {
+        const next = estimate(word.text, size);
+        if (width + next > maxWidth && rows[rows.length - 1].length) { rows.push([]); width = 0; }
+        rows[rows.length - 1].push(word);
+        width += next;
+      }
+      const speakerHeight = style.showSpeaker && line.speaker ? speakerSize * 1.2 + size * 0.25 : 0;
+      const subtitleHeight = line.subtitle ? Math.max(1, Math.ceil(estimate(line.subtitle, subtitleSize) / maxWidth)) * subtitleSize * 1.3 + size * 0.3 : 0;
+      return {rows, size, speakerSize, subtitleSize, height: speakerHeight + rows.length * size * 1.22 + subtitleHeight};
+    });
+    const rowAlignment = {left: 'flex-start', center: 'center', right: 'flex-end'};
 
     /// align: main rows; last: the final wrapped row; meta: speaker name and the line underneath.
     const alignment = (i, side) => {
-      const line = lines[i];
-      const size = sizeOf(line.track) * (joined[i] ? smaller : 1);
       if (side) return {align: side, last: side, meta: side};
       const align = style.alignment;
       if (align !== 'staggered') return {align, last: align, meta: align};
-      return {align: 'left', last: estimate(line.text, size) > maxWidth ? 'right' : 'left', meta: 'right'};
+      return {align: 'left', last: lineLayout[i].rows.length > 1 ? 'right' : 'left', meta: 'right'};
     };
     const speakerSide = (i) => {
       const speaker = lines[i].speaker;
@@ -226,16 +239,15 @@ struct KaraokeVideoStyle: Codable, Equatable {
       || (a >= inkRanges[i].end && b >= inkRanges[i].end);
     const Line = memo(({i, t, side}) => {
       const line = lines[i];
-      const scale = joined[i] ? smaller : 1;
-      const size = sizeOf(line.track) * scale;
-      const subtitleSize = sizeOf(line.track === 'translation' ? 'original' : 'translation') * scale;
+      const {rows, size, speakerSize, subtitleSize, height} = lineLayout[i];
       const {align, last, meta} = alignment(i, side);
-      return <div data-line={i} style={{width: '100%', filter: style.shadow ? 'drop-shadow(0 4px 14px rgba(0,0,0,0.4))' : undefined}}>
-        {style.showSpeaker && line.speaker ? <div style={{fontSize: style.speakerSize * scale, fontWeight: 500, color: style.unsungColor,
+      return <div style={{width: '100%', minHeight: height, filter: style.shadow ? 'drop-shadow(0 4px 14px rgba(0,0,0,0.4))' : undefined}}>
+        {style.showSpeaker && line.speaker ? <div style={{fontSize: speakerSize, lineHeight: 1.2, fontWeight: 500, color: style.unsungColor,
           textAlign: meta, marginBottom: size * 0.25}}>{line.speaker}</div> : null}
-        <div style={{fontSize: size, fontWeight: 700, lineHeight: 1.22, textAlign: align, textAlignLast: last}}>
-          {(line.words ?? []).map((w, j) => <Word key={j} w={w} t={t}/>)}
-        </div>
+        {rows.map((words, row) => <div key={row} style={{display: 'flex', flexDirection: 'row', height: size * 1.22,
+          fontSize: size, fontWeight: 700, lineHeight: 1.22, justifyContent: rowAlignment[row === rows.length - 1 ? last : align]}}>
+          {words.map((w, j) => <Word key={j} w={w} t={t} size={size}/>)}
+        </div>)}
         {line.subtitle ? <div style={{fontSize: subtitleSize, fontWeight: 600, lineHeight: 1.3, color: style.unsungColor,
           textAlign: meta, marginTop: size * 0.3}}>{line.subtitle}</div> : null}
       </div>;
@@ -263,7 +275,7 @@ struct KaraokeVideoStyle: Codable, Equatable {
             return <div key={i} style={{position: 'absolute', top: rowCount === 1 ? 0 : (i % 2 === 0 ? 0 : 500),
               height: rowCount === 1 ? 960 : 460, width: '100%',
               display: 'flex', flexDirection: 'column', justifyContent: 'center', opacity,
-              transform: `translate3d(0, ${interpolate(opacity, [0, 1], [16, 0])}px, 0)`, willChange: 'transform, opacity'}}>
+              transform: `translateY(${interpolate(opacity, [0, 1], [16, 0])}px)`}}>
               <Line i={i} t={t} side={style.alignment === 'staggered' ? speakerSide(i) : null}/>
             </div>;
           })}
@@ -277,15 +289,15 @@ struct KaraokeVideoStyle: Codable, Equatable {
       doublePlan.forEach((p, i) => {
         if (t < p.show || t > p.hide) return;
         const opacity = fadeOf(p, t);
-        const side = style.alignment === 'staggered' ? (i % 2 === 0 ? 'left' : 'right') : null;
-        slots[i % 2].push(<div key={i} style={{gridArea: '1 / 1', opacity, transform: `translateY(${interpolate(opacity, [0, 1], [16, 0])}px)`}}>
+        const slot = i % 2;
+        const side = style.alignment === 'staggered' ? (slot === 0 ? 'left' : 'right') : null;
+        slots[slot].push(<div key={i} style={{position: 'absolute', left: 0, right: 0, ...(slot === 0 ? {bottom: 0} : {top: 0}),
+          opacity, transform: `translateY(${interpolate(opacity, [0, 1], [16, 0])}px)`}}>
           <Line i={i} t={t} side={side}/>
         </div>);
       });
-      const regions = [{top: 60, justifyContent: 'flex-end'}, {top: 560, justifyContent: 'flex-start'}];
-      return <>{regions.map((region, slot) => <div key={slot} style={{position: 'absolute', left: margin, right: margin, top: region.top,
-        height: 460, display: 'flex', flexDirection: 'column', justifyContent: region.justifyContent}}>
-        <div style={{display: 'grid', width: '100%'}}>{slots[slot]}</div>
+      return <>{[60, 560].map((top, slot) => <div key={slot} style={{position: 'absolute', left: margin, right: margin, top, height: 460}}>
+        {slots[slot]}
       </div>)}</>;
     };
 
@@ -319,42 +331,31 @@ struct KaraokeVideoStyle: Codable, Equatable {
       }
       return y;
     };
+    const groupGap = 36, lineGap = 14;
+    const tops = [];
+    let nextTop = 0;
+    for (const group of groups) {
+      group.items.forEach((i, row) => {
+        if (row > 0) nextTop += lineGap;
+        tops[i] = nextTop;
+        nextTop += lineLayout[i].height;
+      });
+      nextTop += groupGap;
+    }
+    const moves = [];
+    for (const change of changes) {
+      const from = scrollAt(moves, change.time, 0);
+      const to = tops[change.focus] ?? 0;
+      if (Math.abs(to - from) > 0.5) moves.push({time: change.time, from, to});
+    }
     const ScrollStage = ({t}) => {
-      const column = useRef(null);
-      const [handle] = useState(() => delayRender('Measuring lyric rows'));
-      const [tops, setTops] = useState(null);
-      useLayoutEffect(() => {
-        const node = column.current;
-        if (node) {
-          // Measure in the 1920×1080 design space, whatever zoom the output size applies.
-          const box = node.getBoundingClientRect();
-          const zoom = box.width / maxWidth || 1;
-          const measured = lines.map(() => 0);
-          node.querySelectorAll('[data-line]').forEach(element => {
-            measured[Number(element.getAttribute('data-line'))] = (element.getBoundingClientRect().top - box.top) / zoom;
-          });
-          setTops(measured);
-        }
-        continueRender(handle);
-      }, [handle]);
-      const moves = useMemo(() => {
-        if (!tops) return [];
-        const result = [];
-        for (const change of changes) {
-          const from = scrollAt(result, change.time, tops[0] ?? 0);
-          const to = tops[change.focus] ?? 0;
-          if (Math.abs(to - from) > 0.5) result.push({time: change.time, from, to});
-        }
-        return result;
-      }, [tops]);
       const focusGroup = groupOf[focusAt(t)] ?? 0;
-      return <AbsoluteFill style={{maskImage: 'linear-gradient(transparent, #000 12%, #000 85%, transparent)',
-        WebkitMaskImage: 'linear-gradient(transparent, #000 12%, #000 85%, transparent)'}}>
-        <div ref={column} style={{position: 'absolute', left: margin, width: maxWidth, top: 0}}>
+      return <AbsoluteFill style={{maskImage: 'linear-gradient(transparent, #000 12%, #000 85%, transparent)'}}>
+        <div style={{position: 'absolute', left: margin, width: maxWidth, top: 0}}>
           {groups.map((group, g) => {
             const delay = Math.min(0.3, Math.max(0, g - focusGroup) * 0.05);
-            const y = tops ? focusPoint - scrollAt(moves, t - delay, tops[0] ?? 0) : focusPoint;
-            return <div key={g} style={{display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 36, transform: `translateY(${y}px)`}}>
+            const y = focusPoint - scrollAt(moves, t - delay, 0);
+            return <div key={g} style={{display: 'flex', flexDirection: 'column', gap: lineGap, marginBottom: groupGap, transform: `translateY(${y}px)`}}>
               {group.items.map(i => {
                 const line = lines[i];
                 const opacity = t < line.end ? interpolate(t, [line.start - lead - 0.5, line.start - lead], [0.6, 1], clamp)
@@ -385,7 +386,7 @@ struct KaraokeVideoStyleSheet: View {
     let makePreview: KaraokePreviewBuilder
     let apply: (KaraokeVideoStyle) -> Void
     @State private var style: KaraokeVideoStyle
-    @State private var engine = RemotionEngine()
+    @State private var engine = MotionVideoEngine()
     @State private var preview: KaraokePreviewBuild?
     @State private var rendering = false
     @State private var previewError: String?
@@ -478,7 +479,7 @@ struct KaraokeVideoStyleSheet: View {
             Text("Preview").font(.headline)
             ZStack {
                 Color.black
-                if let preview { RemotionPreview(session: preview.session) }
+                if let preview { MotionVideoPreview(session: preview.session) }
             }
             .aspectRatio(16 / 9, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))

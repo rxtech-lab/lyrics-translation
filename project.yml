@@ -15,8 +15,9 @@ packages:
   RxAuthSwift:
     url: https://github.com/rxtech-lab/RxAuthSwift
     exactVersion: 1.3.1
-  RxRemotion:
-    path: ../rxlab/film-workflow/Packages/RxRemotion
+  MotionSwift:
+    url: https://github.com/rxtech-lab/MotionSwift.git
+    exactVersion: 1.2.0
   RxAgentSDK:
     path: ../rxlab/RxAgentSDK
 targets:
@@ -33,10 +34,10 @@ targets:
         embed: true
       - target: LyricThumbnail
         embed: true
-      - package: RxRemotion
-        product: RxRemotion
-      - package: RxRemotion
-        product: RxRemotionUI
+      - package: MotionSwift
+        product: MotionSwift
+      - package: MotionSwift
+        product: MotionCompiler
       - package: RxAuthSwift
         product: RxAuthSwift
       - package: RxAuthSwift
