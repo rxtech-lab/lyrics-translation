@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import NaturalLanguage
 
 /// One sung word (or CJK character) with the time it starts and stops, in seconds into the recording.
 struct TimedWord: Codable, Hashable {
@@ -28,6 +29,11 @@ enum KaraokeTrack: String, CaseIterable, Identifiable {
     case original = "Original", translation = "Translation"
     var id: Self { self }
     var other: KaraokeTrack { self == .original ? .translation : .original }
+
+    func romanizationLanguage(translationTarget: String) -> NLLanguage? {
+        let target = translationTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return self == .translation && ["japanese", "ja", "ja-jp", "日本語"].contains(target) ? .japanese : nil
+    }
 }
 
 /// Which lyrics the karaoke stage shows.
@@ -48,6 +54,30 @@ enum LyricDisplay: String, CaseIterable, Identifiable {
         case .original: .original
         case .translation: .translation
         }
+    }
+}
+
+enum KaraokeReadingStyle: String, CaseIterable, Identifiable {
+    case off, romaji, hiragana, katakana
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .off: "Off"
+        case .romaji: "Rōmaji"
+        case .hiragana: "Hiragana"
+        case .katakana: "Katakana"
+        }
+    }
+}
+
+struct KaraokeReadingPicker: View {
+    @Binding var style: KaraokeReadingStyle
+
+    var body: some View {
+        Picker("Readings", selection: $style) {
+            ForEach(KaraokeReadingStyle.allCases) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.menu).fixedSize().help("Show pronunciation above the lyrics")
     }
 }
 
@@ -75,6 +105,49 @@ extension TimedWord {
         }
         if !words.isEmpty { words[words.count - 1].space = false }
         return words
+    }
+
+    /// Readings for the editor's timing cells, using neighboring Japanese lines to interpret kanji-only lyrics.
+    static func romanizations(for lines: [[TimedWord]], languageHint: NLLanguage? = nil,
+                              trackText: @autoclosure () -> String? = nil) -> [[String?]] {
+        let text = lines.map { $0.map { $0.text + ($0.space ? " " : "") }.joined() }
+        let context = languageHint == nil ? trackText() ?? text.joined(separator: "\n") : ""
+        let trackIsJapanese = JapaneseReading.hasKana(context) && NLLanguageRecognizer.dominantLanguage(for: context) == .japanese
+        return zip(lines, text).map { words, line in
+            let isJapanese = languageHint.map { $0 == .japanese } ??
+                JapaneseReading.isJapaneseHanLine(line, trackIsJapanese: trackIsJapanese)
+            return romanizations(words, languageHint: isJapanese ? .japanese : nil)
+        }
+    }
+
+    static func romanizations(_ words: [TimedWord], languageHint: NLLanguage? = nil) -> [String?] {
+        let text = words.map { $0.text.precomposedStringWithCompatibilityMapping }
+        var readings = text.map(KoreanReading.romanize)
+        guard text.contains(where: JapaneseReading.hasKana) ||
+                (languageHint == .japanese && !readings.contains(where: { $0 != nil }) &&
+                 text.contains { $0.contains(#/\p{Han}/#) }) else {
+            return readings
+        }
+        JapaneseReading.assign(to: &readings, words: text, spaces: words.map(\.space))
+        return readings
+    }
+
+    /// Display readings, indexed by the same lines and timing cells as the lyrics.
+    static func pronunciations(for lines: [[TimedWord]], style: KaraokeReadingStyle,
+                               languageHint: NLLanguage? = nil, trackText: @autoclosure () -> String? = nil) -> [[String?]] {
+        guard style != .off else { return lines.map { Array(repeating: nil, count: $0.count) } }
+        let readings = romanizations(for: lines, languageHint: languageHint, trackText: trackText())
+        return zip(lines, readings).map { words, readings in
+            words.indices.map { index in
+                let source = words[index].text.precomposedStringWithCompatibilityMapping
+                let reading = readings[index]
+                if style == .romaji {
+                    return source.contains(#/[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}ー]/#) ? reading : nil
+                }
+                let next = !words[index].space && words.indices.contains(index + 1) ? readings[index + 1] : nil
+                return JapaneseReading.kana(source, reading: reading, next: next, style: style)
+            }
+        }
     }
 
     /// Extend completed words to the next adjacent word's start without moving onsets,
@@ -111,6 +184,252 @@ extension TimedWord {
             previousEnd = range.upperBound
         }
         return ranges
+    }
+}
+
+private enum JapaneseReading {
+    private static let particlesAndGreetings = [
+        "は": "wa", "へ": "e", "を": "o", "こんにちは": "konnichiwa", "こんばんは": "konbanwa"
+    ]
+    private static let longVowels: [Character: String] = ["ā": "aa", "ē": "ee", "ī": "ii", "ō": "oo", "ū": "uu"]
+
+    static func hasKana(_ text: String) -> Bool {
+        text.contains(#/\p{Hiragana}|\p{Katakana}/#)
+    }
+
+    static func kana(_ source: String, reading: String?, next: String?, style: KaraokeReadingStyle) -> String? {
+        let writtenKana = source.matches(of: #/[\p{Hiragana}\p{Katakana}ー]+/#).map { String($0.output) }.joined()
+        let hiragana: String?
+        switch (writtenKana, reading) {
+        case ("は", "wa"): hiragana = "わ"
+        case ("へ", "e"): hiragana = "え"
+        case ("を", "o"): hiragana = "お"
+        case (let kana, _) where !kana.isEmpty:
+            hiragana = kana.applyingTransform(.hiraganaToKatakana, reverse: true)
+        case (_, let reading?) where source.contains(#/\p{Han}/#):
+            hiragana = kanjiAsHiragana(reading, next: next)
+        default: hiragana = nil
+        }
+        guard let hiragana else { return nil }
+        return style == .katakana ? hiragana.applyingTransform(.hiraganaToKatakana, reverse: false) : hiragana
+    }
+
+    private static func kanjiAsHiragana(_ reading: String, next: String?) -> String? {
+        // The final consonant can be the small っ shared with the following cell, as in 学校 (gak + kou).
+        let doubled = next.flatMap(doubledConsonant)
+        let geminate = reading.last.map { String($0) == doubled } == true
+        let latin = geminate ? String(reading.dropLast()) : reading
+        guard let kana = latin.applyingTransform(StringTransform("Latin-Hiragana"), reverse: false),
+              kana.wholeMatch(of: #/[\p{Hiragana}ー]*/#) != nil else { return nil }
+        return geminate ? kana + "っ" : kana
+    }
+
+    static func isJapaneseHanLine(_ text: String, trackIsJapanese: Bool) -> Bool {
+        guard text.contains(#/\p{Han}/#), !hasKana(text), !text.contains(#/\p{Hangul}/#) else { return false }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        if recognizer.dominantLanguage == .japanese { return true }
+        guard trackIsJapanese else { return false }
+        if (recognizer.dominantLanguage == .simplifiedChinese || recognizer.dominantLanguage == .traditionalChinese),
+           text.matches(of: #/\p{Han}/#).count >= 4 {
+            return recognizer.languageHypotheses(withMaximum: 8)[.japanese, default: 0] >= 0.05
+        }
+        return true
+    }
+
+    static func assign(to readings: inout [String?], words: [String], spaces: [Bool]) {
+        // Seed Japanese context so the system can also read lines written entirely in kanji.
+        let context = "日本語です。"
+        let contextLength = context.utf16.count
+        var line = context
+        let ranges = zip(words, spaces).map { word, followsWithSpace in
+            let range = NSRange(location: line.utf16.count, length: word.utf16.count)
+            line += word + (followsWithSpace ? " " : "")
+            return range
+        }
+        // The interjection 鳴呼 is pronounced ああ. The system analyzer splits it into unrelated kanji.
+        // Both spellings have the same UTF-16 length, so timing cell ranges still refer to the original text.
+        let analysis = line.replacingOccurrences(of: "鳴呼", with: "ああ")
+        let source = line as NSString
+        let attribute = kCFStringTokenizerAttributeLatinTranscription
+        let options = kCFStringTokenizerUnitWord | attribute
+        guard let tokenizer = CFStringTokenizerCreate(nil, analysis as CFString, CFRange(location: 0, length: source.length),
+                                                      options, Locale(identifier: "ja") as CFLocale) else { return }
+        var word = 0
+        while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
+            let current = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            guard current.location >= contextLength else { continue }
+            let range = NSRange(location: current.location, length: current.length)
+            while word < ranges.count, NSMaxRange(ranges[word]) <= range.location { word += 1 }
+            var end = word
+            while end < ranges.count, ranges[end].location < NSMaxRange(range) { end += 1 }
+            guard word < end else { continue }
+
+            let token = source.substring(with: range)
+            guard hasKana(token) || token.contains(#/\p{Han}/#),
+                  var remaining = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, attribute) as? String,
+                  !remaining.isEmpty else { continue }
+            remaining = particlesAndGreetings[token] ?? remaining.precomposedStringWithCanonicalMapping.lowercased()
+            remaining = remaining.map { longVowels[$0] ?? String($0) }.joined()
+                .filter { $0.isLetter || $0 == "'" || $0 == "~" }
+            guard !remaining.isEmpty, remaining.allSatisfy(\.isASCII) else { continue }
+            var following: String?
+            if remaining.hasSuffix("~tsu"), NSMaxRange(range) < source.length {
+                let next = source.substring(with: source.rangeOfComposedCharacterSequence(at: NSMaxRange(range)))
+                if hasKana(next), let latin = next.applyingTransform(.toLatin, reverse: false),
+                   let onset = doubledConsonant(before: latin) {
+                    following = latin
+                    remaining = remaining.dropLast("~tsu".count) + onset
+                }
+            }
+
+            // Match written kana first, then divide the contextual reading among the remaining cells.
+            var tokenReadings: [Int: String] = [:]
+            var cursor = end - 1
+            while cursor > word {
+                let piece = source.substring(with: NSIntersectionRange(range, ranges[cursor]))
+                guard let suffix = kanaSuffix(piece, of: remaining, next: tokenReadings[cursor + 1] ?? following),
+                      remaining.hasSuffix(suffix), remaining.count > suffix.count else { break }
+                tokenReadings[cursor] = suffix
+                remaining.removeLast(suffix.count)
+                if remaining.last == "'" { remaining.removeLast() }
+                cursor -= 1
+            }
+            var first = word
+            while first < cursor {
+                let piece = source.substring(with: NSIntersectionRange(range, ranges[first]))
+                guard let prefix = literalKanaReading(piece), remaining.hasPrefix(prefix),
+                      remaining.count > prefix.count else { break }
+                tokenReadings[first] = prefix
+                remaining.removeFirst(prefix.count)
+                first += 1
+            }
+            let parts = divide(remaining.replacingOccurrences(of: "~", with: ""), among: cursor - first + 1)
+            for (index, part) in zip(first...cursor, parts) { tokenReadings[index] = part }
+            for (index, reading) in tokenReadings {
+                readings[index] = (readings[index] ?? "") + reading
+            }
+        }
+    }
+
+    private static func divide(_ reading: String, among cells: Int) -> [String] {
+        guard !reading.isEmpty else { return [] }
+        guard cells > 1 else { return [reading] }
+        // Keep onset and vowel together where possible. Geminate consonants and syllabic n can fill their own cell.
+        let vowels = "aeiou"
+        var remaining = reading.matches(of: #/n'|n(?=[^aeiouy]|$)|([bcdfghjklmpqrstvwxyz])(?=\1)|[a-z]*?[aeiou]|[a-z']+/#)
+            .map { String($0.output.0) }[...]
+        if remaining.count < cells { remaining = reading.map(String.init)[...] }
+        var result: [String] = []
+        while result.count < cells - 1, remaining.count > 1 {
+            let cellsLeft = cells - result.count
+            var count = (remaining.count + cellsLeft - 1) / cellsLeft
+            let next = remaining[remaining.index(remaining.startIndex, offsetBy: count)]
+            // Prefer beginning a cell with a new syllable over breaking off a final vowel or n.
+            if count > 1, next == "n" || next == "n'" || next.first.map(vowels.contains) == true { count -= 1 }
+            result.append(remaining.prefix(count).joined())
+            remaining = remaining.dropFirst(count)
+        }
+        if !remaining.isEmpty { result.append(remaining.joined()) }
+        return result
+    }
+
+    private static func doubledConsonant(before reading: String) -> String? {
+        if reading.hasPrefix("ch") { return "t" }
+        guard let first = reading.first, "bcdfghjklmpqrstvwxyz".contains(first) else { return nil }
+        return String(first)
+    }
+
+    private static func kanaSuffix(_ text: String, of reading: String, next: String?) -> String? {
+        switch text {
+        case "は" where reading.hasSuffix("wa"): return "wa"
+        case "へ" where reading.hasSuffix("e") && !reading.hasSuffix("he"): return "e"
+        case "を" where reading.hasSuffix("o") && !reading.hasSuffix("wo"): return "o"
+        case "っ", "ッ": return next.flatMap(doubledConsonant)
+        case "ー":
+            guard let last = reading.last, "aeiou".contains(last), reading.dropLast().last == last else { return nil }
+            return String(last)
+        default:
+            return literalKanaReading(text)
+        }
+    }
+
+    private static func literalKanaReading(_ text: String) -> String? {
+        guard hasKana(text), let latin = text.applyingTransform(.toLatin, reverse: false) else { return nil }
+        let reading = latin.drop(while: { $0 == "~" })
+        guard !reading.isEmpty, reading.allSatisfy(\.isASCII) else { return nil }
+        return String(reading)
+    }
+}
+
+private enum KoreanReading {
+    // The consonant and vowel tables follow Unicode's order for modern Hangul syllables.
+    // Romanization follows the National Institute of Korean Language's pronunciation-based rules.
+    private static let onsets = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"]
+    private static let vowels = ["a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"]
+    private static let codas = ["", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t"]
+    /// For a vowel-initial next syllable, the coda splits into the part it keeps and the next onset.
+    private static let liaison: [(kept: Int, carried: Int)] = [
+        (0, 11), (0, 0), (0, 1), (1, 9), (0, 2), (4, 12), (4, 11), (0, 3), (0, 5), (8, 0),
+        (8, 6), (8, 7), (8, 9), (8, 16), (8, 17), (0, 5), (0, 6), (0, 7), (17, 9), (0, 9),
+        (0, 10), (21, 11), (0, 12), (0, 14), (0, 15), (0, 16), (0, 17), (0, 11)
+    ]
+    private static let nasalCoda = ["k": 21, "t": 4, "p": 16]
+    private static let aspiratedOnset = [0: 15, 3: 16, 7: 17, 12: 14]
+
+    private struct Syllable {
+        var onset: Int
+        let vowel: Int
+        var coda: Int
+
+        init?(_ scalar: Unicode.Scalar) {
+            guard (0xAC00...0xD7A3).contains(scalar.value) else { return nil }
+            let offset = Int(scalar.value - 0xAC00)
+            onset = offset / (21 * 28)
+            vowel = offset / 28 % 21
+            coda = offset % 28
+        }
+    }
+
+    static func romanize(_ text: String) -> String? {
+        let readings = text.matches(of: #/\p{Hangul}+/#).compactMap { match -> String? in
+            let text = match.output
+            var syllables = text.unicodeScalars.compactMap(Syllable.init)
+            guard syllables.count == text.unicodeScalars.count else {
+                let latin = String(text).applyingTransform(StringTransform("Hangul-Latin"), reverse: false)
+                return latin?.contains(#/\p{Hangul}/#) == false ? latin : nil
+            }
+            for index in syllables.indices.dropLast() {
+                let next = index + 1
+                let coda = syllables[index].coda
+                let onset = syllables[next].onset
+                if onset == 11, coda != 0 {
+                    let (kept, carried) = liaison[coda]
+                    syllables[index].coda = kept
+                    if syllables[next].vowel == 20, coda == 7 || coda == 25 {
+                        syllables[next].onset = coda == 7 ? 12 : 14
+                    } else {
+                        syllables[next].onset = carried
+                    }
+                } else if coda == 27 || coda == 6 || coda == 15, let aspirated = aspiratedOnset[onset] {
+                    syllables[index].coda = liaison[coda].kept
+                    syllables[next].onset = aspirated
+                } else if codas[coda] == "l", onset == 2 || onset == 5 {
+                    syllables[next].onset = 5
+                } else if coda == 4, onset == 5 {
+                    syllables[index].coda = 8
+                } else if onset == 2 || onset == 6 || onset == 5 {
+                    if let nasal = nasalCoda[codas[coda]] { syllables[index].coda = nasal }
+                    if onset == 5, coda != 0 { syllables[next].onset = 2 }
+                }
+            }
+            return syllables.indices.map { index in
+                let syllable = syllables[index]
+                let liquid = index > 0 && syllable.onset == 5 && codas[syllables[index - 1].coda] == "l"
+                return (liquid ? "l" : onsets[syllable.onset]) + vowels[syllable.vowel] + codas[syllable.coda]
+            }.joined()
+        }
+        return readings.isEmpty ? nil : readings.joined(separator: " ")
     }
 }
 

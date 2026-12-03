@@ -131,7 +131,8 @@ struct StudioView: View {
             VStack(spacing: 0) {
                 if let index = document.song.lines.firstIndex(where: { selection.contains($0.id) }) {
                     let line = document.song.lines[index]
-                    LineDetailView(line: line, number: index + 1, total: document.song.lines.count, lines: document.song.lines, busy: pipeline.running, music: document.song.appleMusic) {
+                    LineDetailView(line: line, number: index + 1, total: document.song.lines.count, lines: document.song.lines,
+                                   busy: pipeline.running, music: document.song.appleMusic, translationTarget: document.song.target) {
                         comment = line.comment; edited = line.translated; sheet = "Review line"
                     } onTranslate: {
                         pipeline.start(song: $document.song, only: line.id)

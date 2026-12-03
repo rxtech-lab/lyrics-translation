@@ -1,4 +1,7 @@
 import SwiftUI
+import AppKit
+import CoreText
+import NaturalLanguage
 import RxAgentSDK
 
 /// Detail page for a single lyric line: original, translation, estimated meter and rhymes.
@@ -9,6 +12,8 @@ struct LineDetailView: View {
     let lines: [LyricLine]
     let busy: Bool
     var music: AppleMusicTrack? = nil
+    var translationTarget = ""
+    @AppStorage("lyricDetailReadingStyle") private var readingStyle = KaraokeReadingStyle.romaji
     @State private var playbackError: String?
     @State private var startingPlayback = false
     var onReview: () -> Void
@@ -70,9 +75,13 @@ struct LineDetailView: View {
     var lyricCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack { SectionLabel(title: "Original", systemImage: "text.quote"); Spacer(); linePlayButton(.original) }
-                Text(line.original).font(.system(size: 30, weight: .semibold)).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    SectionLabel(title: "Original", systemImage: "text.quote")
+                    Spacer()
+                    KaraokeReadingPicker(style: $readingStyle)
+                    linePlayButton(.original)
+                }
+                lyricText(.original, size: 30, weight: .semibold)
             }
             .padding(24)
             Divider().padding(.horizontal, 24)
@@ -85,8 +94,7 @@ struct LineDetailView: View {
                     }
                     .font(.title3)
                 } else {
-                    Text(line.translated).font(.system(size: 24, weight: .medium)).foregroundStyle(.tint).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    lyricText(.translation, size: 24, weight: .medium)
                 }
             }
             .padding(24)
@@ -94,6 +102,25 @@ struct LineDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.separator.opacity(0.6)))
+    }
+
+    @ViewBuilder
+    func lyricText(_ track: KaraokeTrack, size: CGFloat, weight: Font.Weight) -> some View {
+        let text = line.text(track)
+        let words = TimedWord.split(text)
+        let readings = TimedWord.pronunciations(for: [words], style: readingStyle,
+                                               languageHint: track.romanizationLanguage(translationTarget: translationTarget),
+                                               trackText: lines.lazy.map { $0.text(track) }.joined(separator: "\n"))[0]
+        if readings.contains(where: { $0 != nil }) {
+            let original = track == .original
+            AnnotatedLyricText(text: text, words: words, readings: readings,
+                               font: .systemFont(ofSize: size, weight: original ? .semibold : .medium),
+                               color: original ? .labelColor : .controlAccentColor)
+        } else {
+            Text(verbatim: text).font(.system(size: size, weight: weight))
+                .foregroundStyle(track == .original ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder
@@ -220,6 +247,111 @@ struct LineDetailView: View {
             MarkdownView(text: line.review)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Keeps the lyric selectable as one string and draws its readings on a shared baseline in each row.
+private struct AnnotatedLyricText: NSViewRepresentable {
+    let text: String
+    let words: [TimedWord]
+    let readings: [String?]
+    let font: NSFont
+    let color: NSColor
+
+    private let horizontalInset: CGFloat = 4
+    private var readingFont: NSFont { .systemFont(ofSize: font.pointSize * 0.4, weight: .semibold) }
+    private var readingHeight: CGFloat { ceil(readingFont.ascender - readingFont.descender) + 4 }
+
+    func makeNSView(context: Context) -> ReadingLyricTextView {
+        let view = ReadingLyricTextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = false
+        return view
+    }
+
+    func updateNSView(_ view: ReadingLyricTextView, context: Context) {
+        view.textContainerInset = NSSize(width: horizontalInset, height: readingHeight)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = readingHeight
+        let lyric = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
+        var position = text.startIndex
+        view.captions = zip(words, readings).compactMap { word, reading in
+            guard let range = text.range(of: word.text, options: .literal, range: position..<text.endIndex) else { return nil }
+            position = range.upperBound
+            guard let reading else { return nil }
+            let spoken = text[range].trimmingCharacters(in: .punctuationCharacters)
+            let anchor = text.range(of: spoken, options: .literal, range: range) ?? range
+            return ReadingLyricTextView.Caption(range: NSRange(anchor, in: text), reading: reading)
+        }
+        view.readingFont = readingFont
+        view.readingColor = color
+        if let storage = view.textStorage, !storage.isEqual(to: lyric) { storage.setAttributedString(lyric) }
+        view.needsDisplay = true
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReadingLyricTextView, context: Context) -> CGSize? {
+        guard let container = nsView.textContainer, let layout = nsView.layoutManager else { return nil }
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let insets = horizontalInset * 2
+        container.containerSize = NSSize(width: max(1, (width ?? .greatestFiniteMagnitude) - insets), height: .greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        let size = layout.usedRect(for: container).size
+        return CGSize(width: width ?? ceil(size.width) + insets, height: ceil(size.height) + readingHeight * 2)
+    }
+}
+
+private final class ReadingLyricTextView: NSTextView {
+    struct Caption {
+        let range: NSRange
+        let reading: String
+    }
+
+    var captions: [Caption] = []
+    var readingFont = NSFont.systemFont(ofSize: 12)
+    var readingColor = NSColor.labelColor
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let graphics = NSGraphicsContext.current?.cgContext else {
+            super.draw(dirtyRect)
+            return
+        }
+        // The text view clips drawing to the text container. Restore the original clip for the readings above it.
+        graphics.saveGState()
+        super.draw(dirtyRect)
+        graphics.restoreGState()
+
+        guard let layout = layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: readingFont, NSAttributedString.Key(kCTForegroundColorAttributeName as String): readingColor.cgColor
+        ]
+
+        for caption in captions {
+            let glyphs = layout.glyphRange(forCharacterRange: caption.range, actualCharacterRange: nil)
+            guard glyphs.length > 0 else { continue }
+            var rowGlyphs = NSRange()
+            let row = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: &rowGlyphs)
+            let anchor = layout.boundingRect(forGlyphRange: NSIntersectionRange(glyphs, rowGlyphs), in: container)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: caption.reading, attributes: attributes))
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            guard width > 0, anchor.width > 0 else { continue }
+            let scale = min(1, anchor.width / width)
+            let x = origin.x + anchor.midX - width * scale / 2
+            let baseline = origin.y + row.minY + readingFont.descender - 2
+
+            graphics.saveGState()
+            graphics.translateBy(x: x, y: baseline)
+            graphics.scaleBy(x: scale, y: -1)
+            graphics.textMatrix = .identity
+            graphics.textPosition = .zero
+            CTLineDraw(line, graphics)
+            graphics.restoreGState()
         }
     }
 }

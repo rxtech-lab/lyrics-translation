@@ -6,12 +6,19 @@ import SwiftUI
 }
 
 struct AppSettingsView: View {
+    static let tabKey = "appSettingsTab"
+    static let clientsTab = "clients"
+    @AppStorage(AppSettingsView.tabKey) private var selectedTab = "storage"
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             CacheSettingsView()
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
+                .tag("storage")
+            ACPClientSettingsView()
+                .tabItem { Label("ACP Clients", systemImage: "cpu") }
+                .tag(Self.clientsTab)
         }
         .frame(width: 600, height: 560)
         .safeAreaInset(edge: .bottom, spacing: 0) {

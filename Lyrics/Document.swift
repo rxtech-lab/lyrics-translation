@@ -52,6 +52,7 @@ struct AgentSetting: Codable, Identifiable {
     var id: String
     var provider = "Codex"
     var model = ""
+    var acpClientID: String?
     var executable = ""
     var arguments = ""
 }

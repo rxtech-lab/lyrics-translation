@@ -1,15 +1,6 @@
 import SwiftUI
 import RxAgentSDK
 
-extension AgentSetting {
-    func client(imageGeneration: Bool = false) -> any AgentClient {
-        switch provider {
-        case "Claude Code": ClaudeCodeClient()
-        case "ACP": ACPClient(binaryFile: URL(fileURLWithPath: executable), args: arguments.split(separator: "\n").map(String.init))
-        default: CodexClient(configOverrides: imageGeneration ? ["features.image_generation=true"] : [])
-        }
-    }
-}
 struct FormattedLyrics: Decodable {
     struct Line: Decodable { var speaker: String?; var section: String?; var text: String? }
     var lines: [Line]
@@ -230,14 +221,15 @@ enum PipelineError: LocalizedError {
              permissions: (any PermissionResolving)? = nil, disallowedTools: [String] = [],
              idleTimeout: Duration? = nil, imageGeneration: Bool = false) async throws -> String {
         try Task.checkCancellation()
-        toolActivity = []; generatedTokens = nil; agentActivity = "Connecting to \(setting.provider)…"
+        let clientName = setting.clientDisplayName
+        toolActivity = []; generatedTokens = nil; agentActivity = "Connecting to \(clientName)…"
         var messageTokens = 0
         var countedMessages: Set<String> = []
         var consecutiveToolErrors = 0
         var failuresByTool: [String: Int] = [:]
-        let client = setting.client(imageGeneration: imageGeneration), thread = AgentThreadID(), turnID = UUID()
+        let client = try setting.client(imageGeneration: imageGeneration), thread = AgentThreadID(), turnID = UUID()
         active = client; turn = turnID
-        guard await client.isAvailable() else { throw PipelineError.invalid("Install and authenticate \(setting.provider) before running this agent.") }
+        guard await client.isAvailable() else { throw PipelineError.invalid("Install and authenticate \(clientName) before running this agent.") }
         let directory = workingDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("LyricStudio", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let toolServer = tools.isEmpty ? nil : try await LocalToolServer.shared.publish(
@@ -269,8 +261,9 @@ enum PipelineError: LocalizedError {
             }
         }
         defer { watchdog?.cancel() }
-        let stalled = { PipelineError.invalid("\(setting.provider) stopped responding (no activity for \(Int((idleTimeout ?? .zero).components.seconds / 60)) minutes), so the turn was cancelled.") }
-        for await event in client.send(AgentSendRequest(turnID: turnID, threadID: thread, prompt: prompt, workingDirectory: directory, model: setting.model.isEmpty ? nil : setting.model, contextText: context, toolServer: toolServer,
+        let stalled = { PipelineError.invalid("\(clientName) stopped responding (no activity for \(Int((idleTimeout ?? .zero).components.seconds / 60)) minutes), so the turn was cancelled.") }
+        let publishedTools = setting.provider == "ACP" ? toolServer?.withACPStdioBridge : toolServer
+        for await event in client.send(AgentSendRequest(turnID: turnID, threadID: thread, prompt: prompt, workingDirectory: directory, model: setting.model.isEmpty ? nil : setting.model, contextText: context, toolServer: publishedTools,
                                                                 permissions: permissions ?? DenyAllPermissions(), localTools: tools,
                                                                 allowedTools: tools.map(\.name), disallowedTools: disallowedTools,
                                                                 maxToolIterations: tools.isEmpty ? 20 : 60)) {
@@ -280,7 +273,7 @@ enum PipelineError: LocalizedError {
             switch event {
             case .textDelta(let text):
                 result += text; transcript += text
-                agentActivity = "\(setting.provider) is responding…"
+                agentActivity = "\(clientName) is responding…"
             case .toolCallStarted(let id, let name):
                 transcript += "\n[tool] \(name)\n"
                 agentActivity = "Calling \(MCPToolName.bare(name))…"
@@ -293,7 +286,7 @@ enum PipelineError: LocalizedError {
                     toolActivity[index].finished = true
                     toolActivity[index].error = isError ? String(content.prefix(600)) : nil
                 }
-                agentActivity = isError ? "Tool failed — waiting for the agent…" : "Waiting for \(setting.provider)…"
+                agentActivity = isError ? "Tool failed — waiting for the agent…" : "Waiting for \(clientName)…"
                 if isError {
                     transcript += "\n[tool error] \(content.prefix(600))\n"
                     consecutiveToolErrors += 1

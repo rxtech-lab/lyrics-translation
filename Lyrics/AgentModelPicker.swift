@@ -1,26 +1,76 @@
 import SwiftUI
 import RxAgentSDK
 
+extension AgentSetting {
+    static func acpSelectionID(_ registryID: String) -> String { "acp:" + registryID }
+
+    var clientSelectionID: String {
+        get {
+            if provider == "ACP", let acpClientID { return Self.acpSelectionID(acpClientID) }
+            return provider
+        }
+        set {
+            guard newValue != clientSelectionID else { return }
+            if newValue.hasPrefix("acp:") {
+                provider = "ACP"
+                acpClientID = String(newValue.dropFirst("acp:".count))
+            } else {
+                provider = newValue
+                acpClientID = nil
+            }
+            executable = ""
+            arguments = ""
+            model = ""
+        }
+    }
+
+    @MainActor var clientDisplayName: String {
+        guard provider == "ACP" else { return provider }
+        guard let acpClientID else { return executable.isEmpty ? "Choose an ACP Client" : "Saved ACP Client" }
+        return ACPRegistryStore.shared.installed.first { $0.id == acpClientID }?.name ?? "\(acpClientID) (not installed)"
+    }
+}
+
+struct ManageACPClientsButton: View {
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage(AppSettingsView.tabKey) private var selectedTab = "storage"
+
+    var body: some View {
+        Button("Manage ACP Clients…", systemImage: "gearshape") {
+            selectedTab = AppSettingsView.clientsTab
+            openSettings()
+        }
+    }
+}
+
 struct AgentModelPicker: View {
     @Binding var setting: AgentSetting
     @State private var models: [AgentModelOption] = []
     @State private var loading = false
     @State private var message: String?
     @State private var refresh = 0
-    private var identity: String { "\(setting.provider)|\(setting.executable)|\(setting.arguments)|\(refresh)" }
+    private let registry = ACPRegistryStore.shared
+    private var identity: String {
+        "\(setting.clientSelectionID)|\(setting.executable)|\(setting.arguments)|\(setting.provider == "ACP" ? registry.revision : 0)|\(refresh)"
+    }
 
     var body: some View {
         Section(setting.id) {
-            Picker("Client", selection: $setting.provider) {
-                ForEach(["Codex", "Claude Code", "ACP"], id: \.self) { Text($0) }
+            Picker("Client", selection: $setting.clientSelectionID) {
+                Text("Codex").tag("Codex")
+                Text("Claude Code").tag("Claude Code")
+                if !registry.installed.isEmpty || setting.provider == "ACP" {
+                    Section("ACP Clients") {
+                        if setting.provider == "ACP", !registry.installed.contains(where: { $0.id == setting.acpClientID }) {
+                            Text(setting.clientDisplayName).tag(setting.clientSelectionID)
+                        }
+                        ForEach(registry.installed) { client in
+                            Text(client.name).tag(AgentSetting.acpSelectionID(client.id))
+                        }
+                    }
+                }
             }
-            .onChange(of: setting.provider) { setting.model = "" }
-            if setting.provider == "ACP" {
-                TextField("Executable absolute path", text: $setting.executable)
-                    .onChange(of: setting.executable) { setting.model = "" }
-                TextField("Arguments, one per line", text: $setting.arguments, axis: .vertical)
-                    .onChange(of: setting.arguments) { setting.model = "" }
-            }
+            ManageACPClientsButton()
             Picker("Model", selection: $setting.model) {
                 Text("Provider default").tag("")
                 if !setting.model.isEmpty && !models.contains(where: { $0.id == setting.model }) {
@@ -32,92 +82,33 @@ struct AgentModelPicker: View {
                 Text(description).font(.caption).foregroundStyle(.secondary)
             }
             if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
-            Button("Reload models", systemImage: "arrow.clockwise") { refresh += 1 }.disabled(loading)
-        }
-        .overlay(alignment: .trailing) { if loading { ProgressView().controlSize(.small).padding() } }
-        .task(id: identity) {
-            let snapshot = setting
-            models = []; message = nil; loading = true
-            do {
-                // Debounce edits to ACP launch settings.
-                try await Task.sleep(for: .milliseconds(350))
-                if snapshot.provider == "ACP" && !snapshot.executable.hasPrefix("/") {
-                    message = "Enter the ACP executable’s absolute path to load models."
-                    loading = false
-                    return
-                }
-                guard await snapshot.client().isAvailable() else {
-                    message = "Client unavailable. Install and authenticate it, then reload models."
-                    loading = false
-                    return
-                }
-                let result = try await ProviderModels.load(snapshot)
-                try Task.checkCancellation()
-                models = result
-                if result.isEmpty { message = "This client returned no models. Provider default remains available." }
-                loading = false
-            } catch {
-                guard !Task.isCancelled else { return }
-                message = "Could not load models: \(error.localizedDescription)"
-                loading = false
+            HStack {
+                Button("Reload Models", systemImage: "arrow.clockwise") { refresh += 1 }.disabled(loading)
+                if loading { ProgressView().controlSize(.small) }
             }
         }
+        .task(id: identity) { await loadModels(setting) }
     }
-}
 
-enum ProviderModels {
-    static func load(_ setting: AgentSetting) async throws -> [AgentModelOption] {
-        guard setting.provider == "ACP" else { return await setting.client().availableModels() }
-        let process = try ManagedProcess.launch(executable: setting.executable,
-            arguments: setting.arguments.split(separator: "\n").map(String.init),
-            environment: await ShellEnvironment.shared.environment(),
-            workingDirectory: FileManager.default.temporaryDirectory.path)
-        let connection = JSONRPCConnection(process: process)
-        await connection.start()
+    private func loadModels(_ snapshot: AgentSetting) async {
+        models = []
+        message = nil
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
         do {
-            let result = try await withThrowingTaskGroup(of: JSONValue.self) { group in
-                group.addTask {
-                    try await connection.request("initialize", params: .object([
-                        "protocolVersion": .number(1), "clientCapabilities": .object([:])
-                    ]))
-                    return try await connection.request("session/new", params: .object([
-                        "cwd": .string(FileManager.default.temporaryDirectory.path), "mcpServers": .array([])
-                    ]))
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(30))
-                    throw PipelineError.invalid("ACP model discovery timed out.")
-                }
-                defer { group.cancelAll() }
-                return try await group.next()!
+            let available = try await snapshot.client().isAvailable()
+            try Task.checkCancellation()
+            guard available else {
+                message = "This client is unavailable. Check its installation, then reload models."
+                return
             }
-            await connection.close(); await process.terminate()
-            return parse(result)
+            let options = try await ProviderModels.load(snapshot)
+            try Task.checkCancellation()
+            models = options
+            if options.isEmpty { message = "This client uses its default model." }
         } catch {
-            await connection.close(); await process.terminate()
-            throw error
+            guard !Task.isCancelled else { return }
+            message = error.localizedDescription
         }
-    }
-
-    static func parse(_ result: JSONValue) -> [AgentModelOption] {
-        var options: [AgentModelOption] = []
-        for config in result["configOptions"]?.arrayValue ?? [] {
-            guard config["category"]?.stringValue == "model", config["type"]?.stringValue == "select" else { continue }
-            options = (config["options"]?.arrayValue ?? []).flatMap { entry in
-                (entry["options"]?.arrayValue ?? [entry]).compactMap { value in
-                    guard let id = value["value"]?.stringValue, !id.isEmpty else { return nil }
-                    return AgentModelOption(id: id, displayName: value["name"]?.stringValue ?? id, modelDescription: value["description"]?.stringValue)
-                }
-            }
-            if !options.isEmpty { break }
-        }
-        if options.isEmpty {
-            options = (result["models"]?["availableModels"]?.arrayValue ?? []).compactMap { value in
-                guard let id = value["modelId"]?.stringValue, !id.isEmpty else { return nil }
-                return AgentModelOption(id: id, displayName: value["name"]?.stringValue ?? id, modelDescription: value["description"]?.stringValue)
-            }
-        }
-        var seen = Set<String>()
-        return options.filter { seen.insert($0.id).inserted }
     }
 }

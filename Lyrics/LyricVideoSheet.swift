@@ -529,7 +529,7 @@ struct LyricVideoSheet: View {
     private func direct(_ request: Request) {
         let setting = director.wrappedValue
         let current = script
-        run(status: "Directing with \(setting.provider)…") {
+        run(status: "Directing with \(setting.clientDisplayName)…") {
             let data = try await loadSong()
             // Checks run at a low frame rate: the probe frame is reached by stepping from frame 0.
             let checkData = try await loadSong(fps: Self.checkFPS)
@@ -558,7 +558,7 @@ struct LyricVideoSheet: View {
             lastFailure = ""
             let log = Self.newRunLog()
             runLog = log
-            let agentName = setting.model.isEmpty ? setting.provider : "\(setting.provider) · \(setting.model)"
+            let agentName = setting.model.isEmpty ? setting.clientDisplayName : "\(setting.clientDisplayName) · \(setting.model)"
             try await pipeline.session("Lyric video", song: $song) {
                 var prompt = Self.workspacePrompt(task: task, brief: brief)
                 for attempt in 1...3 {

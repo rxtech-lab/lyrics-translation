@@ -7,9 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0570F9DFBFCB1D8C6E85D13B /* ACPAuthentication.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC8C86D41F832970E1401477 /* ACPAuthentication.swift */; };
 		076AB1E3228F4E326D2B3F69 /* LyricThumbnail.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B1DCB0966AD67998C3FBF3C1 /* LyricThumbnail.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		16E983352FF7BBC8B5364376 /* ImageGeneration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3AA1CF768A29321C0B3ABD5 /* ImageGeneration.swift */; };
 		28CCD6FC3A1CDFC4B8404061 /* LyricVideoSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AF417908B8B2C1220140EE5 /* LyricVideoSheet.swift */; };
+		2903EA9A0E7B738F22AAB151 /* AgentSetting+Client.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA26A17B166482BA9133F906 /* AgentSetting+Client.swift */; };
 		2AFCD689D1C42A09A5681966 /* CodexArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 355887EF947D75E0A12D7445 /* CodexArtwork.swift */; };
 		2B41D193BE22DB07CCB38468 /* LocalCacheFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05CB0701BA4A6D9E8B4E7C30 /* LocalCacheFiles.swift */; };
 		32D1EB7681369667012A0D79 /* ConversationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F58E5002BC7F17AAAC2D718D /* ConversationSheet.swift */; };
@@ -22,6 +24,7 @@
 		4EBB48241F215AD8280C5767 /* AppSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36D69894958408534DFBC8A /* AppSettingsView.swift */; };
 		4F88DD9596FAEF494B5DF4A6 /* Document.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBC4922B0D515E12610D21CE /* Document.swift */; };
 		54F53F3655BABAED6C7FA4BE /* Pipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86C9703B6195DDB42295188F /* Pipeline.swift */; };
+		64566DBBEFFD24944124A33F /* ACPClientSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13E8682A2FE6F68DED5C72CF /* ACPClientSettingsView.swift */; };
 		647E450786795175F23C0BB4 /* TranslationTeamSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30D3031AE88B40531CE5997 /* TranslationTeamSheet.swift */; };
 		66A25B69EE1A823DFE35A357 /* MusicPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8B95D185B8E16EFA2F1A255 /* MusicPlayback.swift */; };
 		677E007B2C7C2F7E7FA40D6E /* TranslateLinesSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB04147AB4FDCE71EEE9CEF9 /* TranslateLinesSheet.swift */; };
@@ -45,10 +48,12 @@
 		B723A70C67E80792575A1524 /* ArtworkSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A8D1ED7B674BE4B2ABCD34 /* ArtworkSettingsSheet.swift */; };
 		BD4498008C0D2A03FB33EF41 /* icon.icon in Resources */ = {isa = PBXBuildFile; fileRef = E124E93C894B82AC4A039346 /* icon.icon */; };
 		CD1F3B7F728A4C1EFD0335CB /* AppUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */; };
+		D249E539F307B50715A9F980 /* ACPRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DC50B6B9A581391FE98B125 /* ACPRegistry.swift */; };
 		D7DDC65F73AAA39B7C33A1C4 /* RxAgentSDK in Frameworks */ = {isa = PBXBuildFile; productRef = 995BE55FF01C334E1473E084 /* RxAgentSDK */; };
 		D929043DA074175571A1A439 /* SplitLineSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF9A0F2818E5AAFAD3C9F85 /* SplitLineSheet.swift */; };
 		DA1950E1D7A932644038272B /* ShareLyricsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4D25FA07E7B2859B11423BE /* ShareLyricsSheet.swift */; };
 		DD0B78743272BBC90E57F193 /* AutoTimingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC1DB690713CE8D922F7CB1 /* AutoTimingSheet.swift */; };
+		E9F2AA7F6302D9AD88CCB99C /* ACPToolBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A12687B48F1B80A75FF255E3 /* ACPToolBridge.swift */; };
 		EAAF49A8BFBA238E638AABE7 /* GatewayPricing.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE5859B29E98A621AA2EAF44 /* GatewayPricing.swift */; };
 		ECDED083D5F2AE3919C209CF /* LyricPreview.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 82BB4D11DC1CE5A3EF9486ED /* LyricPreview.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F0AAF79F35341E0201E8465C /* StudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F322F8E0233753FD8941057E /* StudioView.swift */; };
@@ -96,7 +101,9 @@
 		05CB0701BA4A6D9E8B4E7C30 /* LocalCacheFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalCacheFiles.swift; sourceTree = "<group>"; };
 		079AB2FDB3F1309C5E9485D7 /* RxAgentSDK */ = {isa = PBXFileReference; lastKnownFileType = folder; name = RxAgentSDK; path = ../rxlab/RxAgentSDK; sourceTree = SOURCE_ROOT; };
 		0B2422DE5825B7519231B63A /* PreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewViewController.swift; sourceTree = "<group>"; };
+		13E8682A2FE6F68DED5C72CF /* ACPClientSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ACPClientSettingsView.swift; sourceTree = "<group>"; };
 		1541E111FD049B36BAB7EA98 /* VideoStreaming.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoStreaming.swift; sourceTree = "<group>"; };
+		1DC50B6B9A581391FE98B125 /* ACPRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ACPRegistry.swift; sourceTree = "<group>"; };
 		219CD9B1B06537457D4B6188 /* WordTimingEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WordTimingEditor.swift; sourceTree = "<group>"; };
 		23A4C11A2D8351D405CC7893 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2B2D4D546A525ECC0798A2A6 /* AutoTiming.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoTiming.swift; sourceTree = "<group>"; };
@@ -116,6 +123,7 @@
 		82BB4D11DC1CE5A3EF9486ED /* LyricPreview.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LyricPreview.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		83D0B1C807E6D21B4023FAD1 /* TranslationJobsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationJobsSheet.swift; sourceTree = "<group>"; };
 		86C9703B6195DDB42295188F /* Pipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pipeline.swift; sourceTree = "<group>"; };
+		A12687B48F1B80A75FF255E3 /* ACPToolBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ACPToolBridge.swift; sourceTree = "<group>"; };
 		A30D3031AE88B40531CE5997 /* TranslationTeamSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationTeamSheet.swift; sourceTree = "<group>"; };
 		A4D25FA07E7B2859B11423BE /* ShareLyricsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareLyricsSheet.swift; sourceTree = "<group>"; };
 		A8B95D185B8E16EFA2F1A255 /* MusicPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlayback.swift; sourceTree = "<group>"; };
@@ -127,7 +135,9 @@
 		C4C4639BE06F78D37767F04E /* KaraokeVideoStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KaraokeVideoStyle.swift; sourceTree = "<group>"; };
 		C598CF6FB9A05787BF76BFA6 /* LyricStudio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LyricStudio.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CAF77473FAF7A660A0FA291D /* VideoUploadProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoUploadProgress.swift; sourceTree = "<group>"; };
+		CC8C86D41F832970E1401477 /* ACPAuthentication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ACPAuthentication.swift; sourceTree = "<group>"; };
 		D9A8D1ED7B674BE4B2ABCD34 /* ArtworkSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtworkSettingsSheet.swift; sourceTree = "<group>"; };
+		DA26A17B166482BA9133F906 /* AgentSetting+Client.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AgentSetting+Client.swift"; sourceTree = "<group>"; };
 		DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdates.swift; sourceTree = "<group>"; };
 		DFC1DB690713CE8D922F7CB1 /* AutoTimingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoTimingSheet.swift; sourceTree = "<group>"; };
 		E124E93C894B82AC4A039346 /* icon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = icon.icon; sourceTree = "<group>"; };
@@ -165,7 +175,12 @@
 		12BDD89121CAD18FC849C605 /* Lyrics */ = {
 			isa = PBXGroup;
 			children = (
+				CC8C86D41F832970E1401477 /* ACPAuthentication.swift */,
+				13E8682A2FE6F68DED5C72CF /* ACPClientSettingsView.swift */,
+				1DC50B6B9A581391FE98B125 /* ACPRegistry.swift */,
+				A12687B48F1B80A75FF255E3 /* ACPToolBridge.swift */,
 				4BDDEB133AA863719362729D /* AgentModelPicker.swift */,
+				DA26A17B166482BA9133F906 /* AgentSetting+Client.swift */,
 				2EA983A76DF4E1B78BBAA4CC /* App.entitlements */,
 				F36D69894958408534DFBC8A /* AppSettingsView.swift */,
 				DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */,
@@ -419,7 +434,12 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0570F9DFBFCB1D8C6E85D13B /* ACPAuthentication.swift in Sources */,
+				64566DBBEFFD24944124A33F /* ACPClientSettingsView.swift in Sources */,
+				D249E539F307B50715A9F980 /* ACPRegistry.swift in Sources */,
+				E9F2AA7F6302D9AD88CCB99C /* ACPToolBridge.swift in Sources */,
 				B1E72B7318602565F58A9F70 /* AgentModelPicker.swift in Sources */,
+				2903EA9A0E7B738F22AAB151 /* AgentSetting+Client.swift in Sources */,
 				4EBB48241F215AD8280C5767 /* AppSettingsView.swift in Sources */,
 				CD1F3B7F728A4C1EFD0335CB /* AppUpdates.swift in Sources */,
 				B723A70C67E80792575A1524 /* ArtworkSettingsSheet.swift in Sources */,

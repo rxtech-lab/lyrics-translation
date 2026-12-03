@@ -11,6 +11,7 @@ struct KaraokeSheet: View {
     @State private var path: [Route] = []
     @AppStorage("karaokeTrack") private var track = KaraokeTrack.original
     @AppStorage("karaokeDisplay") private var display = LyricDisplay.both
+    @AppStorage("karaokeReadingStyle") private var readingStyle = KaraokeReadingStyle.off
     @State private var status: String?
     @State private var error: String?
     @State private var export: SubtitleFormat?
@@ -28,7 +29,7 @@ struct KaraokeSheet: View {
                         Divider()
                         Group {
                             if path.isEmpty {
-                                KaraokeStage(song: song, track: track, display: display, playback: playback,
+                                KaraokeStage(song: song, track: track, display: display, readingStyle: readingStyle, playback: playback,
                                              isActive: !detecting) { path.append(.timing) }
                             } else {
                                 // NavigationStack retains its root. Remove the hidden lyric tree
@@ -42,7 +43,7 @@ struct KaraokeSheet: View {
                             .contentShape(.rect)
                             .clipped()
                         Divider()
-                        TransportBar(playback: playback, duration: music.duration ?? 0, report: report)
+                        TransportBar(playback: playback, duration: music.duration ?? 0, report: report, readingStyle: $readingStyle)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .focusable().focused($focused).focusEffectDisabled()
@@ -175,6 +176,7 @@ private struct KaraokeStage: View {
     let song: Song
     let track: KaraokeTrack
     let display: LyricDisplay
+    let readingStyle: KaraokeReadingStyle
     let playback: MusicPlayback
     /// Suspend the lyric clocks while an automatic timing sheet covers the preview.
     let isActive: Bool
@@ -186,6 +188,7 @@ private struct KaraokeStage: View {
     @State private var scroll = ScrollPosition(edge: .top)
     /// Top of each line within the scroll content, used to place the focus line exactly.
     @State private var rowTops: [Int: CGFloat] = [:]
+    @State private var readingCache: (request: ReadingRequest, tracks: [KaraokeTrack: [UUID: ReadingLine]])?
     nonisolated static let space = "karaoke-stage"
     /// Where the focus line sits, as a fraction of the stage height from the top.
     static let focusPoint: CGFloat = 0.3
@@ -194,6 +197,30 @@ private struct KaraokeStage: View {
     static let spacing: CGFloat = 36
     /// Bring the next line into focus half a second before its first word.
     static let lead = 0.5
+
+    private struct ReadingLine {
+        let words: [TimedWord]
+        let readings: [String?]
+    }
+
+    private struct ReadingRequest: Equatable {
+        let style: KaraokeReadingStyle
+        let lines: [UUID]
+        let texts: [KaraokeTrack: [String]]
+        let translationTarget: String
+
+        func generate() -> [KaraokeTrack: [UUID: ReadingLine]] {
+            Dictionary(uniqueKeysWithValues: texts.map { track, lyrics in
+                let words = lyrics.map(TimedWord.split)
+                let readings = TimedWord.pronunciations(for: words, style: style,
+                                                       languageHint: track.romanizationLanguage(translationTarget: translationTarget))
+                let annotated = zip(lines, zip(words, readings)).compactMap { id, line in
+                    line.1.contains(where: { $0 != nil }) ? (id, ReadingLine(words: line.0, readings: line.1)) : nil
+                }
+                return (track, Dictionary(uniqueKeysWithValues: annotated))
+            })
+        }
+    }
 
     var body: some View {
         let lines = song.lines.compactMap { line in line.span(track).map { (line: line, span: $0) } }
@@ -206,6 +233,13 @@ private struct KaraokeStage: View {
                 Button("Time Words", action: onTime).buttonStyle(.borderedProminent)
             }
         } else {
+            let main = display.single ?? track
+            let visibleTracks = display.single == nil ? [main, main.other] : [main]
+            let texts = readingStyle == .off ? [:] : Dictionary(uniqueKeysWithValues: visibleTracks.map { track in
+                (track, song.lines.map { $0.text(track) })
+            })
+            let request = ReadingRequest(style: readingStyle, lines: song.lines.map(\.id), texts: texts, translationTarget: song.target)
+            let readings = readingCache?.request == request ? readingCache?.tracks : nil
             let sides = speakerSides()
             let groups = Self.groups(lines.map(\.span))
             // Lines in the order they are laid out on screen.
@@ -237,6 +271,8 @@ private struct KaraokeStage: View {
                                 VStack(alignment: .leading, spacing: Self.groupSpacing) {
                                     ForEach(groups[group].lines, id: \.self) { index in
                                         let item = lines[index]
+                                        let mainReading = readings?[main]?[item.line.id]
+                                        let companionReading = readings?[main.other]?[item.line.id]
                                         Button {
                                             following = true
                                             playback.seek(to: item.span.lowerBound)
@@ -251,7 +287,8 @@ private struct KaraokeStage: View {
                                                 let time = playback.time
                                                 line(item.line, span: item.span, time: time, state: Self.state(item.span, time: time),
                                                      side: sides[item.line.speaker ?? ""] ?? .leading, showTag: showTag.contains(index),
-                                                     joined: joined.contains(index))
+                                                     joined: joined.contains(index), readings: mainReading?.readings ?? [],
+                                                     companionReading: companionReading)
                                             }
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .contentShape(.rect)
@@ -287,6 +324,11 @@ private struct KaraokeStage: View {
                     .onChange(of: target) { _, new in
                         if following { scrollTo(new, height: height) }
                     }
+                    .onChange(of: rowTops) { previous, current in
+                        if following, let oldTop = previous[target], let newTop = current[target], oldTop != newTop {
+                            scrollTo(target, height: height, animated: false)
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if !following {
                             Button("Follow Playback", systemImage: "location.fill") {
@@ -299,6 +341,7 @@ private struct KaraokeStage: View {
                     }
                 }
             }
+            .task(id: request) { readingCache = (request, request.generate()) }
             .alert("Playback Failed", isPresented: Binding(get: { playbackError != nil }, set: { if !$0 { playbackError = nil } })) {
                 Button("OK") { playbackError = nil }
             } message: { Text(playbackError ?? "") }
@@ -380,7 +423,8 @@ private struct KaraokeStage: View {
         return sides
     }
 
-    func line(_ line: LyricLine, span: ClosedRange<Double>, time: Double, state: LineState, side: HorizontalAlignment, showTag: Bool, joined: Bool = false) -> some View {
+    private func line(_ line: LyricLine, span: ClosedRange<Double>, time: Double, state: LineState, side: HorizontalAlignment,
+                      showTag: Bool, joined: Bool, readings: [String?], companionReading: ReadingLine?) -> some View {
         // The large, word-highlighted text: the timed track, or the single language chosen to show.
         let main = display.single ?? track
         let words = line.words(main)
@@ -395,10 +439,24 @@ private struct KaraokeStage: View {
             FlowLayout(alignment: side, lineSpacing: 6) {
                 ForEach(Array(words.enumerated()), id: \.offset) { index, word in
                     KaraokeWord(text: word.text + (word.space ? " " : ""), progress: progress(ranges[index], time: time),
-                                font: joined ? KaraokeWord.joinedFont : KaraokeWord.lyricFont)
+                                font: joined ? KaraokeWord.joinedFont : KaraokeWord.lyricFont,
+                                reading: readings.indices.contains(index) ? readings[index] : nil,
+                                showsReading: !readings.isEmpty, readingFont: joined ? .caption : .callout)
                 }
             }
-            if !companion.isEmpty {
+            if let companionReading {
+                FlowLayout(alignment: side, lineSpacing: 6) {
+                    ForEach(companionReading.words.indices, id: \.self) { index in
+                        let word = companionReading.words[index]
+                        VStack(spacing: 1) {
+                            Text(verbatim: companionReading.readings[index] ?? " ").font(.caption)
+                                .accessibilityHidden(true)
+                            Text(verbatim: word.text + (word.space ? " " : ""))
+                        }
+                    }
+                }
+                .font(joined ? .title3.weight(.semibold) : .title2.weight(.semibold)).foregroundStyle(.secondary)
+            } else if !companion.isEmpty {
                 Text(companion).font(joined ? .title3.weight(.semibold) : .title2.weight(.semibold)).foregroundStyle(.secondary).multilineTextAlignment(textAlignment)
             }
         }
@@ -438,22 +496,31 @@ private struct KaraokeWord: View {
     let text: String
     let progress: Double
     var font: Font = KaraokeWord.lyricFont
+    var reading: String? = nil
+    var showsReading = false
+    var readingFont = Font.callout
 
     var body: some View {
         let eased = progress * progress * (3 - 2 * progress)
         // Linear fill keeps the sweep moving at an even speed across word boundaries.
         let edge = progress * (1 + Self.feather)
-        Text(text).font(font).foregroundStyle(.primary.opacity(0.3))
-            .overlay {
-                Text(text).font(font).foregroundStyle(.primary)
-                    .mask {
-                        LinearGradient(stops: [.init(color: .black, location: min(1, max(0, edge - Self.feather))),
-                                               .init(color: .clear, location: min(1, max(0, edge)))],
-                                       startPoint: .leading, endPoint: .trailing)
-                    }
-                    .opacity(progress > 0 ? 1 : 0)
+        VStack(spacing: 2) {
+            if showsReading {
+                Text(verbatim: reading ?? " ").font(readingFont.weight(.semibold))
+                    .foregroundStyle(.primary.opacity(0.5 + progress * 0.4)).accessibilityHidden(true)
             }
-            .offset(y: -2 * eased)
+            Text(text).font(font).foregroundStyle(.primary.opacity(0.3))
+                .overlay {
+                    Text(text).font(font).foregroundStyle(.primary)
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: min(1, max(0, edge - Self.feather))),
+                                                   .init(color: .clear, location: min(1, max(0, edge)))],
+                                           startPoint: .leading, endPoint: .trailing)
+                        }
+                        .opacity(progress > 0 ? 1 : 0)
+                }
+        }
+        .offset(y: -2 * eased)
     }
 }
 
@@ -464,6 +531,7 @@ struct TransportBar: View {
     let playback: MusicPlayback
     let duration: Double
     var report: (String) -> Void
+    var readingStyle: Binding<KaraokeReadingStyle>? = nil
     @State private var scrub: Double?
 
     var body: some View {
@@ -485,6 +553,9 @@ struct TransportBar: View {
                     Text("0.5×").tag(Float(0.5)); Text("0.75×").tag(Float(0.75)); Text("1×").tag(Float(1))
                 }
                 .pickerStyle(.menu).fixedSize().help("Slow the song down to time words more precisely")
+                if let readingStyle {
+                    KaraokeReadingPicker(style: readingStyle)
+                }
                 if playback.loading { ProgressView().controlSize(.small) }
             }
             .buttonStyle(.borderless)
@@ -603,6 +674,7 @@ private struct KaraokeTimingView: View {
     /// Working copy of every line's words for the track. Key presses read and write this synchronously,
     /// so a fast press–release never reads a stale document value and drops the other half of the timing.
     @State private var draft: [[TimedWord]] = []
+    @State private var readings: [[String?]] = []
     /// The track `draft` was loaded for, so pending saves land on the right text after switching tracks.
     @State private var draftTrack = KaraokeTrack.original
     /// Lines edited in `draft` but not yet written to the document. Writing the document re-renders the
@@ -697,6 +769,7 @@ private struct KaraokeTimingView: View {
             WordTimingEditor(lineCount: song.lines.count,
                              text: { (song.lines[$0].text(track), song.lines[$0].tag) },
                              load: { words($0) },
+                             readings: readings,
                              save: { commit($0, $1, immediately: true) },
                              playback: playback,
                              duration: song.appleMusic?.duration ?? 0,
@@ -765,7 +838,8 @@ private struct KaraokeTimingView: View {
 
     func row(_ index: Int) -> some View {
         let line = song.lines[index]
-        return TimingRow(number: index + 1, tag: line.tag, words: words(index), companion: line.text(track.other),
+        return TimingRow(number: index + 1, tag: line.tag, words: words(index),
+                         readings: readings.indices.contains(index) ? readings[index] : [], companion: line.text(track.other),
                          cursorWord: cursor.line == index ? cursor.word : nil,
                          holdingWord: holding?.line == index ? holding?.word : nil,
                          loading: playback.loading,
@@ -789,7 +863,9 @@ private struct KaraokeTimingView: View {
         flushTask?.cancel(); flushTask = nil
         dirty = []
         draftTrack = track
-        draft = song.lines.map { $0.words(track) }
+        let lines = song.lines.map { $0.words(track) }
+        readings = TimedWord.romanizations(for: lines, languageHint: track.romanizationLanguage(translationTarget: song.target))
+        draft = lines
     }
 
     /// Whether any word of the track is timed, read from the working copy so it never lags behind presses.
@@ -959,6 +1035,7 @@ private struct TimingRow: View, @MainActor Equatable {
     let number: Int
     let tag: String?
     let words: [TimedWord]
+    let readings: [String?]
     let companion: String
     /// Index of the word under the cursor, when the cursor is on this line.
     let cursorWord: Int?
@@ -970,17 +1047,20 @@ private struct TimingRow: View, @MainActor Equatable {
     var onEdit: () -> Void
 
     static func == (a: Self, b: Self) -> Bool {
-        a.number == b.number && a.tag == b.tag && a.words == b.words && a.companion == b.companion
+        a.number == b.number && a.tag == b.tag && a.words == b.words && a.readings == b.readings && a.companion == b.companion
             && a.cursorWord == b.cursorWord && a.holdingWord == b.holdingWord && a.loading == b.loading
     }
 
     var body: some View {
+        let hasReadings = readings.contains { $0 != nil }
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text("\(number)").monospacedDigit().foregroundStyle(.tertiary).frame(width: 28, alignment: .trailing)
             VStack(alignment: .leading, spacing: 6) {
                 if let tag { Text(tag).font(.caption.weight(.semibold)).foregroundStyle(.tint) }
                 FlowLayout(spacing: 4, lineSpacing: 4) {
-                    ForEach(Array(words.enumerated()), id: \.offset) { position, word in chip(word, at: position) }
+                    ForEach(Array(words.enumerated()), id: \.offset) { position, word in
+                        chip(word, at: position, hasReadings: hasReadings)
+                    }
                 }
                 if !companion.isEmpty { Text(companion).font(.callout).foregroundStyle(.secondary) }
             }
@@ -1002,15 +1082,37 @@ private struct TimingRow: View, @MainActor Equatable {
         .background(cursorWord != nil ? AnyShapeStyle(.tint.opacity(0.08)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 10))
     }
 
-    func chip(_ word: TimedWord, at position: Int) -> some View {
+    func chip(_ word: TimedWord, at position: Int, hasReadings: Bool) -> some View {
         let isCursor = position == cursorWord, isHolding = position == holdingWord
-        return Text(word.text)
+        return TimingWordLabel(word: word.text, reading: readings.indices.contains(position) ? readings[position] : nil,
+                               hasReadings: hasReadings)
             .font(.title3.weight(isCursor ? .semibold : .regular))
             .padding(.horizontal, 7).padding(.vertical, 3)
             .foregroundStyle(isHolding ? AnyShapeStyle(.white) : word.isTimed ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             .background(isHolding ? AnyShapeStyle(.tint) : word.isTimed ? AnyShapeStyle(.tint.opacity(0.15)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 6))
             .overlay { if isCursor && !isHolding { RoundedRectangle(cornerRadius: 6).strokeBorder(.tint, lineWidth: 1.5) } }
+            .contentShape(.rect)
             .help(word.isTimed ? "\(word.start.map(KaraokeClock.display) ?? "…") – \(word.end.map(KaraokeClock.display) ?? "…")" : "Not timed")
             .onTapGesture { onJump(position) }
+    }
+}
+
+struct TimingWordLabel: View {
+    let word: String
+    let reading: String?
+    let hasReadings: Bool
+
+    var body: some View {
+        VStack(spacing: 1) {
+            if hasReadings {
+                // Reserve the same height for words without a reading so the lyrics line up.
+                Text(verbatim: reading ?? " ")
+                    .font(.caption2.weight(.medium))
+                    .opacity(0.8)
+            }
+            Text(verbatim: word)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: reading.map { "\(word), \($0)" } ?? word))
     }
 }
