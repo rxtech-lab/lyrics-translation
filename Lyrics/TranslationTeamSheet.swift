@@ -100,7 +100,7 @@ struct TranslationTeamSheet: View {
             .formStyle(.grouped)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle(AgentRole(id).title)
-            .confirmationDialog("Use \(binding.wrappedValue.provider) · \(binding.wrappedValue.model.isEmpty ? "Default model" : binding.wrappedValue.model) for every agent?",
+            .confirmationDialog("Use \(binding.wrappedValue.clientDisplayName) · \(binding.wrappedValue.model.isEmpty ? "Default model" : binding.wrappedValue.model) for every agent?",
                                 isPresented: Binding(get: { confirmApplyAll != nil }, set: { if !$0 { confirmApplyAll = nil } })) {
                 Button("Apply to All Agents") { if let source = confirmApplyAll { applyToAll(source) }; confirmApplyAll = nil }
             } message: { Text("This replaces the client and model of all six agents, including formatting.") }
@@ -108,12 +108,13 @@ struct TranslationTeamSheet: View {
     }
 
     private func applyToAll(_ source: AgentSetting) {
-        func copy(into target: inout AgentSetting) {
-            target.provider = source.provider; target.model = source.model
-            target.executable = source.executable; target.arguments = source.arguments
+        func configured(_ role: String) -> AgentSetting {
+            var setting = source
+            setting.id = role
+            return setting
         }
-        for index in song.agents.indices { copy(into: &song.agents[index]) }
-        var formatting = song.formatting; copy(into: &formatting); song.formatting = formatting
+        song.agents = song.agents.map { configured($0.id) }
+        song.formatting = configured(Self.formattingID)
     }
 }
 
@@ -134,7 +135,7 @@ private struct AgentRow: View {
             }
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(setting.provider).font(.callout)
+                Text(setting.clientDisplayName).font(.callout)
                 Text(setting.model.isEmpty ? "Default model" : setting.model).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }

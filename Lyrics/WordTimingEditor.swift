@@ -6,6 +6,7 @@ struct WordTimingEditor: View {
     let lineCount: Int
     let text: (Int) -> (text: String, tag: String?)
     let load: (Int) -> [TimedWord]
+    let readings: [[String?]]
     let save: (Int, [TimedWord]) -> Void
     let playback: MusicPlayback
     let duration: Double
@@ -180,11 +181,14 @@ struct WordTimingEditor: View {
     /// Every word of the line, including untimed ones, for selection.
     var wordStrip: some View {
         let tracks = trackLayout
+        let lineReadings = readings.indices.contains(line) ? readings[line] : []
+        let hasReadings = lineReadings.contains { $0 != nil }
         return FlowLayout(spacing: 6, lineSpacing: 6) {
             ForEach(Array(words.enumerated()), id: \.offset) { index, word in
                 let playing = playingWords.contains(index)
                 let color = trackColor(tracks.rows[index] ?? 0)
-                Text(word.text)
+                TimingWordLabel(word: word.text, reading: lineReadings.indices.contains(index) ? lineReadings[index] : nil,
+                                hasReadings: hasReadings)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .foregroundStyle(isSelected(index) || playing ? AnyShapeStyle(.white) : word.isTimed ? AnyShapeStyle(color) : AnyShapeStyle(.secondary))
                     .background(playing || isSelected(index) ? AnyShapeStyle(color.opacity(playing || index == selection ? 1 : 0.7)) : word.isTimed ? AnyShapeStyle(color.opacity(0.12)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: .rect(cornerRadius: 6))
@@ -195,6 +199,7 @@ struct WordTimingEditor: View {
                     .overlay {
                         if !word.isTimed { RoundedRectangle(cornerRadius: 6).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [3])).foregroundStyle(.secondary) }
                     }
+                    .contentShape(.rect)
                     .onTapGesture { select(index, modifiers: NSEvent.modifierFlags) }
                     .contextMenu { trackMenu(index) }
                     .accessibilityValue(playing ? "Playing, Track \((tracks.rows[index] ?? 0) + 1)" : "Track \((tracks.rows[index] ?? 0) + 1)")

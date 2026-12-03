@@ -33,7 +33,7 @@ struct OriginalLyricsSheet: View {
     private var isEmpty: Bool { rawLines.isEmpty }
     private var modelLabel: String {
         let setting = song.formatting
-        return "\(setting.provider) · \(setting.model.isEmpty ? "Default model" : setting.model)"
+        return "\(setting.clientDisplayName) · \(setting.model.isEmpty ? "Default model" : setting.model)"
     }
 
     var body: some View {
