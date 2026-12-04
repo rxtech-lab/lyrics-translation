@@ -656,10 +656,11 @@ struct StoryboardSettingsSheet: View {
                 }
                 if usesArtwork {
                     Section("Storyboard Images") {
-                        Picker("Image provider", selection: Binding(get: { provider }, set: selectProvider)) {
+                        Picker("Image provider", selection: $provider) {
                             Text("Use Artwork Settings").tag(nil as ArtworkConfiguration.Provider?)
                             ForEach(ArtworkConfiguration.Provider.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
                         }
+                        .onChange(of: provider) { resetModelForProvider() }
                         if provider == nil {
                             LabeledContent("Image model", value: defaultModelName)
                         } else if provider == .codex {
@@ -721,14 +722,13 @@ struct StoryboardSettingsSheet: View {
         }
     }
 
-    private func selectProvider(_ next: ArtworkConfiguration.Provider?) {
-        provider = next
+    private func resetModelForProvider() {
         models = []
-        if next == .flowcy, !FlowcyCapability.image.savedModelID.isEmpty {
+        if provider == .flowcy, !FlowcyCapability.image.savedModelID.isEmpty {
             let id = FlowcyCapability.image.savedModelID
             model = ArtworkModel(id: id, name: id, chat: false)
         } else {
-            model = next == defaults.provider && defaults.usesEndpoint ? defaults.model : nil
+            model = provider == defaults.provider && defaults.usesEndpoint ? defaults.model : nil
         }
     }
 
