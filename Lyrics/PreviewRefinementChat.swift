@@ -112,7 +112,6 @@ struct PreviewShotStrip: View {
                     ForEach(scenes) { scene in
                         Button {
                             if currentID != scene.id { seek(scene.start) }
-                            selected = scene
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Label(scene.title, systemImage: scene.medium == .image ? "photo" : "film")
@@ -127,6 +126,9 @@ struct PreviewShotStrip: View {
                         .id(scene.id)
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(currentID == scene.id ? .isSelected : [])
+                        .contextMenu {
+                            Button("Refine…", systemImage: "pencil") { selected = scene }
+                        }
                         .popover(isPresented: Binding(get: { selected?.id == scene.id }, set: { if !$0, selected?.id == scene.id { selected = nil } })) {
                             SceneRefinementPopover(item: chat.shots.first { $0.id == scene.id } ?? ShotRefinement(scene: scene, medium: scene.medium)) {
                                 chat.queue($0)

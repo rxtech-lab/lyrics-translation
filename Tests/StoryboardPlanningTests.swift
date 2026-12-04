@@ -22,6 +22,7 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         XCTAssertFalse(window.isSheet)
         XCTAssertTrue(window.styleMask.contains(.resizable))
+        XCTAssertEqual(window.titleVisibility, .hidden)
         XCTAssertEqual(window.tabbingMode, .disallowed)
         let host = try XCTUnwrap(window.contentViewController as? NSHostingController<LyricVideoView>)
         editor.updateTitle("First Song")
@@ -49,6 +50,67 @@ final class StoryboardPlanningTests: XCTestCase {
         editor.open(song: song, title: "First Song", recoveringBoards: .constant([:]))
         XCTAssertNotNil(editor.window)
         XCTAssertFalse(editor.window === window)
+    }
+
+    @MainActor func testWorkspaceToolbarsAndCreateSheet() async throws {
+        let video = LyricVideoWindow()
+        let karaoke = KaraokeWindow()
+        defer { video.window?.close(); karaoke.window?.close() }
+        video.open(song: .constant(Song()), title: "Library Test", recoveringBoards: .constant([:]))
+        let library = try XCTUnwrap(video.window)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(library.attachedSheet)
+        let create = try XCTUnwrap(library.toolbar?.items.first { $0.label == "Create" }?.view)
+        try click(create, in: library)
+        try await Task.sleep(for: .milliseconds(500))
+        let sheet = try XCTUnwrap(library.attachedSheet)
+        XCTAssertTrue(sheet.isSheet)
+        library.endSheet(sheet)
+        karaoke.open(song: .constant(Song()), title: "Timing Test")
+        let timing = try XCTUnwrap(karaoke.window)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(timing.isSheet)
+        XCTAssertEqual(timing.titleVisibility, .hidden)
+        XCTAssertTrue(timing.styleMask.contains(.resizable))
+        XCTAssertNotNil(timing.toolbar)
+        karaoke.open(song: .constant(Song()), title: "Timing Test")
+        XCTAssertTrue(karaoke.window === timing)
+        timing.performClose(nil)
+        XCTAssertNil(karaoke.window)
+        XCTAssertTrue(library.isVisible)
+    }
+
+    /// Deliver a click to this window without moving the system pointer.
+    @MainActor private func click(_ view: NSView, at point: NSPoint? = nil, in window: NSWindow) throws {
+        let location = view.convert(point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(try event(.leftMouseDown))
+    }
+
+    @MainActor func testClickingASceneSeeksWithoutOpeningRefinement() async throws {
+        let first = PreviewScene(VideoStoryboard.Shot(id: "a", start: 0, end: 8, title: "First scene"))
+        let second = PreviewScene(VideoStoryboard.Shot(id: "b", start: 8, end: 16, title: "Second scene"))
+        var selection: PreviewScene?
+        var seek: Double?
+        let root = PreviewShotStrip(session: MotionVideoPreviewSession(), scenes: [first, second],
+                                    chat: PreviewRefinementChat(), selected: Binding(get: { selection }, set: { selection = $0 })) { seek = $0 }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 400, height: 52))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        let view = host.view
+        try click(view, at: NSPoint(x: 150, y: view.bounds.midY), in: window)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(seek, second.start)
+        XCTAssertNil(selection)
     }
 
     @MainActor func testLyricSelectionInStoryboardAndVideo() throws {

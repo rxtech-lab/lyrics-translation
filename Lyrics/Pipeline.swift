@@ -50,9 +50,7 @@ struct TranslationRhymePlan: Codable {
     }
     func validate(lineCount: Int) throws {
         guard conflicts.isEmpty else {
-            throw PipelineError.rhymeConflict("Cannot satisfy rhymes within the selected lines. " + conflicts.map {
-                "Lines \($0.lines.map(String.init).joined(separator: ", ")): \($0.reason)"
-            }.joined(separator: "; ") + " Select the affected partner lines together and translate again, or revise the rhyme instructions.")
+            throw PipelineError.rhymeConflict(conflicts)
         }
         guard Set(groups.map(\.id)).count == groups.count,
               groups.allSatisfy({ ["end", "internal"].contains($0.kind) && !$0.lines.isEmpty && Set($0.lines).count == $0.lines.count &&
@@ -163,11 +161,16 @@ enum LenientJSON {
 }
 enum PipelineError: LocalizedError {
     case invalid(String)
-    case rhymeConflict(String)
+    case rhymeConflict([TranslationRhymePlan.Conflict])
     case sourceChanged
     var errorDescription: String? {
         switch self {
-        case .invalid(let text), .rhymeConflict(let text): return text
+        case .invalid(let text): return text
+        case .rhymeConflict(let conflicts):
+            return conflicts.map { conflict in
+                let numbers = conflict.lines.map(String.init).joined(separator: ", ")
+                return numbers.isEmpty ? conflict.reason : "Lines \(numbers): \(conflict.reason)"
+            }.joined(separator: "\n\n")
         case .sourceChanged: return "The original lyrics changed. Resume the translation to use the current lines."
         }
     }
@@ -205,6 +208,13 @@ enum PipelineError: LocalizedError {
     func resume(_ job: TranslationJob, song: Binding<Song>) {
         let existing = Set(song.wrappedValue.lines.map(\.id))
         start(song: song, instruction: job.instruction, retryIDs: Set(job.pendingIDs).intersection(existing), jobID: job.id)
+    }
+    func resolve(_ id: UUID, reopening partners: Set<UUID>, instruction: String, song: Binding<Song>) {
+        guard !running, let job = song.wrappedValue.jobs.first(where: { $0.id == id }),
+              job.needsRhymeResolution else { return }
+        let available = Set(job.rhymePartners(in: song.wrappedValue.lines).map(\.id))
+        guard partners.isSubset(of: available) else { return }
+        start(song: song, instruction: instruction, retryIDs: Set(job.pendingIDs).union(partners), jobID: id)
     }
     private func updateJob(_ change: (inout TranslationJob) -> Void) {
         guard let jobSong, let jobID, let index = jobSong.wrappedValue.jobs.firstIndex(where: { $0.id == jobID }) else { return }
@@ -423,7 +433,7 @@ enum PipelineError: LocalizedError {
             (retryIDs == nil || retryIDs!.contains($0.id))
         }.map(\.id))
         guard !pendingTranslationIDs.isEmpty else { canRetryTranslation = false; status = "No lines to translate"; return }
-        let editableRhymeLines = savedJob.map { Set($0.lineIDs) } ?? scope ?? retryIDs ?? (resume ? pendingTranslationIDs : nil)
+        let editableRhymeLines = scope ?? retryIDs ?? (resume ? pendingTranslationIDs : nil)
         let remaining = song.wrappedValue.lines.filter { $0.translated.isEmpty }.count
         if resume && remaining == 0 { status = "Every line is already translated"; return }
         running = true; error = nil; transcript = ""; canRetryTranslation = false
@@ -437,7 +447,21 @@ enum PipelineError: LocalizedError {
         jobSong = song
         if let jobID, song.wrappedValue.jobs.contains(where: { $0.id == jobID }) {
             self.jobID = jobID
-            updateJob { $0.state = .running; $0.pendingIDs = ordered; $0.status = "Resuming"; $0.error = nil }
+            let originalIDs = Set(savedJob?.lineIDs ?? [])
+            let included = originalIDs.union(ordered)
+            let jobLines = song.wrappedValue.lines.map(\.id).filter { included.contains($0) }
+            updateJob {
+                $0.state = .running
+                if included != originalIDs {
+                    $0.lineIDs = jobLines
+                    $0.title = "Translate \(jobLines.count) lines"
+                }
+                $0.pendingIDs = ordered
+                $0.status = "Resuming"
+                $0.error = nil
+                $0.rhymeConflictIDs = nil
+                $0.instruction = instruction
+            }
         } else {
             var job = TranslationJob(title: instruction.isEmpty ? title : title + " · with instructions", instruction: instruction, lineIDs: ordered)
             job.useFlowcy = useFlowcy
@@ -496,7 +520,8 @@ enum PipelineError: LocalizedError {
                 Identify the end-rhyme scheme (AABB, ABAB, etc.) and assign a concrete target-language rhyme sound
                 and candidate ending words to each group in \(song.wrappedValue.target). Preserve rhyme relationships,
                 not necessarily the source-language sounds. Do not invent rhymes in unrhymed passages.
-                Existing translations of lines not being replaced are fixed anchors; choose compatible sounds.
+                Existing translations outside the editable scope are fixed anchors. Choose compatible sounds.
+                Replan the endings of editable lines together, even when they already have translations.
                 Scope: only the editable line numbers listed below; all other translations are fixed.
                 Editable line numbers: \(song.wrappedValue.lines.enumerated().filter { pendingTranslationIDs.contains($0.element.id) }.map { $0.offset + 1 }).
                 Every genuine source rhyme relationship touching an editable line must belong to a group, including internal rhymes.
@@ -584,6 +609,7 @@ enum PipelineError: LocalizedError {
                         updateJob { $0.status = status }
                         continue
                     }
+                    if line.translated != revised { song.wrappedValue.lines[index].translationTiming = nil }
                     song.wrappedValue.lines[index].translated = revised
                     song.wrappedValue.lines[index].review = review + "\n\nRhyme verification: " + rhymeFeedback
                     song.wrappedValue.lines[index].approved = false
@@ -596,6 +622,9 @@ enum PipelineError: LocalizedError {
                     status = "Ready for your review"
                     finishJob(.completed)
                 } else {
+                    let failedNumbers = Set(source.enumerated().compactMap { rhymeFailures[$0.element.id] == nil ? nil : $0.offset + 1 })
+                    let affected = Set(plan.groups.filter { !failedNumbers.isDisjoint(with: $0.lines) }.flatMap(\.lines)).union(failedNumbers)
+                    updateJob { $0.rhymeConflictIDs = source.enumerated().compactMap { affected.contains($0.offset + 1) ? $0.element.id : nil } }
                     self.error = song.wrappedValue.lines.compactMap { rhymeFailures[$0.id] }.joined(separator: "\n\n")
                     canRetryTranslation = true
                     status = "Remaining lines processed · \(pendingTranslationIDs.count) line\(pendingTranslationIDs.count == 1 ? "" : "s") need rhyme review"
@@ -608,7 +637,9 @@ enum PipelineError: LocalizedError {
                     finishJob(.stopped)
                     return
                 }
-                if case PipelineError.rhymeConflict = error {
+                if case PipelineError.rhymeConflict(let conflicts) = error {
+                    let affected = Set(conflicts.flatMap(\.lines))
+                    updateJob { $0.rhymeConflictIDs = source.enumerated().compactMap { affected.contains($0.offset + 1) ? $0.element.id : nil } }
                     self.error = error.localizedDescription
                     canRetryTranslation = false
                     status = "Translation blocked · rhyme constraints need changes"

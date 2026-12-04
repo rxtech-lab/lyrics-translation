@@ -46,8 +46,8 @@ let blocked = TranslationRhymePlan(groups: scopedPlan.groups,
 do {
     try blocked.validate(lineCount: 3)
     fatalError("Relevant conflict should block translation")
-} catch PipelineError.rhymeConflict(let message) {
-    assert(message.contains("1, 2"))
+} catch PipelineError.rhymeConflict(let conflicts) {
+    assert(conflicts.count == 1 && conflicts[0].lines == [1, 2])
 } catch { fatalError("Expected nonretryable rhyme conflict") }
 let encoded = try JSONEncoder().encode(scopedPlan)
 let restored = try JSONDecoder().decode(TranslationRhymePlan.self, from: encoded)

@@ -67,6 +67,29 @@ struct TranslationJob: Codable, Identifiable, Hashable {
     var status = "Starting"
     var error: String?
 
+    /// Stable identities captured when the planner or verifier reports a rhyme problem.
+    var rhymeConflictIDs: [UUID]?
+
+    var needsRhymeResolution: Bool {
+        state == .failed && (rhymeConflictIDs != nil ||
+            status == "Translation blocked · rhyme constraints need changes" || status.hasSuffix("need rhyme review"))
+    }
+
+    func rhymePartners(in lines: [LyricLine]) -> [LyricLine] {
+        let affected: Set<UUID>
+        if let rhymeConflictIDs {
+            affected = Set(rhymeConflictIDs)
+        } else {
+            // Older jobs only saved the planner's diagnostic. Read its formatted headers,
+            // never unrelated numbers from the model's free-form explanation.
+            let headers = (error ?? "").matches(of: #/(?:Cannot satisfy rhymes within the selected lines\. |; )Lines (\d+(?:, \d+)*):/#)
+            let numbers = Set(headers.flatMap { $0.1.components(separatedBy: ", ").compactMap(Int.init) })
+            affected = Set(lines.enumerated().compactMap { numbers.contains($0.offset + 1) ? $0.element.id : nil })
+        }
+        let partners = affected.subtracting(pendingIDs)
+        return lines.filter { partners.contains($0.id) && !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     init(title: String, instruction: String, lineIDs: [UUID]) {
         self.title = title
         self.instruction = instruction

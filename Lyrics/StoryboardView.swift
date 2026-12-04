@@ -450,7 +450,9 @@ private struct RefineReferenceButton: View {
             draft = instructions ?? ""
             showing = true
         }
-        .controlSize(.small)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.plain)
+        .help("Refine \(title)")
         .accessibilityLabel("Refine \(title)")
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 12) {

@@ -111,6 +111,7 @@ struct WordTimingEditor: View {
         .navigationTitle("Line \(line + 1) Timing")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                lineNavigator
                 // Window-level shortcuts take precedence over the Edit menu, so ⌘Z undoes timing edits here.
                 Button("Undo", systemImage: "arrow.uturn.backward") { undo() }
                     .keyboardShortcut("z", modifiers: .command)
@@ -146,14 +147,8 @@ struct WordTimingEditor: View {
     var header: some View {
         let info = text(line)
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let tag = info.tag { Text(tag).font(.caption.weight(.semibold)).foregroundStyle(.tint) }
-                    Text(info.text).font(.title2.weight(.semibold))
-                }
-                Spacer(minLength: 0)
-                lineNavigator
-            }
+            if let tag = info.tag { Text(tag).font(.caption.weight(.semibold)).foregroundStyle(.tint) }
+            Text(info.text).font(.title2.weight(.semibold))
             Text("Click a word from another line to edit it. Drag a word to move it, drag its edges to trim. Drag the empty track or ⇧/⌘-click to select several; right-click the selection to merge tracks. ← → select · ⌘← ⌘→ previous/next line · [ ] set start/end at playhead · Return plays the word")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -161,7 +156,6 @@ struct WordTimingEditor: View {
         .padding(.horizontal, 20).padding(.vertical, 14)
     }
 
-    /// Previous/next line buttons, shown in the header because toolbar items don't appear in this sheet.
     var lineNavigator: some View {
         HStack(spacing: 8) {
             Button("Previous Line", systemImage: "chevron.left") { open(line - 1) }
@@ -175,7 +169,6 @@ struct WordTimingEditor: View {
                 .help("Next line (⌘→)")
         }
         .labelStyle(.iconOnly)
-        .controlSize(.large)
     }
 
     /// Every word of the line, including untimed ones, for selection.

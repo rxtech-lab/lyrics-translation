@@ -2,52 +2,24 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// Owned by the document editor so each document has one independent video workspace.
-@MainActor @Observable final class LyricVideoWindow: NSObject, NSWindowDelegate {
-    private(set) var window: NSWindow?
+typealias LyricVideoWindow = DocumentWorkspaceWindow<LyricVideoView>
 
+extension DocumentWorkspaceWindow where Content == LyricVideoView {
     func open(song: Binding<Song>, title: String, recoveringBoards: Binding<[UUID: StoryboardStudio]>) {
-        if let window {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-            return
+        show(title: title, size: NSSize(width: 1280, height: 820)) { window in
+            LyricVideoView(song: song, title: title, recoveringBoards: recoveringBoards) { [weak window] busy in
+                window?.standardWindowButton(.closeButton)?.isEnabled = !busy
+            }
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        let view = LyricVideoView(song: song, title: title, recoveringBoards: recoveringBoards) { [weak window] busy in
-            window?.standardWindowButton(.closeButton)?.isEnabled = !busy
-        }
-        window.contentViewController = NSHostingController(rootView: view)
-        window.tabbingMode = .disallowed
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        self.window = window
-        updateTitle(title)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    func updateTitle(_ title: String) {
-        guard let window else { return }
-        window.title = title.isEmpty ? "Lyric Video" : "Lyric Video — \(title)"
-        if let host = window.contentViewController as? NSHostingController<LyricVideoView>, host.rootView.title != title {
-            host.rootView.title = title
-        }
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.standardWindowButton(.closeButton)?.isEnabled == true
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        window?.contentViewController = nil
-        window = nil
     }
 }
 
+private enum VideoPage: Hashable { case storyboard, preview, versions(UUID) }
+
 /// Lyric video whose composition can be written by a director agent and rendered by MotionSwift.
-struct LyricVideoView: View {
+struct LyricVideoView: DocumentWorkspaceContent {
+    static let windowName = "Lyric Video"
+
     @Binding var song: Song
     var title: String
     @Binding var recoveringBoards: [UUID: StoryboardStudio]
@@ -67,7 +39,9 @@ struct LyricVideoView: View {
     @State private var choosingLook = false
     /// The storyboard being planned or reviewed.
     @State private var studio: StoryboardStudio?
-    @State private var showingLibrary = false
+    @State private var path: [VideoPage] = []
+    @State private var creating = false
+    @State private var importingSetupAudio = false
     @State private var showingVersions = false
     @State private var configuringDirector = false
     @State private var configuringStoryboard = false
@@ -122,51 +96,44 @@ struct LyricVideoView: View {
     private var audioReady: Bool { useAppleMusic && hasAppleMusic || audioFile != nil }
 
     var body: some View {
-        VStack(spacing: 0) {
-            navigationBar
-            Group {
-                if let session { previewContent(session) }
-                else if let studio { StoryboardView(studio: studio, director: director) { configuringStoryboard = true }.id(studio.id) }
-                else { setupContent }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
-            .disabled(busy && !refiningPreview)
-            .overlay { if busy && !refiningPreview { progressOverlay } }
+        NavigationStack(path: Binding(get: { path }, set: navigate)) {
+            VideoLibraryView(song: $song, canOpen: audioReady, openVideo: openVideo,
+                             openStoryboard: { open($0) })
+                .navigationTitle("Library")
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if !audioReady && (!song.videoHistory.isEmpty || !song.storyboards.isEmpty) {
+                            Button("Choose Audio…", systemImage: "waveform") { importing = true }
+                        }
+                        Button("Create", systemImage: "plus") { creating = true }
+                    }
+                }
+                .navigationDestination(for: VideoPage.self) { page in
+                    switch page {
+                    case .preview:
+                        if let session { previewPage(session) }
+                    case .storyboard:
+                        if let studio { storyboardPage(studio) }
+                    case .versions(let family):
+                        VideoVersionsList(song: $song, familyID: family, playing: nil, canOpen: audioReady,
+                                          openVideo: openVideo, restore: { version in
+                            if let board = song.storyboards.first(where: { $0.id == family }) { open(board, restoring: version) }
+                        }, deleteVersion: { song.deleteStoryboardVersion($0, of: family) })
+                    }
+                }
         }
+        .disabled(busy && !refiningPreview)
+        .overlay { if busy && !refiningPreview { progressOverlay } }
         .frame(minWidth: 1080, idealWidth: 1280, minHeight: 720, idealHeight: 820)
+        .sheet(isPresented: $creating) { createSheet }
         .onChange(of: busy) { onBusyChange(busy) }
         .sensoryFeedback(.success, trigger: finished)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
-            switch result { case .success(let url): importAudio(url); case .failure(let failure): error = failure.localizedDescription }
-        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], onCompletion: handleAudioImport)
         .sheet(isPresented: $exporting) {
             ExportVideoSheet(resolution: $exportResolution, fps: $exportFPS, workers: $exportWorkers, duration: audioFile == nil ? song.appleMusic?.duration : nil,
                              silent: appleMusicPreview) { export() }
         }
-        .sheet(isPresented: $configuringStoryboard, onDismiss: { artworkConfiguration = .load() }) {
-            StoryboardSettingsSheet(mode: studio.flatMap { VideoLyricMode(rawValue: $0.board.track) } ?? lyricMode,
-                                    imageModel: studio.map { $0.board.imageModel } ?? storyboardImageModel,
-                                    usesArtwork: (studio?.board.look ?? look).style.usesArtwork) { mode, model in
-                if let studio {
-                    changeStoryboardSettings(studio, mode: mode, model: model)
-                } else {
-                    lyricMode = mode
-                    storyboardImageModel = model
-                }
-            }
-        }
         .sheet(isPresented: $showingDirectorActivity) { directorActivitySheet }
-        .sheet(isPresented: $choosingLook) {
-            VideoLookSheet(look: studio?.board.look ?? look) { next in
-                look = next
-                studio?.change(look: next)
-            }
-        }
-        .sheet(isPresented: $showingLibrary) {
-            VideoLibrarySheet(song: $song, canOpen: audioReady, openVideo: openVideo, openStoryboard: { open($0) },
-                              restore: { open($0, restoring: $1) })
-        }
         .sheet(isPresented: $showingVersions) {
             if let family = session != nil ? script?.familyID : studio?.id {
                 VideoVersionsSheet(song: $song, familyID: family, playing: session == nil ? nil : script?.id, canOpen: audioReady, openVideo: openVideo,
@@ -177,17 +144,11 @@ struct LyricVideoView: View {
                 })
             }
         }
-        .sheet(isPresented: $configuringDirector) { DirectorSheet(setting: director) }
         .sheet(isPresented: Binding(get: { publishingVideo != nil }, set: { if !$0 {
             if let publishingVideo { try? FileManager.default.removeItem(at: publishingVideo.deletingLastPathComponent()) }
             publishingVideo = nil
         } })) {
             ShareLyricsSheet(song: $song, title: title, initialVideoURL: publishingVideo, initialVideoHasAudio: publishingVideoHasAudio)
-        }
-        .sheet(isPresented: $stylingKaraoke) {
-            let current = script.flatMap(KaraokeVideoStyle.from)
-            KaraokeVideoStyleSheet(style: current ?? .load(), editing: current != nil, silent: audioFile == nil,
-                                   makePreview: { try await karaokePreview($0, engine: $1) }) { buildKaraoke($0) }
         }
         .onChange(of: stylingKaraoke) { _, open in
             // The karaoke sheet plays its own preview; stop this one so they don't play over each other.
@@ -195,7 +156,7 @@ struct LyricVideoView: View {
             if appleMusicPreview { MusicPlayback.shared.pause() }
             Task { try? await session?.pause() }
         }
-        .alert("Lyric Video", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil; directorFailed = false } })) {
+        .alert("Lyric Video", isPresented: Binding(get: { !creating && error != nil }, set: { if !$0 { error = nil; directorFailed = false } })) {
             if directorFailed { Button("Use Built-in Style") { directorFailed = false; build(.builtIn) } }
             if directorFailed, let runLog { Button("Show Log") { NSWorkspace.shared.activateFileViewerSelecting([runLog]) } }
             Button("OK", role: .cancel) { error = nil; directorFailed = false }
@@ -221,45 +182,100 @@ struct LyricVideoView: View {
         }
     }
 
-    private var navigationBar: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if session != nil || studio != nil {
-                    Button("Back", systemImage: "chevron.left") { back() }.labelStyle(.iconOnly)
+    private func navigate(to next: [VideoPage]) {
+        guard !busy else { return }
+        if path.contains(.preview), !next.contains(.preview) {
+            closePreview()
+            script = nil
+            if let studio, let mode = VideoLyricMode(rawValue: studio.board.track) { lyricMode = mode }
+        }
+        if path.contains(.storyboard), !next.contains(.storyboard) { closeStudio() }
+        path = next
+    }
+
+    private var createSheet: some View {
+        NavigationStack {
+            setupContent
+                .navigationTitle("Create Lyric Video")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { creating = false } }
                 }
-                Text(session == nil && studio?.board.needsDesignReview == true ? "Character and Scene Design" :
-                     session == nil && studio != nil ? "Storyboard" : "Lyric Video").font(.headline)
-                Spacer(minLength: 16)
-                if session == nil, let studio {
+        }
+        .frame(minWidth: 900, idealWidth: 1000, minHeight: 620, idealHeight: 720, maxHeight: .infinity)
+        .sheet(isPresented: $configuringDirector) { DirectorSheet(setting: director) }
+        .sheet(isPresented: $configuringStoryboard, onDismiss: { artworkConfiguration = .load() }) { storyboardSettings }
+        .sheet(isPresented: $choosingLook) { lookSheet }
+        .sheet(isPresented: $stylingKaraoke) { karaokeStyleSheet }
+        .fileImporter(isPresented: $importingSetupAudio, allowedContentTypes: [.audio], onCompletion: handleAudioImport)
+        .alert("Audio", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(error ?? "") }
+    }
+
+    private func previewPage(_ session: MotionVideoPreviewSession) -> some View {
+        previewContent(session)
+            .navigationTitle("Lyric Video")
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Group {
+                        if let label = versionsLabel {
+                            Button(label, systemImage: "clock.arrow.circlepath") { showingVersions = true }
+                        }
+                        if let script, KaraokeVideoStyle.from(script) != nil {
+                            Button("Karaoke Style…", systemImage: "textformat.size") { stylingKaraoke = true }
+                        }
+                        Button("Publish…", systemImage: "square.and.arrow.up") { export(forPublishing: true) }
+                        Button(appleMusicPreview ? "Export Silent MP4…" : "Export MP4…", systemImage: "square.and.arrow.down") { exporting = true }
+                    }
+                    .disabled(busy)
+                }
+            }
+            .sheet(isPresented: $stylingKaraoke) { karaokeStyleSheet }
+            .navigationBarBackButtonHidden(busy)
+    }
+
+    private func storyboardPage(_ studio: StoryboardStudio) -> some View {
+        StoryboardView(studio: studio, director: director) { configuringStoryboard = true }
+            .id(studio.id)
+            .navigationTitle(studio.board.needsDesignReview ? "Character and Scene Design" : "Storyboard")
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
                     storyboardMenus(studio)
                     if !studio.board.shots.isEmpty {
                         Button("Preview Video", systemImage: "play.rectangle") { create(studio.board) }
-                            .buttonStyle(.borderedProminent)
                             .disabled(!studio.isReady || !studio.board.problems.isEmpty)
                     }
-                } else if let label = versionsLabel {
-                    Button(label, systemImage: "clock.arrow.circlepath") { showingVersions = true }
-                } else if session == nil, !song.videoHistory.isEmpty || !song.storyboards.isEmpty {
-                    Button("Library", systemImage: "square.grid.2x2") { showingLibrary = true }
-                }
-                if project != nil, let script, KaraokeVideoStyle.from(script) != nil {
-                    Button("Karaoke Style…", systemImage: "textformat.size") { stylingKaraoke = true }
-                }
-                if project != nil {
-                    Button("Publish…", systemImage: "square.and.arrow.up") { export(forPublishing: true) }
-                    Button(appleMusicPreview ? "Export Silent MP4…" : "Export MP4…") { exporting = true }
-                        .buttonStyle(.borderedProminent)
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
-            .disabled(busy)
-            Divider()
+            .sheet(isPresented: $configuringStoryboard, onDismiss: { artworkConfiguration = .load() }) { storyboardSettings }
+            .sheet(isPresented: $choosingLook) { lookSheet }
+            .navigationBarBackButtonHidden(busy)
+    }
+
+    private var storyboardSettings: some View {
+        StoryboardSettingsSheet(mode: studio.flatMap { VideoLyricMode(rawValue: $0.board.track) } ?? lyricMode,
+                                imageModel: studio.map { $0.board.imageModel } ?? storyboardImageModel,
+                                usesArtwork: (studio?.board.look ?? look).style.usesArtwork) { mode, model in
+            if let studio {
+                changeStoryboardSettings(studio, mode: mode, model: model)
+            } else {
+                lyricMode = mode
+                storyboardImageModel = model
+            }
         }
-        .background(.bar)
+    }
+
+    private var lookSheet: some View {
+        VideoLookSheet(look: studio?.board.look ?? look) { next in
+            look = next
+            studio?.change(look: next)
+        }
+    }
+
+    private var karaokeStyleSheet: some View {
+        let current = script.flatMap(KaraokeVideoStyle.from)
+        return KaraokeVideoStyleSheet(style: current ?? .load(), editing: current != nil, silent: audioFile == nil,
+                               makePreview: { try await karaokePreview($0, engine: $1) }) { buildKaraoke($0) }
     }
 
     @ViewBuilder private func storyboardMenus(_ studio: StoryboardStudio) -> some View {
@@ -371,7 +387,7 @@ struct LyricVideoView: View {
                         LabeledContent("Audio") {
                             Menu(useAppleMusic && hasAppleMusic ? "Apple Music · silent export" : audioFile?.lastPathComponent ?? "None") {
                                 if hasAppleMusic { Button("Apple Music · silent export") { useAppleMusic = true; clearAudio() } }
-                                Button("Choose File…") { importing = true }
+                                Button("Choose File…") { importingSetupAudio = true }
                             }
                             .fixedSize()
                         }
@@ -421,7 +437,7 @@ struct LyricVideoView: View {
                     .disabled(!audioReady)
                     Spacer()
                     if !audioReady {
-                        Button("Choose Audio…", systemImage: "waveform") { importing = true }.buttonStyle(.borderedProminent)
+                        Button("Choose Audio…", systemImage: "waveform") { importingSetupAudio = true }.buttonStyle(.borderedProminent)
                     } else if kind == .karaoke {
                         Button("Style Karaoke…", systemImage: "textformat.size") { stylingKaraoke = true }
                             .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
@@ -595,6 +611,13 @@ struct LyricVideoView: View {
     private enum Request { case create(VideoStoryboard), revise(notes: String, shots: [ShotRefinement], context: String), repair(String) }
     private static let builtInName = "Built-in"
 
+    private func handleAudioImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url): importAudio(url)
+        case .failure(let failure): error = failure.localizedDescription
+        }
+    }
+
     private func importAudio(_ url: URL) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -622,6 +645,7 @@ struct LyricVideoView: View {
         board.imageModel = storyboardImageModel
         board.planningMode = planningMode
         board.imageGeneration = StoryboardImageGeneration(parallelWorkers: imageWorkers, shotsPerImage: shotsPerImage)
+        creating = false
         open(board)
     }
 
@@ -644,20 +668,26 @@ struct LyricVideoView: View {
     }
 
     private func open(_ board: VideoStoryboard, restoring version: VideoStoryboard? = nil) {
-        if session != nil { closePreview() }
         let mode = VideoLyricMode(rawValue: (version ?? board).track) ?? .original
         lyricMode = mode
         run(status: "Opening storyboard…") {
             let duration = try await audioDuration()
             let lines = try Self.storyboardLines(song: song, mode: mode, duration: duration)
             try Task.checkCancellation()
-            studio?.close()
             let current = song.storyboards.first { $0.id == board.id } ?? board
-            let next = recoveringBoards[board.id] ?? StoryboardStudio(board: current, song: $song, title: title, lines: lines, duration: duration)
+            let active = studio.flatMap { $0.id == board.id ? $0 : nil }
+            let next = active ?? recoveringBoards[board.id] ?? StoryboardStudio(board: current, song: $song, title: title, lines: lines, duration: duration)
+            if studio !== next { studio?.close() }
             next.loadTimeline(lines, duration: duration)
             if let version { next.restore(version) }
+            if path.last == .preview {
+                closePreview()
+                script = nil
+                path.removeLast()
+            }
             studio = next
-            next.open(director.wrappedValue)
+            if path.last != .storyboard { path.append(.storyboard) }
+            if active == nil { next.open(director.wrappedValue) }
         }
     }
 
@@ -673,13 +703,6 @@ struct LyricVideoView: View {
     }
 
     private func closeStudio() { studio?.close(); studio = nil }
-
-    /// Preview → its storyboard → setup.
-    private func back() {
-        guard session != nil else { closeStudio(); return }
-        closePreview()
-        if let id = script?.storyboardID, let board = song.storyboards.first(where: { $0.id == id }) { open(board) }
-    }
 
     private func create(_ board: VideoStoryboard) { direct(.create(board)) }
 
@@ -709,6 +732,7 @@ struct LyricVideoView: View {
     }
 
     private func build(_ source: Source) {
+        creating = false
         run(status: "Preparing video…") {
             let data = try await loadSong()
             let chosen: LyricVideoScript
@@ -722,6 +746,7 @@ struct LyricVideoView: View {
 
     /// Creates a karaoke video, or restyles the open one in place so Saved Videos keeps a single entry for it.
     private func buildKaraoke(_ style: KaraokeVideoStyle) {
+        creating = false
         let current = script.flatMap { KaraokeVideoStyle.from($0) != nil ? $0 : nil }
         run(status: "Preparing karaoke video…") {
             let data = try await loadSong()
@@ -793,7 +818,6 @@ struct LyricVideoView: View {
                     video.note = approved.versionNote
                     try await present(video, data: data, validate: true)
                     save(video)
-                    closeStudio()
                     return
                 }
                 if let previous, let lettering {
@@ -805,7 +829,6 @@ struct LyricVideoView: View {
                     do {
                         try await present(video, data: data, validate: true)
                         save(video)
-                        closeStudio()
                         return
                     } catch {
                         // The saved lettering no longer runs with this plan, so the director writes it again.
@@ -914,7 +937,6 @@ struct LyricVideoView: View {
                         previewChat.shots = []
                         previewChat.draft = ""
                     }
-                    closeStudio()
                     return
                 }
             }
@@ -1139,6 +1161,7 @@ struct LyricVideoView: View {
             selectedScene = nil
             preview.onEvent = { event in if case .error(let message) = event, !busy { runtimeError = message } }
             project = prepared; session = preview; script = candidate
+            if path.last != .preview { path.append(.preview) }
             appleMusicPreview = data.appleMusic
             if appleMusicPreview { follow(preview, duration: data.duration) }
         } catch {
@@ -1633,60 +1656,46 @@ struct DirectorSheet: View {
 }
 
 /// Storyboards and videos already made for this song.
-private struct VideoLibrarySheet: View {
+private struct VideoLibraryView: View {
     @Binding var song: Song
     let canOpen: Bool
     let openVideo: (LyricVideoScript) -> Void
     let openStoryboard: (VideoStoryboard) -> Void
-    let restore: (VideoStoryboard, VideoStoryboard) -> Void
     /// All versions of the video being deleted.
     @State private var deletingVideo: [LyricVideoScript]?
     @State private var deletingStoryboard: VideoStoryboard?
-    @Environment(\.dismiss) private var dismiss
 
     private let columns = [GridItem(.adaptive(minimum: 220, maximum: 320), spacing: 16, alignment: .top)]
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    let families = song.videoFamilies
-                    if !families.isEmpty {
-                        Text("Videos").font(.title2.bold())
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
-                            ForEach(families, id: \.[0].familyID) { versions in
-                                let video = versions[0]
-                                tile(video.style, video.created, icon: "play.fill", cover: cover(video), key: video.id.uuidString,
-                                     family: video.familyID, versions: versions.count) { openVideo(video) } delete: { deletingVideo = versions }
-                            }
-                        }
-                    }
-                    if !song.storyboards.isEmpty {
-                        Text("Storyboards").font(.title2.bold()).padding(.top, 10)
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
-                            ForEach(song.storyboards) { board in
-                                tile("\(board.title) · \(board.look.label)", board.created, icon: "rectangle.on.rectangle.angled", cover: board.thumbnail, key: board.id.uuidString,
-                                     family: board.id, versions: board.pastVersions.count + 1) { openStoryboard(board) } delete: { deletingStoryboard = board }
-                            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                let families = song.videoFamilies
+                if !families.isEmpty {
+                    Text("Videos").font(.title2.bold())
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
+                        ForEach(families, id: \.[0].familyID) { versions in
+                            let video = versions[0]
+                            tile(video.style, video.created, icon: "play.fill", cover: cover(video), key: video.id.uuidString,
+                                 family: video.familyID, versions: versions.count) { openVideo(video) } delete: { deletingVideo = versions }
                         }
                     }
                 }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if !song.storyboards.isEmpty {
+                    Text("Storyboards").font(.title2.bold()).padding(.top, 10)
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
+                        ForEach(song.storyboards) { board in
+                            tile("\(board.title) · \(board.look.label)", board.created, icon: "rectangle.on.rectangle.angled", cover: board.thumbnail, key: board.id.uuidString,
+                                 family: board.id, versions: board.pastVersions.count + 1) { openStoryboard(board) } delete: { deletingStoryboard = board }
+                        }
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay { if song.videoHistory.isEmpty && song.storyboards.isEmpty { ContentUnavailableView("No Videos", systemImage: "film.stack") } }
-            .navigationTitle("Library")
-            .navigationDestination(for: UUID.self) { family in
-                VideoVersionsList(song: $song, familyID: family, playing: nil, canOpen: canOpen, openVideo: { dismiss(); openVideo($0) }, restore: { version in
-                    guard let board = song.storyboards.first(where: { $0.id == family }) else { return }
-                    dismiss()
-                    restore(board, version)
-                }, deleteVersion: { song.deleteStoryboardVersion($0, of: family) })
-            }
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: 860, height: 640)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay { if song.videoHistory.isEmpty && song.storyboards.isEmpty { ContentUnavailableView("No Videos", systemImage: "film.stack") } }
         .confirmationDialog("Delete this video?", isPresented: Binding(get: { deletingVideo != nil }, set: { if !$0 { deletingVideo = nil } }), presenting: deletingVideo) { versions in
             Button("Delete", role: .destructive) {
                 let ids = Set(versions.map(\.id))
@@ -1709,7 +1718,7 @@ private struct VideoLibrarySheet: View {
         VStack(alignment: .leading, spacing: 6) {
             openButton(title, date, icon: icon, cover: cover, key: key, open: open)
             if versions > 1 {
-                NavigationLink(value: family) { Label("\(versions) versions", systemImage: "clock.arrow.circlepath") }
+                NavigationLink(value: VideoPage.versions(family)) { Label("\(versions) versions", systemImage: "clock.arrow.circlepath") }
                     .buttonStyle(.link)
             }
         }
@@ -1717,7 +1726,7 @@ private struct VideoLibrarySheet: View {
     }
 
     private func openButton(_ title: String, _ date: Date, icon: String, cover: Data?, key: String, open: @escaping () -> Void) -> some View {
-        Button { dismiss(); open() } label: {
+        Button(action: open) {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(16 / 9, contentMode: .fit)
                     .overlay {

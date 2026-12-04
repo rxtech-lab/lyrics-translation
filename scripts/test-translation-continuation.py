@@ -9,7 +9,9 @@ karaoke = (lyrics / "Karaoke.swift").read_text()
 readings = (karaoke[karaoke.index("struct TimedWord:"):karaoke.index("struct KaraokeReadingPicker:")]
             + karaoke[karaoke.index("extension TimedWord {"):karaoke.index("extension LyricLine {")])
 models = source[source.index("struct FormattedLyrics:"):source.index("@MainActor @Observable")]
-jobs = source[source.index("    private func updateJob("):source.index("    private var task:")]
+document = (lyrics / "Document.swift").read_text()
+job_model = document[document.index("struct TranslationJob:"):document.index("struct AgentSetting:")]
+jobs = source[source.index("    func resolve("):source.index("    private var task:")]
 start = source[source.index("    func start(song:"):source.index("\n}\n\n\n/// Conservative Mandarin")]
 checker = source[source.index("enum MandarinRhyme {"):]
 harness = r'''
@@ -37,23 +39,6 @@ struct Line {
     var stress = ""
     var comment = ""
 }
-struct TranslationJob {
-    enum State { case running, stopped, failed, completed }
-    var id = UUID()
-    var title: String
-    var instruction: String
-    var lineIDs: [UUID]
-    var pendingIDs: [UUID]
-    var useFlowcy: Bool?
-    var state = State.running
-    var status = "Starting"
-    var error: String?
-    var updated = Date()
-    init(title: String, instruction: String, lineIDs: [UUID]) {
-        self.title = title; self.instruction = instruction
-        self.lineIDs = lineIDs; self.pendingIDs = lineIDs
-    }
-}
 struct Song {
     var lines = [Line(), Line(), Line()]
     var jobs: [TranslationJob] = []
@@ -80,6 +65,7 @@ struct Song {
     var failRhyme = true
     var interruptSecondLine = true
     var cancelAtLastCheck = false
+    var planReply = #"{"groups":[],"conflicts":[]}"#
     var rhythmReply: ((String) -> String?)?
     var providers: [String] = []
     var calls: [String] = []
@@ -91,7 +77,7 @@ struct Song {
         providers.append(setting.provider)
         calls.append(step); prompts.append(prompt)
         if step == "Direction" { return "Direction" }
-        if step == "Rhyme plan" { return #"{"groups":[],"conflicts":[]}"# }
+        if step == "Rhyme plan" { return planReply }
         if step.hasSuffix("Rhythm") {
             if let reply = rhythmReply?(step) { return reply }
             if step.hasPrefix("Line 2"), interruptSecondLine {
@@ -114,7 +100,51 @@ struct Song {
 tests = r'''
 }
 @main struct Checks {
-    @MainActor static func main() async {
+    @MainActor static func main() async throws {
+        // Reproduce the incompatible fixed endings in the saved 69-line job.
+        let originals = (1...69).map { Line(original: "Original \($0)", translated: "Saved \($0)", approved: true, translationTiming: 1) }
+        for (reopen, instruction) in [([20, 38], ""), ([38], ""), ([], "Use an internal rhyme for the echo")] {
+            let song = Binding(box: Box(Song(lines: originals)))
+            let task = Pipeline()
+            task.failRhyme = false
+            let ids = originals.map(\.id)
+            // Include an already-completed partner in the original job and one outside it.
+            task.start(song: song, lines: [ids[19], ids[56], ids[57]], useFlowcy: true)
+            await task.wait()
+            let id = song.wrappedValue.jobs[0].id
+            let pending = Set([ids[56], ids[57]])
+            task.planReply = #"{"groups":[],"conflicts":[{"lines":[20,38,57,58],"reason":"Incompatible fixed endings"}]}"#
+            task.start(song: song, retryIDs: pending, jobID: id)
+            await task.wait()
+            let blocked = try JSONDecoder().decode(TranslationJob.self, from: JSONEncoder().encode(song.wrappedValue.jobs[0]))
+            assert(blocked.needsRhymeResolution)
+            assert(blocked.rhymePartners(in: originals.reversed()).map(\.id) == [ids[37], ids[19]])
+            // Previously saved documents contain only the error text and line numbers.
+            var old = blocked
+            old.rhymeConflictIDs = nil
+            old.error = "Cannot satisfy rhymes within the selected lines. Lines 20, 38, 57, 58: 第57、58行; example 49. Select the affected partner lines together and translate again, or revise the rhyme instructions."
+            let legacy = try JSONDecoder().decode(TranslationJob.self, from: JSONEncoder().encode(old))
+            assert(legacy.needsRhymeResolution && legacy.rhymePartners(in: originals).map(\.id) == [ids[19], ids[37]])
+            if reopen == [38] { song.wrappedValue.jobs[0] = legacy }
+            task.resolve(id, reopening: [ids[0]], instruction: "", song: song)
+            assert(!task.running && song.wrappedValue.jobs[0].state == .failed)
+            task.planReply = #"{"groups":[],"conflicts":[]}"#
+            task.calls = []; task.prompts = []
+            let reopened = Set(reopen.map { ids[$0 - 1] })
+            task.resolve(id, reopening: reopened, instruction: instruction, song: song)
+            await task.wait()
+            let finished = song.wrappedValue.jobs[0]
+            assert(finished.id == id && finished.state == .completed && finished.pendingIDs.isEmpty)
+            assert(finished.instruction == instruction && finished.rhymeConflictIDs == nil)
+            assert(Set(finished.lineIDs) == Set(blocked.lineIDs).union(reopened))
+            assert(task.providers.allSatisfy { $0 == "Flowcy" })
+            let expected = (reopen + [57, 58]).sorted()
+            assert(task.prompts.contains { $0.contains("Editable line numbers: \(expected).") && $0.contains(instruction.isEmpty ? "Direction" : instruction) })
+            assert(task.calls.filter { $0.hasSuffix("Rhyme check") } == expected.map { "Line \($0) · Rhyme check" })
+            assert(song.wrappedValue.lines[0].approved && song.wrappedValue.lines[0].translationTiming == 1)
+            if !reopen.contains(38) { assert(song.wrappedValue.lines[37].translated == "Saved 38") }
+        }
+        print("Rhyme resolution preserved selected anchors, resumed the same job and read legacy diagnostics")
         let japaneseContext = "でもそれでいい。きょうはどこに行こうか。"
         let readings = [
             ("でもそれでいい", ["で", "も", "そ", "れ", "で", "い", "い"]),
@@ -287,7 +317,7 @@ tests = r'''
 with tempfile.TemporaryDirectory() as folder:
     path = Path(folder) / "checks.swift"
     prelude, pipeline = harness.split("@MainActor final class Pipeline", 1)
-    path.write_text(prelude + readings + models + "@MainActor final class Pipeline" + pipeline + jobs + start + tests + checker)
+    path.write_text(prelude + job_model + readings + models + "@MainActor final class Pipeline" + pipeline + jobs + start + tests + checker)
     binary = Path(folder) / "checks"
     subprocess.run(["swiftc", "-parse-as-library", "-enable-bare-slash-regex", "-module-cache-path",
                     "/tmp/lyric-translation-test-cache", str(path), "-o", str(binary)], check=True)
