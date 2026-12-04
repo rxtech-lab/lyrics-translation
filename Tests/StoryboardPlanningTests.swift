@@ -5,16 +5,124 @@ import RxAgentSDK
 @testable import LyricStudio
 
 final class StoryboardPlanningTests: XCTestCase {
+    @MainActor func testVideoWindowStaysWithItsDocument() async throws {
+        final class DocumentBox { var song = Song() }
+        let first = DocumentBox()
+        let song = Binding(get: { first.song }, set: { first.song = $0 })
+        let initialVideoUsers = LocalCacheActivity.shared.videoUsers
+        let editor = LyricVideoWindow()
+        let otherEditor = LyricVideoWindow()
+        defer {
+            editor.window?.close()
+            otherEditor.window?.close()
+        }
+
+        editor.open(song: song, title: "", recoveringBoards: .constant([:]))
+        let window = try XCTUnwrap(editor.window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(window.isSheet)
+        XCTAssertTrue(window.styleMask.contains(.resizable))
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertEqual(window.tabbingMode, .disallowed)
+        let host = try XCTUnwrap(window.contentViewController as? NSHostingController<LyricVideoView>)
+        editor.updateTitle("First Song")
+        XCTAssertEqual(window.title, "Lyric Video — First Song")
+        XCTAssertEqual(host.rootView.title, "First Song")
+        host.rootView.song.lines = [LyricLine(original: "Window edit")]
+        XCTAssertEqual(first.song.lines.first?.original, "Window edit")
+
+        otherEditor.open(song: .constant(Song()), title: "Second Song", recoveringBoards: .constant([:]))
+        XCTAssertFalse(otherEditor.window === window)
+        await Task.yield()
+        XCTAssertEqual(LocalCacheActivity.shared.videoUsers, initialVideoUsers + 2)
+        editor.open(song: song, title: "First Song", recoveringBoards: .constant([:]))
+        XCTAssertTrue(editor.window === window)
+        host.rootView.onBusyChange(true)
+        window.performClose(nil)
+        XCTAssertTrue(editor.window === window)
+        host.rootView.onBusyChange(false)
+        window.performClose(nil)
+        XCTAssertNil(editor.window)
+        await Task.yield()
+        XCTAssertEqual(LocalCacheActivity.shared.videoUsers, initialVideoUsers + 1)
+        XCTAssertEqual(otherEditor.window?.isVisible, true)
+
+        editor.open(song: song, title: "First Song", recoveringBoards: .constant([:]))
+        XCTAssertNotNil(editor.window)
+        XCTAssertFalse(editor.window === window)
+    }
+
+    @MainActor func testWorkspaceToolbarsAndCreateSheet() async throws {
+        let video = LyricVideoWindow()
+        let karaoke = KaraokeWindow()
+        defer { video.window?.close(); karaoke.window?.close() }
+        video.open(song: .constant(Song()), title: "Library Test", recoveringBoards: .constant([:]))
+        let library = try XCTUnwrap(video.window)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(library.attachedSheet)
+        let create = try XCTUnwrap(library.toolbar?.items.first { $0.label == "Create" }?.view)
+        try click(create, in: library)
+        try await Task.sleep(for: .milliseconds(500))
+        let sheet = try XCTUnwrap(library.attachedSheet)
+        XCTAssertTrue(sheet.isSheet)
+        library.endSheet(sheet)
+        karaoke.open(song: .constant(Song()), title: "Timing Test")
+        let timing = try XCTUnwrap(karaoke.window)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(timing.isSheet)
+        XCTAssertEqual(timing.titleVisibility, .hidden)
+        XCTAssertTrue(timing.styleMask.contains(.resizable))
+        XCTAssertNotNil(timing.toolbar)
+        karaoke.open(song: .constant(Song()), title: "Timing Test")
+        XCTAssertTrue(karaoke.window === timing)
+        timing.performClose(nil)
+        XCTAssertNil(karaoke.window)
+        XCTAssertTrue(library.isVisible)
+    }
+
+    /// Deliver a click to this window without moving the system pointer.
+    @MainActor private func click(_ view: NSView, at point: NSPoint? = nil, in window: NSWindow) throws {
+        let location = view.convert(point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(try event(.leftMouseDown))
+    }
+
+    @MainActor func testClickingASceneSeeksWithoutOpeningRefinement() async throws {
+        let first = PreviewScene(VideoStoryboard.Shot(id: "a", start: 0, end: 8, title: "First scene"))
+        let second = PreviewScene(VideoStoryboard.Shot(id: "b", start: 8, end: 16, title: "Second scene"))
+        var selection: PreviewScene?
+        var seek: Double?
+        let root = PreviewShotStrip(session: MotionVideoPreviewSession(), scenes: [first, second],
+                                    chat: PreviewRefinementChat(), selected: Binding(get: { selection }, set: { selection = $0 })) { seek = $0 }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 400, height: 52))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        let view = host.view
+        try click(view, at: NSPoint(x: 150, y: view.bounds.midY), in: window)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(seek, second.start)
+        XCTAssertNil(selection)
+    }
+
     @MainActor func testLyricSelectionInStoryboardAndVideo() throws {
         var song = Song()
         var line = LyricLine(original: "Home", translated: "Maison")
         line.originalTiming = [TimedWord(text: "Home", start: 1, end: 3)]
         song.lines = [line]
-        let both = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        let both = try XCTUnwrap(LyricVideoView.storyboardLines(song: song, mode: .both, duration: 4).first)
         XCTAssertEqual(both.text, "Home")
         XCTAssertEqual(both.subtitle, "Maison")
         for (mode, expected) in [(VideoLyricMode.original, "Home"), (.translation, "Maison")] {
-            let row = try XCTUnwrap(LyricVideoSheet.timedLines(song: song, mode: mode, duration: 4).first)
+            let row = try XCTUnwrap(LyricVideoView.timedLines(song: song, mode: mode, duration: 4).first)
             XCTAssertEqual(row["text"] as? String, expected)
             XCTAssertEqual(row["subtitle"] as? String, "")
             XCTAssertEqual(row["start"] as? Double, 1)
@@ -22,12 +130,64 @@ final class StoryboardPlanningTests: XCTestCase {
             XCTAssertEqual(words.first?["text"] as? String, expected)
         }
         song.lines[0].translationTiming = [TimedWord(text: "Maison", start: 1.5, end: 3.5)]
-        let translated = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        let translated = try XCTUnwrap(LyricVideoView.storyboardLines(song: song, mode: .both, duration: 4).first)
         XCTAssertEqual(translated.text, "Maison")
         XCTAssertEqual(translated.subtitle, "Home")
         XCTAssertEqual(translated.start, 1.5)
-        XCTAssertTrue(try LyricVideoSheet.timedLines(song: song, mode: .none, duration: 4).isEmpty)
-        XCTAssertTrue(try LyricVideoSheet.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
+        XCTAssertTrue(try LyricVideoView.timedLines(song: song, mode: .none, duration: 4).isEmpty)
+        XCTAssertTrue(try LyricVideoView.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
+    }
+
+    @MainActor func testPreviewToolsRefreshLyricsFromTheLiveDocument() async throws {
+        final class Document { var song = Song() }
+        let document = Document()
+        document.song.lines = [LyricLine(original: "Home", translated: "Maison",
+                                         originalTiming: [TimedWord(text: "Home", start: 1, end: 3)])]
+        let original = try LyricVideoView.songData(song: document.song, mode: .both, duration: 4, title: "Test", appleMusic: true, fps: 60)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspace = VideoWorkspace(root: folder, probeFrame: 0)
+        defer {
+            workspace.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        try workspace.restoreLocked()
+        XCTAssertFalse(workspace.tools.contains { $0.name == "refresh_video_lyrics" || $0.name == "read_latest_lyrics" })
+        workspace.previewLyrics = .init(document: { document.song }, mode: .both, checkFPS: 30, preview: original)
+        let context = AgentToolContext(threadID: .init(), workingDirectory: folder)
+        let read = try XCTUnwrap(workspace.tools.first { $0.name == "read_latest_lyrics" })
+        let refresh = try XCTUnwrap(workspace.tools.first { $0.name == "refresh_video_lyrics" })
+
+        document.song.lines[0] = LyricLine(original: "Here", translated: "Ici",
+                                           originalTiming: [TimedWord(text: "Here", start: 2, end: 3)])
+        document.song.lines += Array(repeating: LyricLine(original: "Untimed", translated: "Sans minutage"), count: 25)
+        let page = await read.call(["start_line": 26], context: context)
+        XCTAssertFalse(page.isError)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(page.content.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["total"] as? Int, 26)
+        XCTAssertEqual((payload["lines"] as? [[String: Any]])?.first?["translation"] as? String, "Sans minutage")
+
+        let sync = await refresh.call([:], context: context)
+        XCTAssertFalse(sync.isError, sync.content)
+        let file = workspace.src.appendingPathComponent("song.json")
+        let checked = try Data(contentsOf: file)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: checked) as? [String: Any])
+        let line = try XCTUnwrap((json["lines"] as? [[String: Any]])?.first)
+        XCTAssertEqual(line["text"] as? String, "Here")
+        XCTAssertEqual(line["subtitle"] as? String, "Ici")
+        XCTAssertEqual(line["start"] as? Double, 2)
+        XCTAssertEqual(json["frames"] as? Int, 120)
+        let preview = try XCTUnwrap(workspace.previewLyrics?.preview)
+        XCTAssertEqual(preview.json["frames"] as? Int, 240)
+        XCTAssertEqual(preview.firstLyric, 2)
+        XCTAssertEqual((preview.json["lines"] as? NSArray), json["lines"] as? NSArray)
+
+        document.song.lines = []
+        let failed = await refresh.call([:], context: context)
+        XCTAssertTrue(failed.isError)
+        XCTAssertEqual(try Data(contentsOf: file), checked)
+        XCTAssertEqual(workspace.previewLyrics?.preview.firstLyric, 2)
+        let checkFailure = await workspace.check()
+        XCTAssertTrue(checkFailure?.contains("refresh_video_lyrics") == true)
     }
 
     private func edit(_ json: String) throws -> VideoStoryboard.Edit {

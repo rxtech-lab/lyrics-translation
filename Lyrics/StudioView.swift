@@ -5,11 +5,11 @@ struct StudioView: View {
     @Binding var document: LyricDocument
     /// File name without extension; empty for untitled documents.
     var title = ""
-    @State private var pipeline = Pipeline()
+    @State private var pipeline = Pipeline(notifiesOnCompletion: true)
     @State private var selection: Set<UUID> = []
     @State private var pendingDelete: Set<UUID>?
     @State private var pendingClear: Set<UUID>?
-    @State private var video = false
+    @State private var videoWindow = LyricVideoWindow()
     @State private var recoveringBoards: [UUID: StoryboardStudio] = [:]
     @State private var sharing = false
     @State private var shareLineIDs: Set<UUID>?
@@ -25,22 +25,27 @@ struct StudioView: View {
     @State private var splittingID: UUID?
     /// Line shown in the Edit Translation sheet.
     @State private var editingTranslationID: UUID?
+    @State private var resolvingJob: TranslationJob?
+    private var blockedJob: TranslationJob? {
+        guard !pipeline.running else { return nil }
+        return document.song.jobs.first { $0.id == pipeline.jobID && $0.needsRhymeResolution && $0.status == pipeline.status }
+    }
     @State private var showingJobs = false
     @State private var showingUsage = false
-    @State private var karaoke = false
+    @State private var karaokeWindow = KaraokeWindow()
     @State private var linkingMusic = false
     @State private var unlinkingMusic = false
     @State private var musicError: String?
     @State private var musicScrub: Double?
     func backgroundPlayer(_ music: AppleMusicTrack) -> some View {
-        TimelineView(.animation(minimumInterval: 0.2, paused: karaoke)) { _ in
+        TimelineView(.animation(minimumInterval: 0.2)) { _ in
             let playback = MusicPlayback.shared
             let loaded = playback.loadedID == music.id
             let duration = max(0, music.duration ?? 0)
             let position = musicScrub ?? (loaded ? playback.time : 0)
             VStack(spacing: 8) {
                 HStack(spacing: 12) {
-                    Button { karaoke = true } label: {
+                    Button { karaokeWindow.open(song: $document.song, title: title) } label: {
                         HStack(spacing: 12) {
                             Artwork(url: music.artworkURL, size: 44)
                             VStack(alignment: .leading, spacing: 3) {
@@ -189,10 +194,12 @@ struct StudioView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu("Playback", systemImage: "play.rectangle") {
-                    Button("Karaoke…", systemImage: "music.mic") { karaoke = true }
+                    Button("Karaoke…", systemImage: "music.mic") { karaokeWindow.open(song: $document.song, title: title) }
                         .disabled(document.song.lines.isEmpty)
                         .keyboardShortcut("k", modifiers: [.command, .shift])
-                    Button("Lyric Video…", systemImage: "film") { video = true }
+                    Button("Lyric Video…", systemImage: "film") {
+                        videoWindow.open(song: $document.song, title: title, recoveringBoards: $recoveringBoards)
+                    }
                 }
                 .help("Karaoke timing and lyric video")
             }
@@ -259,12 +266,23 @@ struct StudioView: View {
         }
         .overlay(alignment: .top) {
             if !pipeline.status.isEmpty {
-                HStack { if pipeline.running { ProgressView().controlSize(.small) }; Text(pipeline.status); if pipeline.canRetryTranslation { Button("Retry", systemImage: "arrow.clockwise") { pipeline.retryTranslation(song: $document.song) } }; Button("Activity") { sheet = "Activity" } }
+                HStack {
+                    if pipeline.running { ProgressView().controlSize(.small) }
+                    Text(pipeline.status)
+                    if let blockedJob {
+                        Button("Resolve…") { resolvingJob = blockedJob }
+                    } else if pipeline.canRetryTranslation {
+                        Button("Retry", systemImage: "arrow.clockwise") { pipeline.retryTranslation(song: $document.song) }
+                    }
+                    Button("Activity") { sheet = "Activity" }
+                }
                     .padding().background(.regularMaterial, in: Capsule()).padding()
             }
         }
         .alert("Agent could not finish", isPresented: Binding(get: { pipeline.error != nil }, set: { if !$0 { pipeline.error = nil } })) {
-            if pipeline.canRetryTranslation {
+            if let blockedJob {
+                Button("Resolve…") { resolvingJob = blockedJob }
+            } else if pipeline.canRetryTranslation {
                 Button("Retry Translation") { pipeline.retryTranslation(song: $document.song) }
             }
             Button("OK", role: .cancel) { pipeline.error = nil }
@@ -344,13 +362,17 @@ struct StudioView: View {
                 }
             }
         }
+        .sheet(item: $resolvingJob) { job in
+            TranslationResolutionSheet(song: $document.song, pipeline: pipeline, job: job)
+        }
         .sheet(isPresented: $showingJobs) { TranslationJobsSheet(song: $document.song, pipeline: pipeline) }
         .sheet(isPresented: $sharing) { ShareLyricsSheet(song: $document.song, title: title, initialLineIDs: shareLineIDs) }
         .sheet(isPresented: $showingUsage) { UsageSheet(song: $document.song) }
-        .sheet(isPresented: $video) { LyricVideoSheet(song: $document.song, title: title, recoveringBoards: recoveringBoards) }
+        .background(DocumentWindowTabs { videoWindow.documentWindow = $0 })
+        .onChange(of: title) { videoWindow.updateTitle(title); karaokeWindow.updateTitle(title) }
         .task { await resumeStoryboardMedia() }
         .overlay(alignment: .topTrailing) {
-            if !video, let studio = recoveringBoards.values.first(where: { $0.isDrawing }) {
+            if videoWindow.window == nil, let studio = recoveringBoards.values.first(where: { $0.isDrawing }) {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(studio.progressText.values.sorted().first ?? "Resuming storyboard media…")
@@ -358,17 +380,22 @@ struct StudioView: View {
                 .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)).padding()
             }
         }
-        .sheet(isPresented: $karaoke) { KaraokeSheet(song: $document.song, title: title) }
-        .onDisappear { pipeline.stop(); ConversationWindow.close(id: conversationID) }
+        .onDisappear {
+            pipeline.stop()
+            ConversationWindow.close(id: conversationID)
+            videoWindow.window?.close()
+            karaokeWindow.window?.close()
+        }
     }
     @MainActor private func resumeStoryboardMedia() async {
         // Media recovery needs neither an audio file nor a running storyboard planner.
-        // Opening the video sheet while a request runs adopts this same studio.
+        // Opening the video window while a request runs adopts this same studio.
         var running: [StoryboardStudio] = []
         for board in document.song.storyboards {
             let journal = FlowcyMediaJournal(boardID: board.id)
             guard let records = try? journal.records(), records.contains(where: { $0.failure == nil }) else { continue }
-            let studio = StoryboardStudio(board: board, song: $document.song, title: title, lines: [], duration: board.shots.last?.end ?? 0)
+            let studio = StoryboardStudio(board: board, song: $document.song, title: title, lines: [],
+                                          duration: board.shots.last?.end ?? 0, notifiesOnCompletion: true)
             recoveringBoards[board.id] = studio
             studio.resumeMedia()
             running.append(studio)

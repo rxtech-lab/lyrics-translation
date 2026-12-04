@@ -5,6 +5,7 @@ struct TranslationJobsSheet: View {
     @Binding var song: Song
     let pipeline: Pipeline
     @Environment(\.dismiss) private var dismiss
+    @State private var resolvingJob: TranslationJob?
     @State private var pendingRemoval: TranslationJob?
     @State private var confirmClear = false
 
@@ -38,7 +39,7 @@ struct TranslationJobsSheet: View {
                         ForEach(song.jobs) { job in
                             row(job)
                                 .contextMenu {
-                                    if canResume(job) { Button("Resume", systemImage: "play.fill") { resume(job) } }
+                                    if canResume(job) { continuationButton(job) }
                                     Button("Remove from List", systemImage: "trash", role: .destructive) { pendingRemoval = job }
                                         .disabled(display(job) == .running)
                                 }
@@ -56,6 +57,9 @@ struct TranslationJobsSheet: View {
                         .disabled(finished.isEmpty)
                         .help("Remove completed jobs from the list")
                 }
+            }
+            .sheet(item: $resolvingJob) { job in
+                TranslationResolutionSheet(song: $song, pipeline: pipeline, job: job)
             }
             .confirmationDialog("Remove this job from the list?", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } })) {
                 Button("Remove", role: .destructive) {
@@ -106,7 +110,7 @@ struct TranslationJobsSheet: View {
                 if state == .running {
                     Button("Stop", systemImage: "stop.fill") { pipeline.stop() }
                 } else if canResume(job) {
-                    Button("Resume", systemImage: "play.fill") { resume(job) }
+                    continuationButton(job)
                         .buttonStyle(.borderedProminent)
                 }
             }
@@ -116,8 +120,12 @@ struct TranslationJobsSheet: View {
         .padding(.vertical, 6)
     }
 
-    private func resume(_ job: TranslationJob) {
-        pipeline.resume(job, song: $song)
+    @ViewBuilder private func continuationButton(_ job: TranslationJob) -> some View {
+        if job.needsRhymeResolution {
+            Button("Resolve…", systemImage: "tuningfork") { resolvingJob = job }
+        } else {
+            Button("Resume", systemImage: "play.fill") { pipeline.resume(job, song: $song) }
+        }
     }
 
     private func icon(_ state: Display) -> String {
@@ -146,5 +154,104 @@ struct TranslationJobsSheet: View {
         case .interrupted: "Interrupted"
         case .completed: "Completed"
         }
+    }
+}
+
+struct TranslationResolutionSheet: View {
+    @Binding var song: Song
+    let pipeline: Pipeline
+    let job: TranslationJob
+    @Environment(\.dismiss) private var dismiss
+    private enum Choice { case together, keep, instructions, retry }
+    @State private var choice: Choice
+    @State private var anchor: UUID
+    @State private var instruction: String
+
+    init(song: Binding<Song>, pipeline: Pipeline, job: TranslationJob) {
+        self._song = song
+        self.pipeline = pipeline
+        self.job = job
+        let partners = job.rhymePartners(in: song.wrappedValue.lines)
+        _choice = State(initialValue: partners.isEmpty ? .instructions : .together)
+        _anchor = State(initialValue: partners.first(where: { !$0.translated.isEmpty })?.id ?? job.id)
+        _instruction = State(initialValue: job.instruction)
+    }
+
+    private var partners: [LyricLine] { job.rhymePartners(in: song.lines) }
+    private var anchors: [LyricLine] { partners.filter { !$0.translated.isEmpty } }
+    private var reopening: Set<UUID> {
+        switch choice {
+        case .together: Set(partners.map(\.id))
+        case .keep: Set(partners.map(\.id)).subtracting([anchor])
+        default: []
+        }
+    }
+    private var canApply: Bool {
+        guard !pipeline.running, song.jobs.first(where: { $0.id == job.id }) == job,
+              song.lines.contains(where: { job.pendingIDs.contains($0.id) && !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return false }
+        switch choice {
+        case .together: return !partners.isEmpty
+        case .keep: return !reopening.isEmpty && anchors.contains(where: { $0.id == anchor })
+        case .instructions: return instruction.trimmingCharacters(in: .whitespacesAndNewlines) != job.instruction
+        case .retry: return true
+        }
+    }
+    private func number(_ line: LyricLine) -> Int { (song.lines.firstIndex { $0.id == line.id } ?? 0) + 1 }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Rhyme conflict") {
+                    Text(job.error ?? job.status).textSelection(.enabled)
+                }
+                Section("How would you like to continue?") {
+                    Picker("Resolution", selection: $choice) {
+                        if !partners.isEmpty { Text("Retranslate the affected partners together").tag(Choice.together) }
+                        if partners.count > 1 && !anchors.isEmpty { Text("Keep one ending and retranslate the other partners").tag(Choice.keep) }
+                        Text("Revise the instructions for the remaining lines").tag(Choice.instructions)
+                        if partners.isEmpty { Text("Retry the remaining lines with the current instructions").tag(Choice.retry) }
+                    }
+                    .labelsHidden().pickerStyle(.radioGroup)
+                    if choice == .keep {
+                        Picker("Ending to keep", selection: $anchor) {
+                            ForEach(anchors) { line in Text("\(number(line)) · \(line.translated)").tag(line.id) }
+                        }
+                    }
+                    if choice == .instructions {
+                        TextField("Translation instructions", text: $instruction, axis: .vertical)
+                            .lineLimit(3...8)
+                    }
+                }
+                if !partners.isEmpty {
+                    Section("Affected partner lines") {
+                        if job.rhymeConflictIDs == nil {
+                            Text("This older job saved line numbers. Check the current lyrics before resuming.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        ForEach(partners) { line in
+                            LabeledContent {
+                                Text(reopening.contains(line.id) ? "Retranslate" : "Keep").foregroundStyle(.secondary)
+                            } label: {
+                                Text("\(number(line)) · \(line.original)")
+                                if !line.translated.isEmpty { Text(line.translated) }
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Resolve Translation")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Apply and Resume") {
+                        pipeline.resolve(job.id, reopening: reopening, instruction: choice == .instructions ? instruction : job.instruction, song: $song)
+                        dismiss()
+                    }.disabled(!canApply)
+                }
+            }
+        }
+        .frame(minWidth: 560, idealWidth: 620, maxWidth: .infinity, minHeight: 460, idealHeight: 560, maxHeight: .infinity)
     }
 }

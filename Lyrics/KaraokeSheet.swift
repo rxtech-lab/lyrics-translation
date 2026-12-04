@@ -1,12 +1,22 @@
 import SwiftUI
 
-/// Full-height karaoke workspace: plays the linked Apple Music song with word-by-word subtitles,
+typealias KaraokeWindow = DocumentWorkspaceWindow<KaraokeView>
+
+extension DocumentWorkspaceWindow where Content == KaraokeView {
+    func open(song: Binding<Song>, title: String) {
+        show(title: title, size: NSSize(width: 1080, height: 780)) { _ in
+            KaraokeView(song: song, title: title)
+        }
+    }
+}
+
+/// The karaoke workspace plays the linked Apple Music song with word-by-word subtitles,
 /// and navigates to song search and word timing.
-struct KaraokeSheet: View {
+struct KaraokeView: DocumentWorkspaceContent {
+    static let windowName = "Karaoke"
     @Binding var song: Song
     /// Document title, used as the Apple Music search term.
     var title = ""
-    @Environment(\.dismiss) private var dismiss
     @State private var playback = MusicPlayback.shared
     @State private var path: [Route] = []
     @AppStorage("karaokeTrack") private var track = KaraokeTrack.original
@@ -28,7 +38,7 @@ struct KaraokeSheet: View {
                     Color.clear
                 } else if let music = song.appleMusic {
                     VStack(spacing: 0) {
-                        SongHeader(music: music, progress: song.timedCount(track), onAutoDetect: { detecting = true }) { path.append(.timing) }
+                        SongHeader(music: music, progress: song.timedCount(track))
                         Divider()
                         KaraokeStage(song: song, track: track, display: display, readingStyle: readingStyle, playback: playback,
                                      isActive: !detecting) { path.append(.timing) }
@@ -57,7 +67,6 @@ struct KaraokeSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("Karaoke")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Picker("Subtitle", selection: $track) { ForEach(KaraokeTrack.allCases) { Text($0.rawValue).tag($0) } }
                         .pickerStyle(.segmented).help("Which text is timed as the karaoke subtitle")
@@ -65,6 +74,7 @@ struct KaraokeSheet: View {
                         ForEach(LyricDisplay.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.menu).help("Which lyrics appear on the karaoke stage")
+                    Button("Auto-Detect", systemImage: "wand.and.stars") { detecting = true }.disabled(song.appleMusic == nil)
                     Button("Time Words", systemImage: "metronome") { path.append(.timing) }.disabled(song.appleMusic == nil)
                     Menu("More", systemImage: "ellipsis") {
                         Button(song.appleMusic == nil ? "Choose Song…" : "Change Song…", systemImage: "magnifyingglass") { path.append(.search) }
@@ -110,6 +120,9 @@ struct KaraokeSheet: View {
                 report("Detected timings applied")
             }
         }
+        .onChange(of: song.lines.map { TimingLineSource($0, track: track) }) {
+            if detecting { detecting = false }
+        }
         .task(id: song.appleMusic?.id) {
             guard let music = song.appleMusic else { return }
             do { try await playback.load(music) } catch { self.error = error.localizedDescription }
@@ -131,9 +144,6 @@ struct KaraokeSheet: View {
 private struct SongHeader: View {
     let music: AppleMusicTrack
     let progress: (timed: Int, total: Int)
-    var onAutoDetect: () -> Void
-    var onEditTiming: () -> Void
-
     var body: some View {
         HStack(spacing: 14) {
             Artwork(url: music.artworkURL, size: 56)
@@ -146,18 +156,6 @@ private struct SongHeader: View {
                 Text("\(progress.timed) of \(progress.total) words timed").font(.caption).foregroundStyle(.secondary)
                 ProgressView(value: Double(progress.timed), total: Double(max(progress.total, 1))).frame(width: 160)
             }
-            Button(action: onAutoDetect) {
-                Label("Auto-Detect", systemImage: "wand.and.stars")
-            }
-            .buttonStyle(.bordered)
-            .fixedSize()
-            .help("Detect word timings automatically from your copy of the recording")
-            Button(action: onEditTiming) {
-                Label("Edit Timing", systemImage: "pencil")
-            }
-            .buttonStyle(.bordered)
-            .fixedSize()
-            .help("Edit word timings for the selected subtitle track")
             if let url = music.url { Link(destination: url) { Image(systemName: "arrow.up.forward.app") }.help("Open in Music") }
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -656,6 +654,17 @@ struct AppleMusicSearchView: View {
 
 // MARK: Timing
 
+/// A timing draft can outlive a lyric edit in the document's other window.
+private struct TimingLineSource: Equatable {
+    let id: UUID
+    let text: String
+
+    init(_ line: LyricLine, track: KaraokeTrack) {
+        id = line.id
+        text = line.text(track)
+    }
+}
+
 /// Word timing: hold Space while each word is sung. Release marks its end and moves to the next word.
 private struct KaraokeTimingView: View {
     @Binding var song: Song
@@ -669,6 +678,8 @@ private struct KaraokeTimingView: View {
     /// Working copy of every line's words for the track. Key presses read and write this synchronously,
     /// so a fast press–release never reads a stale document value and drops the other half of the timing.
     @State private var draft: [[TimedWord]] = []
+    @State private var draftSource: [TimingLineSource] = []
+    private var source: [TimingLineSource] { song.lines.map { TimingLineSource($0, track: track) } }
     @State private var readings: [[String?]] = []
     /// The track `draft` was loaded for, so pending saves land on the right text after switching tracks.
     @State private var draftTrack = KaraokeTrack.original
@@ -772,8 +783,9 @@ private struct KaraokeTimingView: View {
             editingLine = min(cursor.line, song.lines.count - 1); return .handled
         }
         .navigationDestination(item: $editingLine) { line in
-            WordTimingEditor(lineCount: song.lines.count,
-                             text: { (song.lines[$0].text(track), song.lines[$0].tag) },
+            let lines = song.lines
+            WordTimingEditor(lineCount: lines.count,
+                             text: { lines.indices.contains($0) ? (lines[$0].text(track), lines[$0].tag) : ("", nil) },
                              load: { words($0) },
                              readings: readings,
                              save: { commit($0, $1, immediately: true) },
@@ -794,8 +806,9 @@ private struct KaraokeTimingView: View {
             }
         }
         .onAppear { reloadDraft(); focused = true; cursor = firstUntimed() }
-        .onDisappear { flush() }
-        .onChange(of: track) { flush(); reloadDraft(); holding = nil; timingHistory = []; cursor = firstUntimed() }
+        .onDisappear { finishHold(); flush() }
+        .onChange(of: track) { resetDraft() }
+        .onChange(of: source) { if draftSource != source { resetDraft() } }
         .navigationTitle("Time Words")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -869,9 +882,20 @@ private struct KaraokeTimingView: View {
         flushTask?.cancel(); flushTask = nil
         dirty = []
         draftTrack = track
+        draftSource = source
         let lines = song.lines.map { $0.words(track) }
         readings = TimedWord.romanizations(for: lines, languageHint: track.romanizationLanguage(translationTarget: song.target))
         draft = lines
+    }
+
+    private func resetDraft() {
+        flush()
+        editingLine = nil
+        detecting = false
+        reloadDraft()
+        holding = nil
+        timingHistory = []
+        cursor = firstUntimed()
     }
 
     /// Whether any word of the track is timed, read from the working copy so it never lags behind presses.
@@ -879,8 +903,8 @@ private struct KaraokeTimingView: View {
 
     /// Saves one line's words to the working copy, and to the document after a short pause in editing.
     func commit(_ line: Int, _ words: [TimedWord], immediately: Bool = false) {
-        if draft.count != song.lines.count { flush(); reloadDraft() }
-        guard draft.indices.contains(line) else { return }
+        guard draft.indices.contains(line), song.lines.indices.contains(line),
+              draftSource[line] == TimingLineSource(song.lines[line], track: track) else { return }
         draft[line] = words
         dirty.insert(line)
         if immediately { flush() } else { scheduleFlush() }
@@ -901,8 +925,10 @@ private struct KaraokeTimingView: View {
         flushTask?.cancel(); flushTask = nil
         guard !dirty.isEmpty else { return }
         var lines = song.lines
-        for index in dirty where lines.indices.contains(index) && draft.indices.contains(index) {
-            lines[index].setWords(draft[index], draftTrack)
+        for index in dirty where draft.indices.contains(index) {
+            let source = draftSource[index]
+            guard let current = lines.firstIndex(where: { $0.id == source.id }), lines[current].text(draftTrack) == source.text else { continue }
+            lines[current].setWords(draft[index], draftTrack)
         }
         dirty = []
         song.lines = lines

@@ -16,13 +16,20 @@ struct FootageSettingsView: View {
                     LabeledContent("Model download", value: model == .animation ? "2.5 MB" : "4.9 MB")
                     Button(installed ? "Model downloaded" : "Download model") {
                         let selected = model
+                        AppNotifications.prepare()
                         downloading = true
                         Task {
                             defer { downloading = false }
                             do {
                                 _ = try await selected.weights(in: FootageModel.directory)
                                 installed = true
-                            } catch { self.error = error.localizedDescription }
+                                AppNotifications.post(title: "Upscaling model downloaded", body: selected.title)
+                            } catch {
+                                self.error = error.localizedDescription
+                                if !Task.isCancelled, !(error is CancellationError) {
+                                    AppNotifications.post(title: "Upscaling model download failed", body: selected.title)
+                                }
+                            }
                         }
                     }
                     .disabled(installed)

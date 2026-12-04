@@ -178,7 +178,7 @@ struct FlowcyMediaJournal: Sendable {
         let images: [Picture]
     }
 
-    @MainActor func run(_ original: FlowcyMediaRequest, progress: (String) -> Void) async throws -> [Data] {
+    @MainActor func run(_ original: FlowcyMediaRequest, onPercent: (Int) -> Void = { _ in }, progress: (String) -> Void) async throws -> [Data] {
         var item = original
         let file = result(item)
         let client = FlowcyClient.shared
@@ -232,6 +232,7 @@ struct FlowcyMediaJournal: Sendable {
                         guard job.id == jobID else { throw ArtworkError("Flowcy returned a different clip job. Resume this request.") }
                         switch job.status {
                         case "submitting", "running", "queued", "pending":
+                            if let percent = job.progress_percent { onPercent(percent) }
                             // Flowcy reserves 90% for saving an already-generated video.
                             if job.status == "running", let percent = job.progress_percent, percent >= 90 {
                                 progress("Finalizing clip on Flowcy…")

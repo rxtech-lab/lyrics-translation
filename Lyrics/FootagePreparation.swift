@@ -4,21 +4,30 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+struct FootageProgress: Sendable {
+    let message: String
+    /// The scene asset being worked on; nil while the model loads.
+    var asset: String?
+    /// Progress of this asset, when it is known.
+    var percent: Int?
+    /// Progress across every asset that still needs enhancing, from 0 to 1.
+    var fraction = 0.0
+}
+
 struct FootagePreparation {
     var cache = URL.cachesDirectory.appending(path: "LyricStudio/EnhancedFootage")
     var models = FootageModel.directory
 
     /// Resolves only scene media. Other static files, including the song, retain their original paths.
     func prepare(in project: URL, model: FootageModel, forPreview: Bool = false,
-                 progress: @escaping @Sendable (String) async -> Void) async throws -> [String: String] {
+                 progress: @escaping @Sendable (FootageProgress) async -> Void) async throws -> [String: String] {
         guard model != .original else { return [:] }
         let scenes = project.appending(path: "public/scenes")
         let manager = FileManager.default
         guard manager.fileExists(atPath: scenes.path) else { return [:] }
         let files = try manager.contentsOfDirectory(at: scenes, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var paths: [String: String] = [:]
-        var network: FootageNetwork?
+        var jobs: [Job] = []
         for file in files where VideoWorkspace.validAssetName(file.lastPathComponent) {
             try Task.checkCancellation()
             let name = file.lastPathComponent
@@ -41,25 +50,37 @@ struct FootagePreparation {
             guard let target = footageTarget(size, video: movie) else { continue }
             let hash = footageDigest(try Data(contentsOf: file, options: .mappedIfSafe))
             let ext = movie ? "mp4" : "png"
-            let output = cache.appending(path: "v2-\(model.digest)-\(hash).\(ext)")
+            jobs.append(Job(name: name, output: cache.appending(path: "v2-\(model.digest)-\(hash).\(ext)"), target: target,
+                            asset: asset, track: track, image: image))
+        }
+        let pending = Double(max(1, Set(jobs.map(\.output).filter { !manager.fileExists(atPath: $0.path) }).count))
+        var finished = 0.0
+        var paths: [String: String] = [:]
+        var network: FootageNetwork?
+        for job in jobs {
+            try Task.checkCancellation()
+            let name = job.name, output = job.output, target = job.target, movie = job.track != nil
             if !manager.fileExists(atPath: output.path) {
                 if network == nil {
-                    await progress("Preparing \(model.title) model…")
+                    await progress(FootageProgress(message: "Preparing \(model.title) model…"))
                     let weights = try await model.weights(in: models)
                     network = try FootageNetwork(model: model, url: weights)
                 }
                 guard let network else { throw MotionVideoError.resource("Could not load the footage model.") }
                 try manager.createDirectory(at: cache, withIntermediateDirectories: true)
-                let temporary = cache.appending(path: ".\(UUID().uuidString).\(ext)")
+                let temporary = cache.appending(path: ".\(UUID().uuidString).\(output.pathExtension)")
                 defer { try? manager.removeItem(at: temporary) }
-                await progress("Enhancing \(name) to \(Int(target.width)) × \(Int(target.height))…")
+                let before = finished
+                await progress(FootageProgress(message: "Enhancing \(name) to \(Int(target.width)) × \(Int(target.height))…",
+                                               asset: name, fraction: before / pending))
                 let context = CIContext(options: [.cacheIntermediates: false])
-                if let track {
-                    try await Self.movie(asset: asset, track: track, target: target, network: network,
+                if let track = job.track {
+                    try await Self.movie(asset: job.asset, track: track, target: target, network: network,
                                          context: context, output: temporary) { percent in
-                        await progress("Enhancing \(name) · \(percent)%")
+                        await progress(FootageProgress(message: "Enhancing \(name) · \(percent)%", asset: name, percent: percent,
+                                                       fraction: (before + Double(percent) / 100) / pending))
                     }
-                } else if let image {
+                } else if let image = job.image {
                     let frame = try Self.frame(image, context: context)
                     let result = try network.render(frame, target: target)
                     guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil)
@@ -70,12 +91,13 @@ struct FootagePreparation {
                 try Task.checkCancellation()
                 do { try manager.moveItem(at: temporary, to: output) }
                 catch CocoaError.fileWriteFileExists { /* Another workspace finished the same asset. */ }
+                finished += 1
             }
             var media = output
             if forPreview, !movie {
                 media = cache.appending(path: "preview-1080-v1-" + output.lastPathComponent)
                 if !manager.fileExists(atPath: media.path) {
-                    await progress("Preparing preview of \(name)…")
+                    await progress(FootageProgress(message: "Preparing preview of \(name)…", asset: name, fraction: finished / pending))
                     try autoreleasepool { try Self.writePreviewStill(from: output, to: media, target: target) }
                 }
             }
@@ -90,6 +112,15 @@ struct FootagePreparation {
             paths["scenes/" + name] = link.path
         }
         return paths
+    }
+
+    private struct Job {
+        let name: String
+        let output: URL
+        let target: CGSize
+        let asset: AVURLAsset
+        let track: AVAssetTrack?
+        let image: CIImage?
     }
 
     private static func writePreviewStill(from enhanced: URL, to output: URL, target: CGSize) throws {
