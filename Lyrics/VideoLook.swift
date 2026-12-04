@@ -60,12 +60,12 @@ enum VideoStyle: String, CaseIterable, Identifiable {
     var image: String? { self == .auto ? nil : "style-\(rawValue)" }
     var usesArtwork: Bool { self != .typography }
 
-    /// Medium instruction prepended to every image prompt.
+    /// Medium instruction for generated pictures and clips.
     var medium: String {
         switch self {
         case .auto: "Choose one polished visual medium that suits the subject and keep it identical across the whole video."
         case .realistic: "Photorealistic live-action film still: real skin, fabric and materials, natural lens depth and motivated lighting. Not an illustration or a render."
-        case .anime: "High-end Japanese anime film still: clean expressive linework, cel-shaded characters, richly painted background, luminous light."
+        case .anime: "Japanese anime throughout every frame. Use stylised anime facial proportions, clean expressive linework, cel-shaded characters, painted backgrounds and luminous light. Avoid live-action actors and photorealistic skin."
         case .flat: "Flat 2D motion-graphics illustration: bold simple shapes, crisp edges, limited palette, no photographic texture and no 3D shading."
         case .threeD: "Stylised 3D animated feature-film render: sculpted characters, tactile materials, soft global illumination and cinematic depth."
         case .painted: "Hand-painted gouache and watercolour on textured paper: visible brushwork, pigment blooms and layered washes."

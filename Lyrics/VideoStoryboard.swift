@@ -106,6 +106,10 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var look: String
         var portrait: Data?
         var portraitKey: String?
+        var detailSheet: Data?
+        var detailSheetKey: String?
+        var turnaroundInstructions: String?
+        var detailInstructions: String?
         var id: String { name }
     }
 
@@ -114,6 +118,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var look: String
         var reference: Data?
         var referenceKey: String?
+        var referenceInstructions: String?
         var id: String { name }
     }
 
@@ -390,15 +395,47 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     }
     /// Shared by every picture so the video reads as one production.
     private var treatment: String {
-        "\(look.style.medium)\nColour palette: \(palette.joined(separator: ", ")).\(look.theme == .auto ? "" : " \(look.theme.label) music video production design.")"
+        let notes = direction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let treatment = "\(look.style.medium)\nColour palette: \(palette.joined(separator: ", ")).\(look.theme == .auto ? "" : " \(look.theme.label) music video production design.")"
+        return notes.isEmpty ? treatment : "\(treatment)\nDirector's notes (within the selected visual style): \(notes)"
     }
     private static let noText = "No text, letters, lyrics, captions, logos, watermarks, borders or interface elements."
 
-    func portraitPrompt(_ character: Character) -> String {
-        "\(treatment)\nCharacter reference: one full-body view and one face close-up of the same person, side by side on a plain neutral background.\n\(character.name): \(character.look)\n\(Self.noText)"
+    func portraitPrompt(_ character: Character, details: Bool = false) -> String {
+        let instructions = details ? character.detailInstructions : character.turnaroundInstructions
+        let layout = details
+            ? "Expression and detail sheet. Show consistent close-ups of the same face neutral, smiling, sad, surprised and singing. Show the eyes, hair construction from behind, hands, outfit layers, seams, accessories and footwear in separate readable detail views."
+            : "Full-body turnaround on one sheet: front, three-quarter, side and back at the same scale, head to toe. Include a large face close-up. Show the silhouette, proportions, hairstyle, clothing layers, materials, colours, accessories and shoes consistently from every angle."
+        return """
+        \(treatment)
+        Character model sheet for \(character.name): \(character.look)
+        Show the design as a dimensional 3D character model with clear volume in the selected art style. Use neutral studio lighting and a plain background.
+        \(layout)\(instructions.map { "\nRefinement instructions: \($0)" } ?? "")
+        \(Self.noText)
+        """
     }
+
+    func currentPortrait(_ person: Character) -> Data? {
+        person.portraitKey == portraitKey(person) ? person.portrait : nil
+    }
+
+    func currentDetails(_ person: Character) -> Data? {
+        person.detailSheetKey == portraitKey(person, details: true) ? person.detailSheet : nil
+    }
+
+    func characterReferences(for shot: Shot) -> [Data] {
+        shot.cast.compactMap { name in cast.first { $0.name == name } }.flatMap { person in
+            [currentPortrait(person), currentDetails(person)].compactMap { $0 }
+        }
+    }
+
     func sceneDesignPrompt(_ scene: SceneDesign) -> String {
-        "\(treatment)\nEnvironment reference, wide establishing view of the empty set.\n\(scene.name): \(scene.look)\n\(Self.noText)"
+        let notes = scene.referenceInstructions.map { "\nRefinement instructions: \($0)" } ?? ""
+        return "\(treatment)\nEnvironment reference, wide establishing view of the empty set.\n\(scene.name): \(scene.look)\(notes)\n\(Self.noText)"
+    }
+
+    func currentSceneReference(_ scene: SceneDesign) -> Data? {
+        scene.referenceKey == sceneDesignKey(scene) ? scene.reference : nil
     }
     private func settingDescription(_ shot: Shot) -> String {
         guard let scene = sceneDesigns?.first(where: { $0.name == shot.setting }) else { return "" }
@@ -410,7 +447,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         \(treatment)
         One finished 16:9 music video frame.
         \(settingDescription(shot))\(shot.picture)
-        \(people.isEmpty ? "" : "Characters, matching the reference image exactly when one is attached:\n\(people)\n")Keep the \(shot.lyrics == "center" ? "centre" : "\(shot.lyrics) part") of the frame calm and uncluttered.
+        \(people.isEmpty ? "" : "Cast in this shot. Match each character’s features and wardrobe. Use model sheets for identity only and compose a single scene:\n\(people)\n")Keep the \(shot.lyrics == "center" ? "centre" : "\(shot.lyrics) part") of the frame calm and uncluttered.
         \(Self.noText)
         """
     }
@@ -440,8 +477,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     }
 
     func clipGenerationPrompt(_ shot: Shot) -> String {
-        guard designsConfirmed == true else { return clipPrompt(shot) }
-        return [settingDescription(shot), people(shot), clipPrompt(shot)].filter { !$0.isEmpty }.joined(separator: "\n")
+        return [treatment, settingDescription(shot), people(shot), shot.picture, clipPrompt(shot)].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     /// Every scene of an illustrated video has a picture. A video scene's clip starts from it.
@@ -459,6 +495,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         let medium = kind ?? shot.medium
         let prompt = medium == .image ? framePrompt(shot) : clipGenerationPrompt(shot)
         var fields = [medium.rawValue, String(shot.start), String(shot.end), "16:9", look.rawValue, prompt]
+        fields += referenceKeys(for: shot)
         if medium == .image, let imageModel { fields += [imageModel.provider.rawValue, imageModel.model?.id ?? ""] }
         return Self.hash((try? JSONEncoder().encode(fields)) ?? Data())
     }
@@ -469,9 +506,25 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         return Self.hash([imageModel.provider.rawValue, imageModel.model?.id ?? "", prompt].joined(separator: "\u{1F}"))
     }
 
-    func portraitKey(_ character: Character) -> String { imageKey(portraitPrompt(character)) }
+    func portraitKey(_ character: Character, details: Bool = false) -> String { imageKey(portraitPrompt(character, details: details)) }
     func sceneDesignKey(_ scene: SceneDesign) -> String { imageKey(sceneDesignPrompt(scene)) }
-    func frameKey(_ shot: Shot) -> String { imageKey(framePrompt(shot)) }
+    // Supplemental sheets can be drawn after the shots were planned. A newly available
+    // sheet changes the opening frame, and therefore the clip composed from that frame.
+    private func referenceKeys(for shot: Shot) -> [String] {
+        guard artworkConfiguration.provider != .flowcy else { return [] }
+        if let scene = sceneDesigns?.first(where: { $0.name == shot.setting }), scene.referenceInstructions != nil,
+           currentSceneReference(scene) != nil, let key = scene.referenceKey, characterReferences(for: shot).isEmpty {
+            return [key]
+        }
+        return shot.cast.compactMap { name in cast.first { $0.name == name } }.flatMap { person in
+            [person.turnaroundInstructions != nil && currentPortrait(person) != nil ? person.portraitKey : nil,
+             currentDetails(person) != nil ? person.detailSheetKey : nil].compactMap { $0 }
+        }
+    }
+
+    func frameKey(_ shot: Shot) -> String {
+        imageKey(([framePrompt(shot)] + referenceKeys(for: shot)).joined(separator: "\u{1F}"))
+    }
     static func hash(_ text: String) -> String { hash(Data(text.utf8)) }
     static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 

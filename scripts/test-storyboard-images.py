@@ -64,7 +64,30 @@ actor CodexArtwork {
         batches = []
     }
     static func generate(prompt: String, reference: URL?) async throws -> Data {
-        try await fixture.render(prompt)
+        if prompt.contains("Character model sheet for Sol") {
+            precondition(prompt.contains("Japanese anime") && prompt.contains("3D character model"))
+            precondition(prompt.contains("front, three-quarter, side and back") && reference == nil)
+            return image(ids: [3], sheet: false)
+        }
+        if prompt.contains("[duet-frame]") {
+            // The opening-frame request includes Rei's turnaround, her detail page, then Sol's turnaround.
+            precondition(prompt.contains("two silver hairpins") && prompt.contains("yellow scarf"))
+            let data = try Data(contentsOf: reference!)
+            let source = CGImageSourceCreateWithData(data as CFData, nil)!
+            let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+            for (index, id) in [1, 2, 3].enumerated() {
+                let x = sheet.width * (1 + 2 * (index % 2)) / 4
+                let y = sheet.height * (1 + 2 * (index / 2)) / 4
+                let sample = sheet.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))!
+                let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+                context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                let pixel = context.data!.assumingMemoryBound(to: UInt8.self)
+                for channel in 0..<3 { precondition(abs(Int(pixel[channel]) - Int(color(id)[channel])) < 8, "Incorrect cast reference") }
+            }
+            return image(ids: [4], sheet: false)
+        }
+        return try await fixture.render(prompt)
     }
     func render(_ prompt: String) async throws -> Data {
         let ids = prompt.matches(of: /\[fixture-(\d+)\]/).map { Int($0.1)! }
@@ -170,6 +193,26 @@ actor CodexArtwork {
                 checkFrame(shot.frame!, id: index, slot: index % perImage, sheet: batch.count > 1)
             }
         }
+        var duet = board
+        duet.look = VideoLook(style: .anime)
+        var rei = VideoStoryboard.Character(name: "Rei", look: "Black bob and two silver hairpins")
+        rei.portrait = CodexArtwork.image(ids: [1], sheet: false)
+        rei.portraitKey = duet.portraitKey(rei)
+        duet.cast = [rei, .init(name: "Sol", look: "A yellow scarf")]
+        duet.shots[0].picture = "Both characters sing together in the courtyard [duet-frame]"
+        duet.shots[0].cast = ["Rei", "Sol"]
+        let originalKey = duet.frameKey(duet.shots[0])
+        duet.cast[0].detailSheet = CodexArtwork.image(ids: [2], sheet: false)
+        duet.cast[0].detailSheetKey = duet.portraitKey(rei, details: true)
+        precondition(duet.frameKey(duet.shots[0]) != originalKey)
+        let document = try JSONEncoder().encode(duet)
+        let single = Studio(try JSONDecoder().decode(VideoStoryboard.self, from: document))
+        single.redrawPicture(duet.shots[0].id)
+        await single.drawTask?.value
+        precondition(single.board.hasCurrentFrame(single.board.shots[0]) && single.failures.isEmpty)
+        precondition(single.board.shots.dropFirst().allSatisfy { $0.frame == nil })
+        print("PASS: single-shot regeneration draws missing turnaround and sends both cast members plus saved details")
+
         let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["FLOWCY_FIXTURE_DIR"]!)
         try CodexArtwork.image(ids: [0, 2], sheet: true).write(to: folder.appending(path: "sheet.png"))
         try await checkFlowcyRecovery(board)

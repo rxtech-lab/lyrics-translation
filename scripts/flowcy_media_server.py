@@ -50,6 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         assert key
         if self.path == "/api/v1/ai/images":
             prompt = options["prompt"]
+            assert "Japanese anime" in prompt and "Use pale blue rim lighting." in prompt
             ids = [int(id_) for id_ in re.findall(r"\[fixture-(\d+)\]", prompt)]
             assert options["model"] == "board-art" and options["n"] == 1
             if "Top left cell:" in prompt:
@@ -59,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 assert len(ids) == 1
                 shot = ids[0]
+                if shot == 1:
+                    assert "Rei: Black bob and two silver hairpins" in prompt
                 server.stills[shot].append((key, body))
                 if shot == 2 and len(server.stills[shot]) == 1:
                     self.reply({"error": "temporarily unavailable"}, 503)
@@ -67,7 +70,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"images": [{"b64_json": base64.b64encode((server.folder / image).read_bytes()).decode()}]})
         elif self.path == "/api/v1/ai/videos":
             prompt = options.pop("prompt")
-            assert prompt.startswith("The singer walks into the spotlight.\n")
+            for instruction in ("Japanese anime", "J-pop", "Use pale blue rim lighting.", "Rei: Black bob and two silver hairpins",
+                                "The singer walks into the spotlight.", "Begin exactly with the provided image."):
+                assert instruction in prompt
             assert options == dict(model="veo-3.1", aspect_ratio="16:9", resolution="720p", duration_seconds=4,
                                    person_generation="allow_adult", number_of_videos=1,
                                    first_frame=dict(mime_type="image/jpeg", object_key="ai-media/video-inputs/fixture-user/frame"))
