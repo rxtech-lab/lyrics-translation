@@ -247,17 +247,27 @@ private struct StoryboardDesignReview: View {
                 Text("Character Designs").font(.title2.bold())
                 if board.cast.isEmpty { Text("This concept has no recurring characters.").foregroundStyle(.secondary) }
                 ForEach(board.cast) { person in
-                    Button { selectedCharacter = person } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(person.name).font(.headline)
-                                Text(person.look).foregroundStyle(.secondary).lineLimit(2)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button { selectedCharacter = person } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(person.name).font(.headline)
+                                    Text(person.look).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if board.currentPortrait(person) == nil {
+                            Button("Generate Character Design", systemImage: "paintbrush") {
+                                selectedCharacter = person
+                                studio.generateReference(.character(person.name, details: false))
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                        }.contentShape(Rectangle())
+                            .disabled(studio.isPlanning || studio.isDrawing)
+                            .accessibilityLabel("Generate character design for \(person.name)")
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 Text("Scene Designs").font(.title2.bold())
                 ForEach(board.sceneDesigns ?? []) { scene in
