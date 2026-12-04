@@ -19,19 +19,25 @@ import RxAgentSDK
     private(set) var checks = 0
     private let engine = MotionVideoEngine()
     private let probeFrame: Int
-    private let requiresArtwork: Bool
-    private let artwork: ArtworkConfiguration
-    private let artworkKey: String
+    /// Moments to render in every check. Labelled ones also appear on the contact sheets.
+    struct Moment { var frame: Int; var label = "" }
+    private let moments: [Moment]
+    /// App-owned files the director reads and imports but cannot change.
+    private let locked: [String: String]
+    private let drawsArtwork: Bool
+    private let artist: VideoArtist
     private var generatingImage = false
     private var imageTask: Task<Data, Error>?
     private var closed = false
 
-    init(root: URL, probeFrame: Int, requiresArtwork: Bool = false, artwork: ArtworkConfiguration = .load()) {
+    init(root: URL, probeFrame: Int, moments: [Moment] = [], locked: [String: String] = [:], drawsArtwork: Bool = true,
+         artwork: ArtworkConfiguration = .load()) {
         self.root = root.resolvingSymlinksInPath()
         self.probeFrame = probeFrame
-        self.requiresArtwork = requiresArtwork
-        self.artwork = artwork
-        self.artworkKey = artwork.provider == .codex ? "" : ArtworkKeychain.read(artwork)
+        self.moments = moments
+        self.locked = locked
+        self.drawsArtwork = drawsArtwork
+        artist = VideoArtist(artwork)
     }
 
     func close() { closed = true; imageTask?.cancel(); engine.closeAll() }
@@ -52,8 +58,14 @@ import RxAgentSDK
         return result
     }
 
+    /// Puts back the app-owned files, in case a client edited them with its own file tools.
+    func restoreLocked() throws {
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        for (path, text) in locked { try text.write(to: src.appendingPathComponent(path), atomically: true, encoding: .utf8) }
+    }
+
     func write(_ files: [String: String]) throws {
-        for (path, text) in files {
+        for (path, text) in files where locked[path] == nil {
             let url = try resolve(path, writing: true)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try text.write(to: url, atomically: true, encoding: .utf8)
@@ -139,32 +151,18 @@ import RxAgentSDK
         do {
             let saved = try assets()
             guard saved[name] == nil, saved.count < 80 else { throw ArtworkError("Use a new layer filename; at most 80 layers are allowed.") }
-            var reference: URL?
+            var reference: Data?
             if let name = arguments["reference_name"]?.stringValue {
                 guard Self.validAssetName(name), saved[name] != nil else { throw ArtworkError("reference_name must be an existing scene asset filename.") }
-                reference = assetDirectory.appendingPathComponent(name)
+                reference = saved[name]
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
-            onActivity?("Generating \(name) with \(artwork.provider.rawValue)…")
-            let config = artwork, key = artworkKey
-            let referenceData = try reference.map { try Data(contentsOf: $0) }
-            let generation = Task<Data, Error> {
-                if config.provider == .codex {
-                    return try await CodexArtwork.generate(prompt: ArtworkAPI.prompt(prompt, transparent: transparent, native: true), reference: reference)
-                }
-                return try await ArtworkAPI(configuration: config, key: key).generate(prompt: prompt, transparent: transparent, reference: referenceData)
-            }
+            onActivity?("Generating \(name) with \(artist.configuration.provider.rawValue)…")
+            let artist = artist, source = reference
+            let generation = Task<Data, Error> { try await artist.draw(prompt, transparent: transparent, reference: source) }
             imageTask = generation
             defer { imageTask = nil }
-            let raw = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
-            try Task.checkCancellation()
-            guard !closed else { throw CancellationError() }
-            onActivity?("Preparing scene layer \(name)…")
-            let keyed = transparent && config.provider != .codex && config.model?.nativeTransparency != true
-            // Image decoding and keying can be expensive; keep it off the UI executor.
-            let png = try await Task.detached(priority: .userInitiated) {
-                try ArtworkPNG.encode(raw, keyGreen: keyed, requireAlpha: transparent)
-            }.value
+            let png = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
             let latest = try assets()
@@ -188,7 +186,7 @@ import RxAgentSDK
         let url = src.appendingPathComponent(path).standardizedFileURL
         guard url.path.hasPrefix(src.standardizedFileURL.path + "/") else { throw PipelineError.invalid("Paths must stay inside src/.") }
         if writing {
-            guard !Self.reserved.contains(path) else { throw PipelineError.invalid("src/\(path) is managed by the app and is read-only.") }
+            guard !Self.reserved.contains(path), locked[path] == nil else { throw PipelineError.invalid("src/\(path) is managed by the app and is read-only.") }
             guard Self.extensions.contains(url.pathExtension.lowercased()) else {
                 throw PipelineError.invalid("Only .tsx, .ts, .jsx, .js and .css files are allowed.")
             }
@@ -196,19 +194,15 @@ import RxAgentSDK
         return url
     }
 
-    /// Compiles the project and renders a frame inside the first sung line; nil means it passed.
+    /// Contact sheets of the last successful check.
+    private(set) var sheets: [URL] = []
+
+    /// Compiles the project, then renders a frame inside the first sung line and every requested moment; nil means it passed.
     func check() async -> String? {
         checks += 1
         engine.close(projectURL: root)
         do {
-            if requiresArtwork {
-                guard try assets().count >= 3 else {
-                    return "Anime Layers requires generated raster artwork. Call generate_image for environment plates (transparent=false), characters and foreground cutouts (transparent=true). It saves each layer directly. Do not substitute SVG scenery or people. If generation fails, report the tool error and check Artwork Settings."
-                }
-                guard FileManager.default.fileExists(atPath: src.appendingPathComponent("scenes.ts").path) else {
-                    return "Create src/scenes.ts with the lyric-timed scene plan and layer filenames (rule 18)."
-                }
-            }
+            try restoreLocked()
             guard FileManager.default.fileExists(atPath: src.appendingPathComponent("video.tsx").path) else {
                 return "src/video.tsx does not exist. Create it and export the root component: export const Video = () => …"
             }
@@ -217,6 +211,12 @@ import RxAgentSDK
             guard let main = compositions.first(where: { $0.id == "Main" }) else { return "No composition was registered." }
             try await engine.renderStill(project: project, frame: min(probeFrame, main.durationInFrames - 1),
                                          to: root.appendingPathComponent("probe.png"))
+            if locked["kit.tsx"] != nil, !files().contains(where: { $0.key != "kit.tsx" && $0.value.contains("<Stage") }) {
+                return "Render <Stage t={t}/> from './kit' in src/video.tsx. It draws the approved storyboard behind the lyrics."
+            }
+            if !moments.isEmpty {
+                sheets = try await engine.renderSheets(project: project, frames: moments.map(\.frame), labels: moments.map(\.label), to: root)
+            }
             engine.close(projectURL: root)
             return nil
         } catch {
@@ -227,7 +227,7 @@ import RxAgentSDK
 
     var tools: [AnyAgentTool] {
         let path: JSONValue = ["type": "string", "description": "Path inside src/, e.g. \"video.tsx\" or \"parts/Title.tsx\"."]
-        return [
+        let all: [AnyAgentTool] = [
             .dynamic(name: "list_files",
                      description: "List the files in the video project's src/ folder with their sizes. song.json and index.tsx are app-owned and read-only.",
                      inputSchema: ["type": "object", "properties": [:]],
@@ -287,12 +287,13 @@ import RxAgentSDK
                 await self.importImage(source: arguments["source_path"]?.stringValue ?? "", name: arguments["name"]?.stringValue ?? "")
             },
             .dynamic(name: "check_video",
-                     description: "Compile the project and test-render a frame during the first sung line. Returns OK or the compiler/runtime error. Call it after your edits and keep fixing until it returns OK.",
+                     description: "Compile the project and test-render it. Returns OK or the compiler/runtime error. Call it after your edits and keep fixing until it returns OK.",
                      inputSchema: ["type": "object", "properties": [:]],
                      annotations: .readOnly) { [self] _, _ in
                 await self.checkTool()
             },
         ]
+        return drawsArtwork ? all : all.filter { !["generate_image", "import_image"].contains($0.name) }
     }
 
     private func list() -> AgentToolResult {
@@ -303,7 +304,7 @@ import RxAgentSDK
             var directory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), !directory.boolValue else { return nil }
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-            return "src/\(name) · \(size) bytes\(Self.reserved.contains(name) ? " · read-only" : "")"
+            return "src/\(name) · \(size) bytes\(Self.reserved.contains(name) || locked[name] != nil ? " · read-only" : "")"
         }
         let images = ((try? assets()) ?? [:]).keys.sorted().map { "public/scenes/\($0) · image" }
         return .text((rows + images).isEmpty ? "Project is empty." : (rows + images).joined(separator: "\n"))
@@ -392,7 +393,8 @@ import RxAgentSDK
     private func checkTool() async -> AgentToolResult {
         onActivity?("Test-rendering the video")
         if let failure = await check() { return .error("check_video failed:\n\(failure)") }
-        return .text("OK — the video compiles and renders.")
+        guard !sheets.isEmpty else { return .text("OK — the video compiles and renders.") }
+        return .text("OK — the video compiles and every shot and cut renders. Contact sheets with a frame from each shot are in \(sheets.map(\.path).joined(separator: ", ")). If you can open images, look at them and fix lyrics that are hard to read, clipped, cover a face or look the same in every shot.")
     }
 
     private func relative(_ url: URL) -> String {
@@ -420,7 +422,8 @@ struct VideoToolPermissions: PermissionResolving {
         let paths = ["file_path", "path", "notebook_path"].compactMap { request.toolInput[$0]?.stringValue }
         let inside = !paths.isEmpty && paths.allSatisfy { path in
             let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-            return resolved.hasPrefix(root + "/src/") && !resolved.hasSuffix("/src/index.tsx") && !resolved.hasSuffix("/src/song.json")
+            if request.toolName == "Read", resolved.hasPrefix(root + "/check-"), resolved.hasSuffix(".jpg") { return true }
+            return resolved.hasPrefix(root + "/src/") && !["index.tsx", "song.json", "kit.tsx"].contains { resolved == root + "/src/" + $0 }
         }
         return inside ? .allow : .deny
     }

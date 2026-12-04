@@ -215,16 +215,17 @@ import RxAgentSDK
     }
 }
 
-/// Allows only the conversation's own lyric tools; everything else (shell, files, web) is denied.
-private struct LyricToolPermissions: PermissionResolving {
+/// Allows only the named tools this app publishes for a chat; everything else (shell, files, web) is denied.
+struct HostToolPermissions: PermissionResolving {
+    let names: Set<String>
     func resolve(_ request: PermissionRequest) async -> PermissionDecision {
-        if StudioLink.toolNames.contains(MCPToolName.bare(request.toolName)) { return .allow }
+        if names.contains(MCPToolName.bare(request.toolName)) { return .allow }
         // Codex asks to run MCP tools through an elicitation that arrives as a generic "Edit" request;
         // allow it only when it is about this app's tool server. Shell commands are never allowed.
         guard request.toolName != "Bash", request.toolInput["command"] == nil,
               let data = try? JSONEncoder().encode(request.toolInput),
               let text = String(data: data, encoding: .utf8) else { return .deny }
-        let ours = text.contains(LocalToolServer.serverName) || StudioLink.toolNames.contains { text.contains($0) }
+        let ours = text.contains(LocalToolServer.serverName) || names.contains { text.contains($0) }
         return ours ? .allow : .deny
     }
 }
@@ -474,8 +475,9 @@ struct ConversationView: View {
         """
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LyricStudio", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let policy = setting.toolPermissions(fallback: HostToolPermissions(names: StudioLink.toolNames))
         let next = Agent(clients: [client], tools: studio.tools, context: AgentContext(segments: [.text(context)]),
-                         workingDirectory: directory, permissions: LyricToolPermissions(),
+                         workingDirectory: directory, permissions: policy.resolver, permissionMode: policy.mode,
                          model: setting.model.isEmpty ? nil : setting.model)
         if let saved = ConversationStore.load(studio.conversationID) { next.resume(saved) }
         if !storedEffort.isEmpty { next.effort = storedEffort }

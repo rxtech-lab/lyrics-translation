@@ -19,8 +19,7 @@ struct StudioView: View {
     @State private var edited = ""
     @State private var restore: Revision?
     @State private var conversationID = UUID()
-    /// Lines preselected in the Translate Lines sheet; non-nil while it is shown.
-    @State private var translatingIDs: Set<UUID>?
+    @State private var lineRequest: LyricLineRequest?
     /// Line shown in the Split Line sheet.
     @State private var splittingID: UUID?
     /// Line shown in the Edit Translation sheet.
@@ -103,7 +102,9 @@ struct StudioView: View {
             }
             .contextMenu(forSelectionType: UUID.self) { ids in
                 if !ids.isEmpty {
-                    Button(ids.count == 1 ? "Translate with Instructions…" : "Translate \(ids.count) Lines…", systemImage: "wand.and.sparkles") { translatingIDs = ids }
+                    Button(ids.count == 1 ? "Translate with Instructions…" : "Translate \(ids.count) Lines…", systemImage: "wand.and.sparkles") { lineRequest = .translate(ids) }
+                        .disabled(pipeline.running)
+                    Button("Analyze Rhyme & Rhythm…", systemImage: "waveform") { lineRequest = .analyze(ids) }
                         .disabled(pipeline.running)
                     Divider()
                     if ids.count > 1 {
@@ -137,7 +138,9 @@ struct StudioView: View {
                     } onTranslate: {
                         pipeline.start(song: $document.song, only: line.id)
                     } onTranslateWithInstructions: {
-                        translatingIDs = [line.id]
+                        lineRequest = .translate([line.id])
+                    } onAnalyze: {
+                        lineRequest = .analyze([line.id])
                     } onEditTranslation: {
                         editingTranslationID = line.id
                     } onDeleteTranslation: {
@@ -195,6 +198,11 @@ struct StudioView: View {
             ToolbarItem(placement: .primaryAction) {
                 let resumable = document.song.jobs.filter { $0.state != .completed && !(pipeline.running && pipeline.jobID == $0.id) && !$0.pendingIDs.isEmpty }.count
                 Menu("Insights", systemImage: "sparkles.rectangle.stack") {
+                    Button("Analyze Rhyme & Rhythm…", systemImage: "waveform") {
+                        lineRequest = .analyze(Set(document.song.lines.map(\.id)))
+                    }
+                    .disabled(pipeline.running || document.song.lines.isEmpty)
+                    Divider()
                     Button(resumable > 0 ? "Translation Jobs… (\(resumable) resumable)" : "Translation Jobs…", systemImage: "list.bullet.clipboard") { showingJobs = true }
                     Divider()
                     Button("Agent Conversation", systemImage: "bubble.left.and.bubble.right") { ConversationWindow.open(id: conversationID, song: $document.song, pipeline: pipeline, title: title) }
@@ -202,7 +210,7 @@ struct StudioView: View {
                     Button("Usage & Cost", systemImage: "chart.bar.xaxis") { showingUsage = true }
                 }
                 .badge(resumable)
-                .help("Translation jobs, conversation, activity and usage")
+                .help("Rhyme and rhythm analysis, translation jobs, conversation, activity and usage")
             }
             ToolbarSpacer(.fixed, placement: .primaryAction)
             // The one primary action, which turns into Stop while agents run.
@@ -270,7 +278,7 @@ struct StudioView: View {
             Button(deleteTitle, role: .destructive) {
                 if let ids = pendingDelete {
                     document.song.checkpoint("Before deleting \(ids.count) line\(ids.count == 1 ? "" : "s")")
-                    document.song.lines.removeAll { ids.contains($0.id) }
+                    document.song.deleteLines(ids)
                     selection.subtract(ids)
                     pipeline.status = "Deleted \(ids.count) line\(ids.count == 1 ? "" : "s")"
                 }
@@ -310,9 +318,12 @@ struct StudioView: View {
         .sheet(isPresented: Binding(get: { team != nil }, set: { if !$0 { team = nil } })) {
             TranslationTeamSheet(song: $document.song, startsTranslation: team ?? false) { resume in pipeline.start(song: $document.song, resume: resume) }
         }
-        .sheet(isPresented: Binding(get: { translatingIDs != nil }, set: { if !$0 { translatingIDs = nil } })) {
-            TranslateLinesSheet(lines: document.song.lines, initial: translatingIDs ?? []) { ids, instruction in
-                pipeline.start(song: $document.song, lines: ids, instruction: instruction)
+        .sheet(item: $lineRequest) { request in
+            LyricLineSelectionSheet(lines: document.song.lines, request: request) { ids, instruction in
+                switch request {
+                case .analyze: pipeline.analyze(song: $document.song, lines: ids)
+                case .translate: pipeline.start(song: $document.song, lines: ids, instruction: instruction)
+                }
             }
         }
         .sheet(isPresented: Binding(get: { splittingID != nil }, set: { if !$0 { splittingID = nil } })) {

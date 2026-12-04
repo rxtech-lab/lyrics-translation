@@ -187,6 +187,41 @@ extension TimedWord {
     }
 }
 
+enum JapaneseMeter {
+    static func isJapanese(_ text: String, trackText: String) -> Bool {
+        if JapaneseReading.hasKana(text) { return true }
+        guard text.contains(#/\p{Han}/#) else { return false }
+        let japaneseTrack = JapaneseReading.hasKana(trackText) &&
+            NLLanguageRecognizer.dominantLanguage(for: trackText) == .japanese
+        return JapaneseReading.isJapaneseHanLine(text, trackIsJapanese: japaneseTrack)
+    }
+
+    /// Count the units in the full line's pronunciation, keeping written boundaries between phrases.
+    static func morae(for text: String, trackText: String) -> [String]? {
+        let source = text.precomposedStringWithCompatibilityMapping
+        guard isJapanese(source, trackText: trackText) else { return nil }
+        guard let reading = JapaneseReading.phoneticLine(source) else { return nil }
+        var units: [String] = []
+        var canCombine = false
+        for kana in reading {
+            if !kana.isLetter && !kana.isNumber {
+                canCombine = false
+                continue
+            }
+            // An unread kanji, foreign word or number makes a partial line count misleading.
+            guard kana == "ー" || String(kana).contains(#/\p{sc=Hiragana}/#) else { return nil }
+            let small = "ゃゅょぁぃぅぇぉゎ".contains(kana)
+            if small && canCombine {
+                units[units.count - 1].append(kana)
+            } else {
+                units.append(String(kana))
+            }
+            canCombine = !small && !"っんー".contains(kana)
+        }
+        return units.isEmpty ? nil : units
+    }
+}
+
 private enum JapaneseReading {
     private static let particlesAndGreetings = [
         "は": "wa", "へ": "e", "を": "o", "こんにちは": "konnichiwa", "こんばんは": "konbanwa"
@@ -194,7 +229,7 @@ private enum JapaneseReading {
     private static let longVowels: [Character: String] = ["ā": "aa", "ē": "ee", "ī": "ii", "ō": "oo", "ū": "uu"]
 
     static func hasKana(_ text: String) -> Bool {
-        text.contains(#/\p{Hiragana}|\p{Katakana}/#)
+        text.contains(#/\p{sc=Hiragana}|\p{sc=Katakana}/#)
     }
 
     static func kana(_ source: String, reading: String?, next: String?, style: KaraokeReadingStyle) -> String? {
@@ -237,9 +272,53 @@ private enum JapaneseReading {
         return true
     }
 
+    // Japanese context keeps the system tokenizer on its Japanese dictionary for kanji-only lines.
+    private static let context = "日本語です。"
+
+    private static func tokenizer(for line: String) -> CFStringTokenizer? {
+        // 鳴呼 is the interjection ああ. Equal UTF-16 lengths preserve offsets into the original line.
+        let analysis = line.replacingOccurrences(of: "鳴呼", with: "ああ")
+        return CFStringTokenizerCreate(nil, analysis as CFString, CFRange(location: 0, length: line.utf16.count),
+                                       kCFStringTokenizerUnitWord | kCFStringTokenizerAttributeLatinTranscription,
+                                       Locale(identifier: "ja") as CFLocale)
+    }
+
+    /// Read each kanji compound as a whole. Keep the written kana and phrase boundaries elsewhere.
+    static func phoneticLine(_ text: String) -> String? {
+        let line = context + text
+        guard let tokenizer = tokenizer(for: line) else { return nil }
+        let source = line as NSString
+        var position = context.utf16.count
+        var result = ""
+        while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
+            let current = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            guard current.location >= position else { continue }
+            let range = NSRange(location: current.location, length: current.length)
+            result += source.substring(with: NSRange(location: position, length: range.location - position))
+            let token = source.substring(with: range)
+            position = NSMaxRange(range)
+            if token.contains(#/\p{Han}/#) {
+                guard token.allSatisfy({ ch in
+                    String(ch).contains(#/[\p{Han}\p{sc=Hiragana}\p{sc=Katakana}ー]/#)
+                }), let latin = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, kCFStringTokenizerAttributeLatinTranscription) as? String,
+                      let kana = latin.applyingTransform(StringTransform("Latin-Hiragana"), reverse: false),
+                      !kana.isEmpty else { return nil }
+                result += kana
+            } else {
+                let latin = particlesAndGreetings[token]?.replacingOccurrences(of: "nn", with: "n'n")
+                result += latin?.applyingTransform(StringTransform("Latin-Hiragana"), reverse: false) ?? token
+            }
+        }
+        result += source.substring(from: position)
+        // Converting a whole katakana word with ICU expands its ー into a vowel. Keep that written mora.
+        return result.map { character in
+            let text = String(character)
+            guard text.contains(#/\p{sc=Katakana}/#) else { return text }
+            return text.applyingTransform(.hiraganaToKatakana, reverse: true) ?? text
+        }.joined()
+    }
+
     static func assign(to readings: inout [String?], words: [String], spaces: [Bool]) {
-        // Seed Japanese context so the system can also read lines written entirely in kanji.
-        let context = "日本語です。"
         let contextLength = context.utf16.count
         var line = context
         let ranges = zip(words, spaces).map { word, followsWithSpace in
@@ -247,14 +326,9 @@ private enum JapaneseReading {
             line += word + (followsWithSpace ? " " : "")
             return range
         }
-        // The interjection 鳴呼 is pronounced ああ. The system analyzer splits it into unrelated kanji.
-        // Both spellings have the same UTF-16 length, so timing cell ranges still refer to the original text.
-        let analysis = line.replacingOccurrences(of: "鳴呼", with: "ああ")
         let source = line as NSString
         let attribute = kCFStringTokenizerAttributeLatinTranscription
-        let options = kCFStringTokenizerUnitWord | attribute
-        guard let tokenizer = CFStringTokenizerCreate(nil, analysis as CFString, CFRange(location: 0, length: source.length),
-                                                      options, Locale(identifier: "ja") as CFLocale) else { return }
+        guard let tokenizer = tokenizer(for: line) else { return }
         var word = 0
         while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
             let current = CFStringTokenizerGetCurrentTokenRange(tokenizer)

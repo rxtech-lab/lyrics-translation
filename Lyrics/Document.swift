@@ -3,7 +3,19 @@ import AppKit
 import UniformTypeIdentifiers
 
 extension UTType { static let lyricDocument = UTType(exportedAs: "app.rxlab.lyric-document", conformingTo: .data) }
-struct Rhyme: Codable, Hashable { var words: String; var sound: String; var relatedLines: [Int] }
+struct Rhyme: Codable, Hashable {
+    var words: String
+    var sound: String
+    var relatedLines: [Int]
+
+    /// Keep internal rhymes, but discard a cross-line rhyme when its last partner disappears.
+    fileprivate func remappingPartners(_ number: (Int) -> Int?) -> Rhyme? {
+        guard !relatedLines.isEmpty else { return self }
+        let partners = Set(relatedLines.compactMap(number)).sorted()
+        guard !partners.isEmpty else { return nil }
+        return Rhyme(words: words, sound: sound, relatedLines: partners)
+    }
+}
 struct LyricLine: Codable, Identifiable, Hashable {
     var id = UUID()
     var original: String
@@ -11,6 +23,8 @@ struct LyricLine: Codable, Identifiable, Hashable {
     var section: String? = nil
     var translated = ""
     var syllables = 0
+    /// Japanese source meter, including agent estimates for lines with an ambiguous reading.
+    var moraCount: Int?
     var stress = ""
     var rhymes: [Rhyme] = []
     var review = ""
@@ -24,6 +38,15 @@ struct LyricLine: Codable, Identifiable, Hashable {
     var tag: String? { let parts = [section, speaker].compactMap { $0 }; return parts.isEmpty ? nil : parts.joined(separator: " · ") }
     /// Prompt prefix such as "[Chorus] Hamilton: ".
     var label: String { (section.map { "[\($0)] " } ?? "") + (speaker.map { "\($0): " } ?? "") }
+
+    /// Resolve from the current original so older documents can discard stale syllable estimates.
+    func japaneseMeter(trackText: String) -> (count: Int?, morae: [String])? {
+        if let morae = JapaneseMeter.morae(for: original, trackText: trackText) {
+            return (morae.count, morae)
+        }
+        guard JapaneseMeter.isJapanese(original, trackText: trackText) else { return nil }
+        return (moraCount, [])
+    }
 }
 /// One translation run over a set of lines, kept so it can be resumed.
 struct TranslationJob: Codable, Identifiable, Hashable {
@@ -69,9 +92,11 @@ struct LyricVideoScript: Codable, Identifiable {
     var style: String
     var agent: String
     var created = Date()
+    /// Storyboard this video was made from, when it had one.
+    var storyboardID: UUID?
 
-    init(track: String, files: [String: String], assets: [String: Data]? = nil, style: String, agent: String) {
-        self.track = track; self.files = files; self.assets = assets; self.style = style; self.agent = agent
+    init(track: String, files: [String: String], assets: [String: Data]? = nil, style: String, agent: String, storyboardID: UUID? = nil) {
+        self.track = track; self.files = files; self.assets = assets; self.style = style; self.agent = agent; self.storyboardID = storyboardID
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -83,6 +108,7 @@ struct LyricVideoScript: Codable, Identifiable {
         style = try c.decodeIfPresent(String.self, forKey: .style) ?? "Director’s cut"
         agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? ""
         created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
+        storyboardID = try c.decodeIfPresent(UUID.self, forKey: .storyboardID)
     }
 }
 struct Revision: Codable, Identifiable {
@@ -156,6 +182,12 @@ struct Song: Codable {
         get { videoScripts ?? lyricVideo.map { [$0] } ?? [] }
         set { videoScripts = Array(newValue.prefix(12)); lyricVideo = nil }
     }
+    /// Music video plans, newest first. Optional so older documents still open.
+    var videoStoryboards: [VideoStoryboard]?
+    var storyboards: [VideoStoryboard] {
+        get { videoStoryboards ?? [] }
+        set { videoStoryboards = newValue.isEmpty ? nil : newValue }
+    }
     /// Lyric video director agent. Optional so older documents still open.
     var videoDirector: AgentSetting?
     var jobs: [TranslationJob] {
@@ -183,6 +215,29 @@ struct Song: Codable {
         return output.joined(separator: "\n")
     }
     mutating func checkpoint(_ label: String) { versions.append(Revision(label: label, lines: lines, direction: direction)) }
+
+    mutating func deleteLines(_ ids: Set<UUID>) {
+        let previousIDs = lines.map(\.id)
+        lines.removeAll { ids.contains($0.id) }
+        remapRhymePartners(from: previousIDs)
+    }
+
+    /// Rhyme links are saved as one-based positions. Follow surviving lines by identity after an edit.
+    private mutating func remapRhymePartners(from previousIDs: [UUID], excluding changedIDs: Set<UUID> = []) {
+        var positions: [UUID: Int] = [:]
+        for (index, line) in lines.enumerated() where !changedIDs.contains(line.id) {
+            positions[line.id] = index + 1
+        }
+        let newNumbers = previousIDs.map { positions[$0] }
+        for index in lines.indices {
+            lines[index].rhymes = lines[index].rhymes.compactMap { rhyme in
+                rhyme.remappingPartners { old in
+                    guard old > 0, old <= newNumbers.count else { return nil }
+                    return newNumbers[old - 1]
+                }
+            }
+        }
+    }
     /// Joins the given lines, in song order, into one line at the first one's position. Returns the merged line's id.
     @discardableResult mutating func merge(_ ids: Set<UUID>) -> UUID? {
         let indices = lines.indices.filter { ids.contains(lines[$0].id) }
@@ -201,11 +256,13 @@ struct Song: Codable {
         merged.review = ""
         merged.comment = parts.map(\.comment).filter { !$0.isEmpty }.joined(separator: "\n")
         merged.approved = false
-        merged.syllables = 0; merged.stress = ""; merged.rhymes = []
+        merged.syllables = 0; merged.moraCount = nil; merged.stress = ""; merged.rhymes = []
         merged.originalTiming = parts.allSatisfy { $0.originalTiming != nil } ? parts.flatMap { $0.originalTiming ?? [] } : nil
         merged.translationTiming = !merged.translated.isEmpty && parts.allSatisfy { $0.translationTiming != nil } ? parts.flatMap { $0.translationTiming ?? [] } : nil
+        let previousIDs = lines.map(\.id)
         for index in indices.reversed() { lines.remove(at: index) }
         lines.insert(merged, at: first)
+        remapRhymePartners(from: previousIDs, excluding: [merged.id])
         return merged.id
     }
     /// Replaces one line with several. Translations are kept only when there is one per new line.
@@ -216,8 +273,43 @@ struct Song: Codable {
         let pieces = originals.enumerated().map { offset, text in
             LyricLine(original: text, speaker: source.speaker, section: source.section, translated: keep ? translations[offset] : "", comment: source.comment)
         }
+        let previousIDs = lines.map(\.id)
         lines.replaceSubrange(index...index, with: pieces)
+        remapRhymePartners(from: previousIDs)
         return pieces.map(\.id)
+    }
+
+    /// Replace all selected lines together so an old backlink cannot revive a removed rhyme.
+    /// Keys are zero-based indices and stored partner numbers are one-based.
+    mutating func replaceAnalysisRhymes(_ results: [Int: [Rhyme]]) {
+        guard !results.isEmpty else { return }
+        let count = lines.count
+        for index in lines.indices {
+            if let fresh = results[index] {
+                lines[index].rhymes = fresh.compactMap { rhyme in
+                    rhyme.remappingPartners { number in
+                        number > 0 && number <= count && number != index + 1 ? number : nil
+                    }
+                }
+            } else {
+                lines[index].rhymes = lines[index].rhymes.compactMap { rhyme in
+                    rhyme.remappingPartners { number in
+                        number > 0 && number <= count && results[number - 1] == nil ? number : nil
+                    }
+                }
+            }
+        }
+        // A relationship reported by either endpoint should appear in both lines' details.
+        for index in results.keys.sorted() where lines.indices.contains(index) {
+            for rhyme in lines[index].rhymes {
+                for number in rhyme.relatedLines {
+                    let partner = number - 1
+                    if !lines[partner].rhymes.contains(where: { $0.sound == rhyme.sound && $0.relatedLines.contains(index + 1) }) {
+                        lines[partner].rhymes.append(Rhyme(words: rhyme.words, sound: rhyme.sound, relatedLines: [index + 1]))
+                    }
+                }
+            }
+        }
     }
     /// Stores a fresh rhyme analysis for one line and keeps links symmetric: a partner that points here
     /// shows up on this line even if the model missed it, and this line's partners point back to it.
@@ -225,7 +317,9 @@ struct Song: Codable {
     mutating func setRhymes(_ rhymes: [Rhyme], at index: Int) {
         let number = index + 1
         var own = rhymes.map { r in
-            var r = r; r.relatedLines = Array(Set(r.relatedLines)).filter { $0 != number && lines.indices.contains($0 - 1) }.sorted(); return r
+            var r = r
+            r.relatedLines = Set(r.relatedLines).filter { $0 > 0 && $0 <= lines.count && $0 != number }.sorted()
+            return r
         }
         // Partners that already link to this line.
         for (k, other) in lines.enumerated() where k != index {

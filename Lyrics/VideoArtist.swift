@@ -1,0 +1,149 @@
+import Foundation
+
+/// Draws storyboard pictures and scene layers with the user's configured image provider.
+struct VideoArtist: Sendable {
+    let configuration: ArtworkConfiguration
+    let key: String
+
+    init(_ configuration: ArtworkConfiguration = .load()) {
+        self.configuration = configuration
+        key = configuration.provider == .codex ? "" : ArtworkKeychain.read(configuration)
+    }
+
+    /// Image requests running at once.
+    static let parallel = 4
+
+    /// A normalized PNG. `reference` keeps characters and places consistent between pictures.
+    func draw(_ prompt: String, transparent: Bool, reference: Data? = nil) async throws -> Data {
+        let reference = try reference.map { try ArtworkPNG.encode($0, keyGreen: false, requireAlpha: false) }
+        let raw: Data
+        if configuration.provider == .codex {
+            var file: URL?
+            if let reference {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("LyricArtwork-\(UUID().uuidString).png")
+                try reference.write(to: url); file = url
+            }
+            defer { if let file { try? FileManager.default.removeItem(at: file) } }
+            raw = try await CodexArtwork.generate(prompt: ArtworkAPI.prompt(prompt, transparent: transparent, native: true), reference: file)
+        } else {
+            raw = try await ArtworkAPI(configuration: configuration, key: key).generate(prompt: prompt, transparent: transparent, reference: reference)
+        }
+        try Task.checkCancellation()
+        let keyed = transparent && configuration.provider != .codex && configuration.model?.nativeTransparency != true
+        return try await Task.detached(priority: .userInitiated) { try ArtworkPNG.encode(raw, keyGreen: keyed, requireAlpha: transparent) }.value
+    }
+
+    /// A reference frame for the chat, small enough to keep in the document.
+    func picture(_ prompt: String, reference: Data?) async throws -> Data {
+        let png = try await draw(prompt, transparent: false, reference: reference)
+        return try await Task.detached { try ArtworkPNG.jpeg(png, maxPixels: 1280, quality: 0.8) }.value
+    }
+
+    /// One provider request yields either a single frame or one sheet of up to four frames.
+    func pictures(_ prompts: [String], reference: Data?, shotsPerImage: Int) async throws -> [Data] {
+        switch shotsPerImage {
+        case 1 where prompts.count == 1:
+            return [try await picture(prompts[0], reference: reference)]
+        case 4 where (1...4).contains(prompts.count):
+            let positions = ["Top left", "Top right", "Bottom left", "Bottom right"]
+            let descriptions = positions.enumerated().map { index, position in
+                let instruction = index < prompts.count ? prompts[index] : "Leave this entire cell a solid neutral gray."
+                return "\(position) cell:\n\(instruction)"
+            }
+            let prompt = """
+            Draw one landscape storyboard sheet on a 16:9 canvas. Divide the entire canvas into exactly two equal columns and two equal rows.
+            Each cell is a separate full-bleed picture. Place the cuts exactly at the horizontal and vertical midpoints.
+            Keep each composition inside its cell. Use no gutters, dividers, margins, numbers, labels or lettering.
+
+            \(descriptions.joined(separator: "\n\n"))
+            """
+            let sheet = try await draw(prompt, transparent: false, reference: reference)
+            try Task.checkCancellation()
+            return try await Task.detached(priority: .userInitiated) {
+                try ArtworkPNG.storyboardFrames(from: sheet, count: prompts.count)
+            }.value
+        default:
+            throw ArtworkError("Use one prompt for a single picture or one to four prompts for a storyboard sheet.")
+        }
+    }
+
+    // MARK: Scene layers
+
+    struct Layer: Sendable { var data: Data; var fileExtension: String; var aspect: Double; var edges: String }
+
+    static var cacheDirectory: URL { URL.cachesDirectory.appendingPathComponent("LyricStudio/VideoArtwork", isDirectory: true) }
+
+    /// Finished layers are cached by their exact request, so a cancelled or failed video continues where it stopped.
+    func layer(_ prompt: String, opaque: Bool, figure: Bool = false, reference: Data?) async throws -> Layer {
+        let source = [configuration.provider.rawValue, configuration.baseURL, configuration.model?.id ?? "", opaque ? "opaque" : "cutout", prompt,
+                      reference.map { VideoStoryboard.hash($0) } ?? ""].joined(separator: "\u{1F}")
+        let name = VideoStoryboard.hash(source) + (opaque ? ".jpg" : ".png")
+        let file = Self.cacheDirectory.appendingPathComponent(name)
+        let data: Data
+        if let cached = try? Data(contentsOf: file) {
+            data = cached
+        } else {
+            let png = try await draw(prompt, transparent: !opaque, reference: reference)
+            data = opaque ? try await Task.detached { try ArtworkPNG.jpeg(png, maxPixels: 2048, quality: 0.9) }.value : png
+            try FileManager.default.createDirectory(at: Self.cacheDirectory, withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+        }
+        if opaque { return Layer(data: data, fileExtension: "jpg", aspect: 16 / 9, edges: "") }
+        let cutout = try await Task.detached { try ArtworkPNG.cutout(data, figure: figure) }.value
+        return Layer(data: cutout.png, fileExtension: "png", aspect: cutout.aspect, edges: cutout.edges)
+    }
+
+    /// Paints every layer of the storyboard, several at a time. Each shot's approved frame is the reference for its layers.
+    func paint(_ board: VideoStoryboard, progress: @escaping @MainActor (Int, Int) -> Void) async throws -> (assets: [String: Data], placed: [String: [VideoStoryboard.Placed]]) {
+        struct Job: Sendable { var shot: String; var index: Int; var prompt: String; var opaque: Bool; var figure: Bool; var reference: Data? }
+        let portraits = Dictionary(board.cast.compactMap { item in item.portrait.map { (item.name, $0) } }, uniquingKeysWith: { first, _ in first })
+        let jobs = board.shots.flatMap { shot in
+            shot.layers.enumerated().map { index, layer in
+                // Without an approved frame the cast portrait still keeps people consistent.
+                let reference = shot.frame ?? (layer.role == "subject" ? shot.cast.lazy.compactMap { portraits[$0] }.first : nil)
+                return Job(shot: shot.id, index: index, prompt: board.layerPrompt(layer, in: shot), opaque: layer.role == "background",
+                           figure: layer.role == "subject" && !shot.cast.isEmpty, reference: reference)
+            }
+        }
+        guard !jobs.isEmpty else { return ([:], [:]) }
+        var finished: [String: [Int: Layer]] = [:], failures: [String] = [], done = 0
+        await progress(0, jobs.count)
+        await withTaskGroup(of: (Job, Result<Layer, any Error>).self) { group in
+            var waiting = jobs.makeIterator()
+            func next() {
+                guard !Task.isCancelled, failures.count < 3, let job = waiting.next() else { return }
+                group.addTask {
+                    var last: (any Error)?
+                    for _ in 0..<2 {
+                        do { return (job, .success(try await layer(job.prompt, opaque: job.opaque, figure: job.figure, reference: job.reference))) }
+                        catch { last = error; if Task.isCancelled { break } }
+                    }
+                    return (job, .failure(last ?? CancellationError()))
+                }
+            }
+            for _ in 0..<Self.parallel { next() }
+            for await (job, result) in group {
+                switch result {
+                case .success(let layer): finished[job.shot, default: [:]][job.index] = layer; done += 1; await progress(done, jobs.count)
+                case .failure(let error): failures.append("\(job.shot): \(error.localizedDescription)")
+                }
+                next()
+            }
+        }
+        try Task.checkCancellation()
+        guard failures.isEmpty else {
+            throw ArtworkError("\(done) of \(jobs.count) scene pictures are ready and saved. Create the video again to continue.\n\n\(failures.prefix(3).joined(separator: "\n"))")
+        }
+        var assets: [String: Data] = [:], placed: [String: [VideoStoryboard.Placed]] = [:]
+        for (number, shot) in board.shots.enumerated() {
+            placed[shot.id] = shot.layers.indices.compactMap { index in
+                guard let layer = finished[shot.id]?[index] else { return nil }
+                let file = "shot-\(String(format: "%02d", number + 1))-\(index + 1)-\(shot.layers[index].role).\(layer.fileExtension)"
+                assets[file] = layer.data
+                return VideoStoryboard.Placed(file: file, aspect: (layer.aspect * 1000).rounded() / 1000, edges: layer.edges)
+            }
+        }
+        guard assets.values.reduce(0, { $0 + $1.count }) <= 256_000_000 else { throw ArtworkError("The scene pictures exceed 256 MB. Ask for fewer layers.") }
+        return (assets, placed)
+    }
+}

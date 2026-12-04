@@ -148,7 +148,7 @@ private struct AgentRole {
     init(_ id: String) {
         switch id {
         case "Direction": (title, symbol, summary) = ("Direction", "theatermasks", "Reads the whole song for emotion, voice and adaptation guidelines.")
-        case "Rhythm and rhyme": (title, symbol, summary) = ("Rhythm & Rhyme", "waveform", "Estimates syllables, stress and rhymes for each line.")
+        case "Rhythm and rhyme": (title, symbol, summary) = ("Rhythm & Rhyme", "waveform", "Analyzes the original meter and rhymes for each line.")
         case "Translator": (title, symbol, summary) = ("Translator", "character.bubble", "Drafts a singable translation that fits the meter.")
         case "Reviewer": (title, symbol, summary) = ("Reviewer", "checklist", "Critiques each draft for singability, rhyme and fidelity.")
         case "Reviser": (title, symbol, summary) = ("Reviser", "pencil.and.outline", "Applies the review to produce the final line.")

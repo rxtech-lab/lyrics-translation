@@ -47,7 +47,7 @@ private struct CacheSelection: Identifiable {
 @MainActor private func cacheAvailable(_ cache: LocalCache) -> Bool {
     switch cache {
     case .waveforms: WaveformRecorder.shared.canClearCache
-    case .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
+    case .sceneArtwork, .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
     case .network: true
     }
 }
@@ -59,6 +59,7 @@ private extension LocalCache {
         switch self {
         case .network: .blue
         case .waveforms: .purple
+        case .sceneArtwork: .green
         case .videoFiles: .orange
         case .compiledVideo: .pink
         case .temporaryFiles: .teal
