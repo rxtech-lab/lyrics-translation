@@ -14,9 +14,72 @@ final class StoryboardRenderTests: XCTestCase {
         try await verifySavedStoryboard(mode: .none)
     }
 
+    @MainActor func testEnhancedFootageIn4KPreviewAndExport() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["LYRIC_VERIFY_UPSCALE"] == "1",
+                          "Enable LYRIC_VERIFY_UPSCALE to download and run the real MLX models.")
+        try await verifySavedStoryboard(mode: .original, enhance: true)
+    }
+
+    func testModelOutputAgainstFloat32Reference() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["LYRIC_VERIFY_UPSCALE"] == "1")
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var rgba = Data()
+        for pixel in 0..<(9 * 7) {
+            for channel in 0..<3 { rgba.append(UInt8(truncatingIfNeeded: (3 * pixel + channel) * 73 + 19)) }
+            rgba.append(255)
+        }
+        // Independent float32 OIHW convolution and NCHW pixel-shuffle reference, with the pinned weights.
+        let cases: [(FootageModel, [Int])] = [
+            (.general, [43, 43, 108, 44, 151, 189, 154, 129, 29, 14, 83, 144]),
+            (.animation, [114, 84, 75, 70, 189, 185, 153, 174, 91, 0, 58, 169])
+        ]
+        for (model, expected) in cases {
+            let url = try await model.weights(in: directory)
+            let network = try FootageNetwork(model: model, url: url)
+            if model == .animation { try verifyCutout(network) }
+            let actual = try network.upscale(rgba, width: 9, height: 7)
+            XCTAssertEqual(actual.count, 36 * 28 * 3)
+            let points = [(0, 0), (8, 11), (13, 17), (27, 35)]
+            for (index, (row, col)) in points.enumerated() {
+                for channel in 0..<3 {
+                    XCTAssertEqual(Int(actual[(row * 36 + col) * 3 + channel]), expected[index * 3 + channel],
+                                   accuracy: 3, model.title)
+                }
+            }
+        }
+    }
+
+    private func verifyCutout(_ network: FootageNetwork) throws {
+        let colors = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: 300, height: 32, bitsPerComponent: 8,
+                                             bytesPerRow: 1200, space: colors, bitmapInfo: info))
+        canvas.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 0.5))
+        canvas.fill(CGRect(x: 0, y: 0, width: 300, height: 16))
+        let output = try network.render(XCTUnwrap(canvas.makeImage()), target: CGSize(width: 1200, height: 128))
+        for (x, y, alpha) in [(512, 20, 0), (512, 96, 128), (1023, 96, 128), (1024, 96, 128)] {
+            let pixel = try XCTUnwrap(output.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)))
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                              bytesPerRow: 4, space: colors, bitmapInfo: info))
+            ctx.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let rgba = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertEqual(Int(rgba[3]), alpha, accuracy: 1)
+            if alpha > 0 { XCTAssertGreaterThan(rgba[0], 100) }
+        }
+    }
+
+    func testFootageTarget() {
+        XCTAssertEqual(footageTarget(CGSize(width: 1280, height: 720), video: true), CGSize(width: 3840, height: 2160))
+        XCTAssertEqual(footageTarget(CGSize(width: 360, height: 640), video: true), CGSize(width: 2160, height: 3840))
+        XCTAssertEqual(footageTarget(CGSize(width: 800, height: 800), video: false), CGSize(width: 2160, height: 2160))
+        XCTAssertNil(footageTarget(CGSize(width: 3840, height: 2160), video: true))
+        XCTAssertNil(footageTarget(CGSize(width: 7680, height: 4320), video: false))
+    }
+
     /// The red-to-green clip carries its own audio. The blue stills contain the
     /// provider's full image, embedded in the document before it is reopened.
-    @MainActor private func verifySavedStoryboard(mode: VideoLyricMode) async throws {
+    @MainActor private func verifySavedStoryboard(mode: VideoLyricMode, enhance: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let src = root.appendingPathComponent("src")
@@ -92,8 +155,26 @@ final class StoryboardRenderTests: XCTestCase {
         try entry.write(to: src.appendingPathComponent("index.tsx"), atomically: true, encoding: .utf8)
         let engine = MotionVideoEngine()
         defer { engine.closeAll() }
-        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx")
-        let preview = try await engine.makePreviewSession(project: project)
+        var enhanced: [String: String] = [:]
+        if enhance {
+            let prep = FootagePreparation(cache: root.appending(path: "cache"), models: root.appending(path: "models"))
+            enhanced = try await prep.prepare(in: root, model: .general) { _ in }
+            let mp4 = try XCTUnwrap(enhanced.values.first(where: { $0.hasSuffix(".mp4") }))
+            let clip = AVURLAsset(url: URL(fileURLWithPath: mp4))
+            let tracks = try await clip.loadTracks(withMediaType: .video)
+            let dimensions = try await XCTUnwrap(tracks.first).load(.naturalSize)
+            XCTAssertEqual(dimensions, CGSize(width: 3840, height: 2160))
+            let png = try XCTUnwrap(enhanced.values.first(where: { $0.hasSuffix(".png") }))
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(URL(fileURLWithPath: png) as CFURL, nil))
+            let still = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual(still.width, 3840)
+            XCTAssertEqual(still.height, 2160)
+            let second = try await prep.prepare(in: root, model: .general) { _ in XCTFail("Unexpected cache miss") }
+            XCTAssertEqual(second, enhanced)
+            try FileManager.default.removeItem(at: root.appending(path: "public/scenes"))
+        }
+        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx", enhancedAssets: enhanced)
+        let preview = try await engine.makePreviewSession(project: project, uhd: enhance)
         let frames = [(7, 2), (8, 0), (12, 1), (16, 2), (9, 0)]
         for (frame, channel) in frames {
             try await preview.seek(to: frame)
@@ -101,12 +182,13 @@ final class StoryboardRenderTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(25))
             }
             let displayed = try XCTUnwrap(preview.player.displayedFrame)
+            if enhance { XCTAssertEqual(displayed.image.width, 3840); XCTAssertEqual(displayed.image.height, 2160) }
             XCTAssertEqual(displayed.frame, frame)
             try assertColor(displayed.image, channel: channel, frame: frame, lyricsVisible: mode != .none && (8..<16).contains(frame))
         }
         let output = root.appendingPathComponent("export.mp4")
         try await engine.renderMovie(project: project, to: output,
-                                     settings: .init(width: 320, height: 180, fps: 8, concurrency: 2)) { _ in }
+                                     settings: .init(width: enhance ? 3840 : 320, height: enhance ? 2160 : 180, fps: 8, concurrency: 2)) { _ in }
         let movie = AVURLAsset(url: output)
         let audioTracks = try await movie.loadTracks(withMediaType: .audio)
         XCTAssertEqual(audioTracks.count, 1)
@@ -135,6 +217,7 @@ final class StoryboardRenderTests: XCTestCase {
         reader.requestedTimeToleranceAfter = .zero
         for (frame, channel) in frames {
             let (image, _) = try await reader.image(at: CMTime(value: Int64(frame), timescale: 8))
+            if enhance { XCTAssertEqual(image.width, 3840); XCTAssertEqual(image.height, 2160) }
             try assertColor(image, channel: channel, frame: frame, lyricsVisible: mode != .none && (8..<16).contains(frame))
         }
     }
@@ -146,9 +229,10 @@ final class StoryboardRenderTests: XCTestCase {
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         context.draw(picture, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let rgb = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let rgbMessage = "Frame \(frame), channel \(channel), RGB \(Array(UnsafeBufferPointer(start: rgb, count: 3)))"
         for index in 0..<3 {
-            if index == channel { XCTAssertGreaterThan(rgb[index], 160, "Frame \\(frame)") }
-            else { XCTAssertLessThan(rgb[index], 75, "Frame \\(frame)") }
+            if index == channel { XCTAssertGreaterThan(rgb[index], 160, rgbMessage) }
+            else { XCTAssertLessThan(rgb[index], 75, rgbMessage) }
         }
         context.draw(lyricArea, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let isWhite = (0..<3).allSatisfy { rgb[$0] > 220 }

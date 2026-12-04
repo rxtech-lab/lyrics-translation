@@ -9,7 +9,8 @@ struct LyricVideoSheet: View {
     var recoveringBoards: [UUID: StoryboardStudio] = [:]
     @Environment(\.dismiss) private var dismiss
     @AppStorage("lyricVideoFPS") private var exportFPS = 30
-    @AppStorage("lyricVideoResolution") private var exportResolution = VideoResolution.fullHD.rawValue
+    @AppStorage("lyricVideoResolution") private var exportResolution = VideoResolution.uhd.rawValue
+    @AppStorage(FootageModel.preference) private var footageModel = FootageModel.general
     @AppStorage("lyricVideoRenderWorkers") private var exportWorkers = 0
     @State private var lyricMode: VideoLyricMode = .original
     private var track: KaraokeTrack { lyricMode == .original ? .original : .translation }
@@ -994,6 +995,13 @@ struct LyricVideoSheet: View {
         return SongData(json: json, duration: duration, firstLyric: first, appleMusic: audioFile == nil, fps: fps)
     }
 
+    private func prepareFootage(in folder: URL, model: FootageModel) async throws -> MotionVideoPreparedProject {
+        let enhanced = try await FootagePreparation().prepare(in: folder, model: model) { @MainActor message in
+            if !cancelling { status = message }
+        }
+        return try await engine.prepare(projectURL: folder, entryPoint: "src/index.tsx", enhancedAssets: enhanced)
+    }
+
     /// Writes the project, optionally test-renders a lyric frame, then swaps in the new preview.
     private func present(_ candidate: LyricVideoScript, data: SongData, validate: Bool = false) async throws {
         closePreview()
@@ -1002,7 +1010,8 @@ struct LyricVideoSheet: View {
         do {
             try writeProject(files: try Self.projectFiles(candidate), assets: candidate.assets ?? [:], data: data, to: folder)
             try Task.checkCancellation()
-            let prepared = try await engine.prepare(projectURL: folder, entryPoint: "src/index.tsx")
+            let model = footageModel
+            let prepared = try await prepareFootage(in: folder, model: model)
             if validate {
                 let compositions = try await engine.compositions(in: prepared)
                 guard compositions.contains(where: { $0.id == "Main" }) else {
@@ -1019,7 +1028,7 @@ struct LyricVideoSheet: View {
                 MusicPlayback.shared.pause()
                 MusicPlayback.shared.seek(to: 0)
             }
-            let preview = try await engine.makePreviewSession(project: prepared)
+            let preview = try await engine.makePreviewSession(project: prepared, uhd: model != .original && candidate.assets?.isEmpty == false)
             preview.onEvent = { event in if case .error(let message) = event, !busy { runtimeError = message } }
             project = prepared; session = preview; script = candidate
             appleMusicPreview = data.appleMusic
@@ -1128,7 +1137,7 @@ struct LyricVideoSheet: View {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LyricVideoExport-" + UUID().uuidString)
             defer { engine.close(projectURL: folder); try? FileManager.default.removeItem(at: folder) }
             try writeProject(files: try Self.projectFiles(script), assets: script.assets ?? [:], data: data, to: folder)
-            let prepared = try await engine.prepare(projectURL: folder, entryPoint: "src/index.tsx")
+            let prepared = try await prepareFootage(in: folder, model: footageModel)
             let settings = MotionVideoRenderSettings(width: resolution.width, height: resolution.height, fps: Double(fps),
                                                   concurrency: workerCount)
             try await engine.renderMovie(project: prepared, to: url, settings: settings) { progress in

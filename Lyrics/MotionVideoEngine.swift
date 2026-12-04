@@ -61,14 +61,14 @@ final class MotionVideoEngine {
     private var preparation: [URL: Task<MotionVideoPreparedProject, Error>] = [:]
     private var previewSessions: [URL: MotionVideoPreviewSession] = [:]
 
-    func prepare(projectURL: URL, entryPoint: String) async throws -> MotionVideoPreparedProject {
+    func prepare(projectURL: URL, entryPoint: String, enhancedAssets: [String: String] = [:]) async throws -> MotionVideoPreparedProject {
         let directory = projectURL.standardizedFileURL
         let task = Task {
             try await Self.work(on: compilerQueue) {
                 do {
                     let publicDirectory = directory.appendingPathComponent("public", isDirectory: true)
                     let compiled = try Compiler(cacheEnabled: false).compile(project: directory, entry: entryPoint)
-                    let bundle = try Self.scopingAssets(in: compiled, to: publicDirectory)
+                    let bundle = try Self.scopingAssets(in: compiled, to: publicDirectory, enhancedAssets: enhancedAssets)
                     let compositions = try Runtime(bundle: bundle).compositions()
                     let timingsURL = directory.appendingPathComponent("src/song.json")
                     let data = try Data(contentsOf: timingsURL)
@@ -96,9 +96,10 @@ final class MotionVideoEngine {
         return project.compositions
     }
 
-    func makePreviewSession(project: MotionVideoPreparedProject) async throws -> MotionVideoPreviewSession {
-        let session = MotionVideoPreviewSession()
-        await session.player.load(.bundle(project.bundle), compositionID: try project.composition().id)
+    func makePreviewSession(project: MotionVideoPreparedProject, uhd: Bool = false) async throws -> MotionVideoPreviewSession {
+        let composition = try project.composition()
+        let session = MotionVideoPreviewSession(scale: uhd ? 3840 / Double(composition.width) : 0.5)
+        await session.player.load(.bundle(project.bundle), compositionID: composition.id)
         try Task.checkCancellation()
         if case .failed(let message) = session.player.status {
             throw MotionVideoError.rendering(message)
@@ -286,17 +287,21 @@ final class MotionVideoEngine {
 
     // MotionSwift's frame workers run on separate threads. Resolve staticFile() inside the
     // compiled project so previews and exports from different documents cannot share a folder.
-    private nonisolated static func scopingAssets(in bundle: String, to directory: URL) throws -> String {
+    private nonisolated static func scopingAssets(in bundle: String, to directory: URL, enhancedAssets: [String: String]) throws -> String {
         let root = String(decoding: try JSONEncoder().encode(directory.path), as: UTF8.self)
+        let overrides = String(decoding: try JSONEncoder().encode(enhancedAssets), as: UTF8.self)
         let scope = """
         (() => {
           const start = globalThis.__ms_start;
           globalThis.__ms_start = () => {
             const shim = __ms_require(__ms_ids.shim);
             const staticFile = shim.staticFile;
+            const enhanced = new Map(Object.entries(\(overrides)));
             shim.staticFile = name => {
               const source = staticFile(name);
-              return source.startsWith('static:') ? \(root) + '/' + decodeURIComponent(source.slice(7)) : source;
+              if (!source.startsWith('static:')) return source;
+              const path = decodeURIComponent(source.slice(7));
+              return enhanced.get(path) ?? (\(root) + '/' + path);
             };
             return start();
           };
@@ -384,7 +389,7 @@ final class MotionVideoEngine {
 final class MotionVideoPreviewSession {
     enum Event { case error(String) }
 
-    let player = MotionPlayer(configuration: .init(scale: 0.5, backend: .gpu, cacheBytes: 96 << 20))
+    let player: MotionPlayer
     var onEvent: ((Event) -> Void)?
     var composition: Composition? { player.composition }
     var frame: Int { player.currentFrame }
@@ -394,7 +399,10 @@ final class MotionVideoPreviewSession {
     private var ratePlayback: Task<Void, Never>?
     private var disposed = false
 
-    init() { player.loops = false }
+    init(scale: Double = 0.5) {
+        player = MotionPlayer(configuration: .init(scale: scale, backend: .gpu, cacheBytes: (scale > 1 ? 256 : 96) << 20))
+        player.loops = false
+    }
 
     func play() async throws {
         guard let composition, !disposed, !playing else { return }

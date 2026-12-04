@@ -17,6 +17,9 @@ struct AppSettingsView: View {
             CacheSettingsView()
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
                 .tag("storage")
+            FootageSettingsView()
+                .tabItem { Label("Video", systemImage: "film") }
+                .tag("video")
             FlowcySettingsView()
                 .tabItem { Label("Flowcy", systemImage: "person.crop.circle") }
                 .tag(Self.flowcyTab)
@@ -52,7 +55,7 @@ private struct CacheSelection: Identifiable {
 @MainActor private func cacheAvailable(_ cache: LocalCache) -> Bool {
     switch cache {
     case .waveforms: WaveformRecorder.shared.canClearCache
-    case .sceneArtwork, .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
+    case .sceneArtwork, .enhancedFootage, .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
     case .network: true
     }
 }
@@ -65,6 +68,7 @@ private extension LocalCache {
         case .network: .blue
         case .waveforms: .purple
         case .sceneArtwork: .green
+        case .enhancedFootage: .indigo
         case .videoFiles: .orange
         case .compiledVideo: .pink
         case .temporaryFiles: .teal
@@ -138,7 +142,7 @@ private struct CacheSettingsView: View {
                         .help("Recalculate cache sizes")
                     }
                     StorageBar(sizes: LocalCache.allCases.map { ($0, loaded ? bytes($0) : 0) })
-                    HStack(spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), alignment: .leading)], alignment: .leading, spacing: 5) {
                         ForEach(LocalCache.allCases) { cache in
                             HStack(spacing: 5) {
                                 Circle().fill(cache.tint).frame(width: 7, height: 7)

@@ -89,7 +89,7 @@ import RxAgentSDK
         return result
     }
 
-    static func validAssetName(_ name: String) -> Bool {
+    nonisolated static func validAssetName(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") &&
         name.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "-_.".unicodeScalars.contains($0) } &&
         ["png", "jpg", "jpeg", "webp", "mp4"].contains(URL(fileURLWithPath: name).pathExtension.lowercased())
