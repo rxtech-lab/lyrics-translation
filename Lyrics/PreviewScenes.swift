@@ -3,7 +3,7 @@ import AVFoundation
 import RxAgentSDK
 
 /// Reads the plan embedded in the playing version, including changes made after storyboard approval.
-struct PreviewScene: Identifiable, Equatable {
+struct PreviewScene: Identifiable, Codable, Equatable {
     let id: String
     let title: String
     let start: Double
@@ -35,6 +35,16 @@ struct PreviewScenePlan {
     private let root: [String: JSONValue]
     let shots: [[String: JSONValue]]
     var scenes: [PreviewScene] { shots.compactMap(PreviewScene.init) }
+    /// Shot titles keyed by the clips and stills they show.
+    var assetTitles: [String: String] {
+        var titles: [String: String] = [:]
+        for shot in shots {
+            guard let title = shot["title"]?.stringValue else { continue }
+            let layers = (shot["layers"]?.arrayValue ?? []).compactMap { $0["src"]?.stringValue }
+            for name in layers + [shot["clip"]?.stringValue].compactMap({ $0 }) where titles[name] == nil { titles[name] = title }
+        }
+        return titles
+    }
 
     init?(_ source: String?) {
         guard let source, let marker = source.range(of: #"export\s+const\s+storyboard\s*=\s*"#, options: .regularExpression),
@@ -57,6 +67,61 @@ struct PreviewScenePlan {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return source.replacingCharacters(in: range, with: String(decoding: try encoder.encode(root), as: UTF8.self))
+    }
+
+    /// Transfer the finished staging back to its editable shots, retaining their prompts and footage history.
+    func apply(to board: inout VideoStoryboard, assets: [String: Data]) throws {
+        for staged in shots {
+            guard let scene = PreviewScene(staged),
+                  let index = board.shots.firstIndex(where: { $0.id == scene.id }) else { continue }
+            let before = board.shots[index]
+            board.shots[index].title = scene.title
+            board.shots[index].start = scene.start
+            board.shots[index].end = scene.end
+            if let camera = staged["camera"]?.stringValue { board.shots[index].camera = camera }
+            if let transition = staged["transition"]?.stringValue { board.shots[index].transition = transition }
+            if let effects = staged["effects"]?.arrayValue { board.shots[index].effects = effects.compactMap(\.stringValue) }
+            if let energy = staged["energy"]?.numberValue { board.shots[index].energy = energy }
+            if let lyrics = staged["lyrics"]?.stringValue { board.shots[index].lyrics = lyrics }
+            if scene.medium != before.medium { board.shots[index].userMedium = scene.medium }
+
+            // A conversion with a single image layer uses that exact frame, including stills extracted from clips.
+            if scene.medium != before.medium, let layers = staged["layers"]?.arrayValue, layers.count == 1,
+               let name = layers[0]["src"]?.stringValue {
+                guard let frame = assets[name] else { throw ArtworkError("Missing image \(name) for \(scene.title).") }
+                if frame != before.frame { board.receive(frame, medium: .image, at: index) }
+            }
+            if scene.medium == .video, let name = staged["clip"]?.stringValue {
+                guard let clip = assets[name] else { throw ArtworkError("Missing clip \(name) for \(scene.title).") }
+                if let movement = staged["movement"]?.stringValue { board.shots[index].movement = movement }
+                if clip != before.clip {
+                    board.receive(clip, medium: .video, at: index, sourceTake: board.shots[index].frameTakeID)
+                } else if scene.medium != before.medium, let takeID = before.clipTakeID {
+                    board.use(takeID, at: index)
+                }
+            }
+        }
+    }
+}
+
+extension Song {
+    /// Commit one refinement against the playing video's plan, even when the library has newer versions.
+    @MainActor mutating func recordRefinement(_ video: inout LyricVideoScript, of previous: LyricVideoScript, note: String) throws {
+        video.follow(previous, note: note)
+        if let index = storyboards.firstIndex(where: { $0.id == previous.storyboardID }),
+           let base = storyboards[index].snapshot(previous.storyboardVersionID) {
+            var board = storyboards[index]
+            board.startVersion(note)
+            if base.versionID != storyboards[index].versionID { board.replacePlan(with: base) }
+            try PreviewScenePlan(video.files?["storyboard.ts"])?.apply(to: &board, assets: video.assets ?? [:])
+            storyboards[index] = board
+            video.storyboardVersionID = board.versionID
+        }
+        if let index = videoHistory.firstIndex(where: { $0.id == previous.id }) {
+            videoHistory[index].refinementChat?.clearDraft()
+            if videoHistory[index].refinementChat?.isEmpty == true { videoHistory[index].refinementChat = nil }
+        }
+        videoHistory.insert(video, at: 0)
     }
 }
 
@@ -103,17 +168,20 @@ struct PreviewScenePlan {
             if layers.count == 1, let src = layers[0]["src"]?.stringValue {
                 shot.frame = try Data(contentsOf: workspace.assetURL(named: src))
             }
-            let (name, clip) = try await generateClip(shot, in: context, progress: { workspace.onActivity?($0) })
+            let (name, clip) = try await generateClip(shot, in: context, onPercent: { workspace.onClipProgress?(id, $0) },
+                                                      progress: { workspace.onActivity?($0) })
             try Task.checkCancellation()
             try VideoWorkspace.writeAssets([name: clip], to: workspace.root)
             staged["clip"] = .string(name)
+            staged["movement"] = .string(shot.movement)
         }
         try Task.checkCancellation()
         guard workspace.files()["storyboard.ts"] == source else { throw ArtworkError("The shot plan changed during conversion. Read it again before retrying.") }
         try workspace.write(["storyboard.ts": plan.replacing(index, with: staged)])
     }
 
-    private func generateClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, progress: (String) -> Void) async throws -> (String, Data) {
+    private func generateClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, onPercent: (Int) -> Void,
+                              progress: (String) -> Void) async throws -> (String, Data) {
         let account = try await FlowcyClient.shared.accountID()
         let model = try await FlowcyClient.shared.selectedModel(.video)
         let next = try FlowcyMediaRequest.video(board: board, shot: shot, model: model.id, account: account, startsFromFrame: shot.frame != nil)
@@ -128,7 +196,7 @@ struct PreviewScenePlan {
             try journal.save(next)
             request = next
         }
-        guard let clip = try await journal.run(request, progress: progress).first else { throw ArtworkError("Flowcy returned no clip for \(shot.title).") }
+        guard let clip = try await journal.run(request, onPercent: onPercent, progress: progress).first else { throw ArtworkError("Flowcy returned no clip for \(shot.title).") }
         return ("clip-\(request.id.uuidString).mp4", clip)
     }
 }

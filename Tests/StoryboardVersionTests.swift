@@ -90,7 +90,7 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertTrue(submission.context.contains("Refine shot"))
 
         chat.beginDirectorReply()
-        chat.appendDirectorReply("Working")
+        chat.apply(.textDelta("Working"))
         let liveReply = try XCTUnwrap(chat.liveReply)
         XCTAssertTrue(liveReply.isStreaming)
         XCTAssertEqual(liveReply.plainText, "Working")
@@ -107,6 +107,144 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertEqual(chat.messages.last?.content.plainText, "Saved the revised video.")
         XCTAssertFalse(chat.canSend)
         XCTAssertTrue(chat.references.isEmpty)
+    }
+
+    @MainActor func testRefinementShowsEditingAndEnhancingAsToolCallsWithProgress() throws {
+        let scenes = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:]))).scenes
+        let chat = PreviewRefinementChat()
+        let medium: StoryboardMedium = scenes[0].medium == .image ? .video : .image
+        chat.queue(ShotRefinement(scene: scenes[0], medium: medium))
+        chat.beginRefinement(scenes: scenes)
+        XCTAssertEqual(chat.progress, 0)
+
+        func calls() -> [AgentToolCall] { chat.liveReply?.toolCalls ?? [] }
+        chat.beginDirectorReply()
+        chat.apply(.textDelta("Inspecting the shot."))
+        chat.apply(.toolCallStarted(id: "1", name: "mcp__edit_file"))
+        XCTAssertTrue(chat.isRunningTool)
+        chat.apply(.toolCallInput(id: "1", input: ["path": "video.tsx", "old_string": "a", "new_string": .string(String(repeating: "b", count: 50_000))]))
+        chat.apply(.toolCallResult(id: "1", content: "Edited", isError: false))
+        XCTAssertFalse(chat.isRunningTool)
+        XCTAssertEqual(calls().first?.name, "Edit")
+        XCTAssertEqual(calls().first?.input["file_path"]?.stringValue, "video.tsx")
+        XCTAssertEqual(calls().first?.input["new_string"]?.stringValue?.count, 4_000, "The document keeps only the start of a large edit")
+
+        chat.apply(.toolCallStarted(id: "2", name: "mcp__lyrics__set_scene_medium"))
+        chat.apply(.toolCallInput(id: "2", input: ["id": .string(scenes[0].id), "medium": .string(medium.rawValue)]))
+        let edited = chat.progress
+        XCTAssertGreaterThan(edited, 0)
+        chat.updateConversion(of: scenes[0].id, percent: 50)
+        XCTAssertEqual(calls().last?.name, "Convert “\(scenes[0].title)” to \(medium.label.lowercased()) · 50%")
+        XCTAssertGreaterThan(chat.progress, edited)
+        chat.apply(.toolCallResult(id: "2", content: "Done", isError: false))
+        chat.apply(.textDelta("Converted the shot."))
+        chat.finishDirectorReply()
+
+        chat.updateStep("check", name: "Final check")
+        chat.finishSteps(result: "Broken import", isError: true)
+        XCTAssertEqual(calls().last?.isError, true)
+        let checked = chat.progress
+
+        // A second turn can reuse the first turn's tool-call IDs.
+        chat.beginDirectorReply()
+        chat.apply(.toolCallStarted(id: "1", name: "check_video"))
+        XCTAssertEqual(calls().last?.name, "Test render")
+        XCTAssertEqual(calls().count, 4)
+        chat.apply(.toolCallResult(id: "1", content: "OK", isError: false))
+        XCTAssertGreaterThanOrEqual(chat.progress, checked, "Fixing a failed check does not move the bar back")
+        chat.finishDirectorReply()
+
+        chat.updateStep("enhance-a.mp4", name: "Enhance “A”", percent: 40)
+        chat.advance(.enhancing, 0.2)
+        XCTAssertEqual(calls().last?.name, "Enhance “A” · 40%")
+        XCTAssertEqual(chat.progress, 0.76, accuracy: 0.001)
+        chat.updateStep("enhance-b.mp4", name: "Enhance “B”")
+        XCTAssertEqual(calls().filter { !$0.isComplete }.map(\.name), ["Enhance “B”"])
+
+        chat.endRefinement(reply: "Converted the shot.", succeeded: true)
+        let saved = try JSONDecoder().decode(PreviewRefinementChat.Saved.self, from: JSONEncoder().encode(chat.saved))
+        let message = try XCTUnwrap(PreviewRefinementChat(saved: saved).messages.last?.content)
+        XCTAssertEqual(message.toolCalls.map(\.name).suffix(3), ["Test render", "Enhance “A”", "Enhance “B”"])
+        XCTAssertTrue(message.toolCalls.allSatisfy(\.isComplete))
+        XCTAssertEqual(message.plainText, "Inspecting the shot.\n\nConverted the shot.")
+
+        chat.draft = "Again"
+        chat.beginRefinement()
+        chat.updateStep("enhance-a.mp4", name: "Enhance “A”", percent: 10)
+        chat.endRefinement(reply: "Refinement cancelled.")
+        XCTAssertEqual(chat.messages.last?.content.toolCalls.map(\.isError), [true])
+        XCTAssertEqual(chat.messages.last?.content.plainText, "Refinement cancelled.")
+    }
+
+    @MainActor func testRefinedPreviewAndChatReopenWithTheirStoryboardVersion() throws {
+        let board = legacyBoard()
+        let scenes = try XCTUnwrap(PreviewScenePlan(board.source([:]))).scenes
+        let picture = try picture(width: 20, height: 10)
+        let attachment = AgentAttachment(kind: .image(picture, mimeType: "image/png"))
+        let chat = PreviewRefinementChat()
+        chat.queue(ShotRefinement(scene: scenes[1], medium: .image, note: "Hold the pose", images: [attachment]))
+        chat.draft = "Use warmer light"
+        chat.beginRefinement()
+        let interrupted = PreviewRefinementChat(saved: chat.saved)
+        XCTAssertNil(interrupted.activeMessageID)
+        XCTAssertTrue(interrupted.messages.isEmpty)
+        XCTAssertEqual(interrupted.instruction, chat.instruction)
+
+        chat.endRefinement(reply: "Updated the shot.", succeeded: true)
+        chat.draft = "Soften the lighting"
+        chat.images = [attachment]
+
+        let original = LyricVideoScript(track: board.track, files: ["video.tsx": "original"], style: "Concert", agent: "Director",
+                                        storyboardID: board.id, storyboardVersionID: board.versionID)
+        var refined = LyricVideoScript(track: board.track, files: ["video.tsx": "refined"], assets: ["shot.jpg": picture],
+                                       style: "Concert", agent: "Director")
+        refined.follow(original, note: "Use warmer light")
+        refined.refinementChat = chat.saved
+        var laterBoard = board
+        laterBoard.startVersion("Another storyboard version")
+        let later = LyricVideoScript(track: board.track, files: ["video.tsx": "later"], style: "Concert", agent: "Director",
+                                     storyboardID: laterBoard.id, storyboardVersionID: laterBoard.versionID)
+
+        var song = Song()
+        song.storyboards = [laterBoard]
+        song.videoHistory = [later, refined, original]
+        let box = DocumentBox()
+        box.song = try MediaArchive.decode(Song.self, from: MediaArchive.encode(song))
+        let binding = Binding(get: { box.song }, set: { box.song = $0 })
+        let studio = StoryboardStudio(board: board, song: binding, title: "Concert", lines: [], duration: 12)
+
+        let reopened = try XCTUnwrap(studio.savedVideo)
+        XCTAssertEqual(reopened.id, refined.id)
+        XCTAssertEqual(reopened.files, refined.files)
+        XCTAssertEqual(reopened.assets, refined.assets)
+        XCTAssertEqual(reopened.refinementChat, chat.saved)
+        let reopenedChat = PreviewRefinementChat(saved: reopened.refinementChat)
+        XCTAssertEqual(reopenedChat.draft, "Soften the lighting")
+        XCTAssertEqual(reopenedChat.messages.map(\.content.plainText), ["Use warmer light", "Updated the shot."])
+        XCTAssertEqual(reopenedChat.messages.first?.shots.first?.images, [attachment])
+        XCTAssertNil(box.song.videoHistory.last?.refinementChat)
+    }
+
+    @MainActor func testVideoWorkspaceChangeMarksTheOwningDocument() {
+        let document = NSDocument()
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        let controller = NSWindowController(window: window)
+        document.addWindowController(controller)
+        defer {
+            document.updateChangeCount(.changeCleared)
+            document.removeWindowController(controller)
+        }
+
+        let workspace = LyricVideoWindow()
+        workspace.documentWindow = window
+        let box = DocumentBox()
+        let binding = workspace.trackingDocumentChanges(to: Binding(get: { box.song }, set: { box.song = $0 }))
+        let video = LyricVideoScript(track: "Original", files: ["video.tsx": "refined"], style: "Concert", agent: "Director")
+        XCTAssertFalse(document.isDocumentEdited)
+        binding.wrappedValue.videoHistory.insert(video, at: 0)
+
+        XCTAssertEqual(box.song.videoHistory.first?.id, video.id)
+        XCTAssertTrue(document.isDocumentEdited)
     }
 
     func testMarkedFootageStartsAVersionAndKeepsTheRest() throws {
@@ -241,6 +379,77 @@ final class StoryboardVersionTests: XCTestCase {
             return next
         } + [plain]
         XCTAssertEqual(song.videoHistory.count, 21)
+    }
+
+    @MainActor func testPlayerRefinementSavesBothMediaChangesAndPreservesEarlierVersions() throws {
+        let base = legacyBoard()
+        var assets: [String: Data] = [:]
+        try base.addClips(to: &assets)
+        let original = LyricVideoScript(track: base.track, files: ["storyboard.ts": try base.source([:])],
+                                        assets: assets, style: "Concert", agent: "Director", storyboardID: base.id)
+        var latest = base
+        latest.startVersion("Changed title")
+        latest.shots[1].title = "Later edit"
+        var song = Song()
+        song.storyboards = [latest]
+        song.videoHistory = [original]
+
+        var plan = try XCTUnwrap(PreviewScenePlan(original.files?["storyboard.ts"]))
+        var still = plan.shots[0]
+        still.removeValue(forKey: "clip")
+        still["layers"] = [["src": "still.jpg"]]
+        plan = try XCTUnwrap(PreviewScenePlan(plan.replacing(0, with: still)))
+        var motion = plan.shots[2]
+        motion["clip"] = "converted.mp4"
+        motion["movement"] = "Move toward the singer"
+        assets["still.jpg"] = Data([21])
+        assets["converted.mp4"] = Data([42])
+        var refined = LyricVideoScript(track: base.track, files: ["storyboard.ts": try plan.replacing(2, with: motion)],
+                                       assets: assets, style: "Concert", agent: "Director")
+        try song.recordRefinement(&refined, of: original, note: "Swap two shots")
+
+        let reopened = try MediaArchive.decode(Song.self, from: MediaArchive.encode(song))
+        let board = try XCTUnwrap(reopened.storyboards.first)
+        XCTAssertEqual(board.version, 3)
+        XCTAssertEqual(board.versionID, refined.storyboardVersionID)
+        XCTAssertEqual(board.versionNote, refined.note)
+        XCTAssertEqual(board.shots.map(\.medium), [.image, .video, .video])
+        XCTAssertEqual(board.currentTake(of: board.shots[0])?.data, assets["still.jpg"])
+        XCTAssertEqual(board.currentTake(of: board.shots[2])?.data, assets["converted.mp4"])
+        XCTAssertEqual(board.shots[2].movement, "Move toward the singer")
+        XCTAssertTrue(board.hasCurrentClip(board.shots[2]))
+        XCTAssertEqual(board.shots[1].title, base.shots[1].title)
+        XCTAssertEqual(board.snapshot(latest.versionID)?.shots[1].title, "Later edit")
+        XCTAssertEqual(board.snapshot(original.storyboardVersionID)?.shots.map(\.medium), [.video, .video, .image])
+        XCTAssertEqual(reopened.videoFamilies.first?.map(\.id), [refined.id, original.id])
+        XCTAssertEqual(reopened.videoHistory.last?.assets, original.assets)
+    }
+
+    @MainActor func testIdenticalRefinementStillCreatesVersionsAndMissingClipCommitsNeither() throws {
+        let base = legacyBoard()
+        var assets: [String: Data] = [:]
+        try base.addClips(to: &assets)
+        let original = LyricVideoScript(track: base.track, files: ["storyboard.ts": try base.source([:])],
+                                        assets: assets, style: "Concert", agent: "Director", storyboardID: base.id)
+        var song = Song()
+        song.storyboards = [base]
+        song.videoHistory = [original]
+        var next = LyricVideoScript(track: base.track, files: original.files!, style: original.style, agent: original.agent)
+        XCTAssertThrowsError(try song.recordRefinement(&next, of: original, note: "Missing media"))
+        XCTAssertEqual(song.storyboards[0].version, 1)
+        XCTAssertEqual(song.videoHistory.count, 1)
+        next.assets = assets
+        try song.recordRefinement(&next, of: original, note: "Refine")
+        XCTAssertEqual(song.storyboards[0].version, 2)
+        XCTAssertEqual(song.videoHistory.map(\.id), [next.id, original.id])
+        XCTAssertNotEqual(next.storyboardVersionID, original.storyboardVersionID)
+
+        let plain = LyricVideoScript(track: base.track, files: [:], style: "Plain", agent: "Director")
+        var revised = LyricVideoScript(track: base.track, files: [:], style: "Plain", agent: "Director")
+        song.videoHistory.append(plain)
+        try song.recordRefinement(&revised, of: plain, note: "Refine lettering")
+        XCTAssertEqual(song.videoFamilies.first?.map(\.id), [revised.id, plain.id])
+        XCTAssertEqual(song.storyboards[0].version, 2)
     }
 
     @MainActor func testLetteringIsReusedOnlyForTheSameStaging() throws {

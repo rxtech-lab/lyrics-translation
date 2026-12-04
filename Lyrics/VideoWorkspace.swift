@@ -7,7 +7,7 @@ import RxAgentSDK
 /// Layout: `src/index.tsx` (app entry) and `src/song.json` (timings) belong to the app; everything else under
 /// `src/` belongs to the agent, with `src/video.tsx` exporting the root `Video` component.
 @MainActor final class VideoWorkspace {
-    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "check_video"]
+    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]
     static let reserved: Set<String> = ["index.tsx", "song.json"]
     static let extensions: Set<String> = ["tsx", "ts", "jsx", "js", "css"]
     private static let maxFileSize = 200_000, maxFiles = 24
@@ -16,9 +16,11 @@ import RxAgentSDK
     var src: URL { root.appendingPathComponent("src", isDirectory: true) }
     /// Short description of each tool call, for the progress overlay.
     var onActivity: ((String) -> Void)?
+    /// Shot ID and percentage of the clip being generated for it.
+    var onClipProgress: ((String, Int) -> Void)?
     private(set) var checks = 0
     private let engine = MotionVideoEngine()
-    private let probeFrame: Int
+    private var probeFrame: Int
     /// Moments to render in every check. Labelled ones also appear on the contact sheets.
     struct Moment { var frame: Int; var label = "" }
     private let moments: [Moment]
@@ -27,6 +29,15 @@ import RxAgentSDK
     private let drawsArtwork: Bool
     private let artist: VideoArtist
     var sceneMedia: PreviewSceneMedia?
+    struct PreviewLyrics {
+        let document: () -> Song
+        let mode: VideoLyricMode
+        let checkFPS: Int
+        var preview: LyricVideoView.SongData
+    }
+
+    var previewLyrics: PreviewLyrics?
+    private var lyricRefreshFailure: String?
     private var conversion: Task<Void, Error>?
     var expectedMedia: [String: StoryboardMedium] = [:]
     private var convertedMedia: [String: StoryboardMedium] = [:]
@@ -245,6 +256,7 @@ import RxAgentSDK
         engine.close(projectURL: root)
         do {
             try restoreLocked()
+            if let lyricRefreshFailure { return "Retry refresh_video_lyrics to finish the lyric update. \(lyricRefreshFailure)" }
             if conversion != nil { return "Wait for the shot conversion to finish." }
             if let failure = conversionFailures.first { return "Shot \(failure.key): \(failure.value)" }
             for (id, medium) in expectedMedia where convertedMedia[id] != medium {
@@ -346,6 +358,20 @@ import RxAgentSDK
                 await self.checkTool()
             },
         ]
+        if previewLyrics != nil {
+            all.append(.dynamic(name: "read_latest_lyrics",
+                description: "Read original lyrics and translations from the open song document, including untimed lines. Returns up to 25 lines in document order.",
+                inputSchema: ["type": "object", "properties": [
+                    "start_line": ["type": "integer", "minimum": 1, "description": "First document line (1-based). Defaults to 1."]
+                ]], annotations: .readOnly) { [self] args, _ in
+                    await self.readLatestLyrics(startLine: args["start_line"]?.intValue ?? 1)
+                })
+            all.append(.dynamic(name: "refresh_video_lyrics",
+                description: "Refresh the video's song.json from the open document using the video's lyric mode and current karaoke timings. After syncing, update any hard-coded lettering in the composition and run check_video.",
+                inputSchema: ["type": "object", "properties": [:]]) { [self] _, _ in
+                    await self.refreshVideoLyrics()
+                })
+        }
         if sceneMedia != nil {
             all.append(.dynamic(name: "set_scene_medium",
                 description: "Switch a staged shot to Image or Video. Generates real video footage with Flowcy or uses a still for an image. Pass the exact shot ID from storyboard.ts.",
@@ -363,6 +389,44 @@ import RxAgentSDK
                 })
         }
         return drawsArtwork ? all : all.filter { !["generate_image", "import_image"].contains($0.name) }
+    }
+
+    private func readLatestLyrics(startLine: Int) -> AgentToolResult {
+        guard !closed, let previewLyrics else { return .error("The preview workspace is closed.") }
+        let lines = previewLyrics.document().lines
+        guard startLine > 0, startLine <= max(1, lines.count) else { return .error("The document has \(lines.count) lyric lines. Use a valid start_line.") }
+        onActivity?("Reading current lyrics and translations")
+        let page = lines.dropFirst(startLine - 1).prefix(25)
+        let rows = page.indices.map { index -> [String: Any] in
+            ["line": index + 1, "original": lines[index].original, "translation": lines[index].translated]
+        }
+        var result: [String: Any] = ["total": lines.count, "lines": rows]
+        if page.endIndex < lines.endIndex { result["next_start_line"] = page.endIndex + 1 }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+            return .text(String(decoding: data, as: UTF8.self))
+        } catch { return .error(error.localizedDescription) }
+    }
+
+    private func refreshVideoLyrics() -> AgentToolResult {
+        guard !closed, let source = previewLyrics else { return .error("The preview workspace is closed.") }
+        onActivity?("Refreshing video lyrics and translations")
+        do {
+            let song = source.document()
+            let current = source.preview
+            let refreshed = try LyricVideoView.songData(song: song, mode: source.mode, duration: current.duration,
+                                                       title: current.json["title"] as? String ?? "", appleMusic: current.appleMusic, fps: current.fps)
+            try refreshed.atFrameRate(source.checkFPS).writeJSON(to: src)
+            previewLyrics?.preview = refreshed
+            let probe = min(refreshed.firstLyric + 0.5, refreshed.duration - 0.1, 20)
+            probeFrame = max(0, Int(probe * Double(source.checkFPS)))
+            lyricRefreshFailure = nil
+            let count = (refreshed.json["lines"] as? [[String: Any]])?.count ?? 0
+            return .text("Refreshed src/song.json for \(source.mode.label). It contains \(count) timed captions from \(song.lines.count) document lines.")
+        } catch {
+            lyricRefreshFailure = error.localizedDescription
+            return .error(error.localizedDescription)
+        }
     }
 
     private func list() -> AgentToolResult {

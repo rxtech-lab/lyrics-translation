@@ -126,6 +126,7 @@ struct LyricVideoScript: Codable, Identifiable {
     var rootID: UUID?
     /// What changed from the version before.
     var note: String?
+    var refinementChat: PreviewRefinementChat.Saved?
     /// Versions of one video share this id.
     var familyID: UUID { storyboardID ?? rootID ?? id }
 
@@ -155,6 +156,7 @@ struct LyricVideoScript: Codable, Identifiable {
         storyboardVersionID = try c.decodeIfPresent(UUID.self, forKey: .storyboardVersionID)
         rootID = try c.decodeIfPresent(UUID.self, forKey: .rootID)
         note = try c.decodeIfPresent(String.self, forKey: .note)
+        refinementChat = try c.decodeIfPresent(PreviewRefinementChat.Saved.self, forKey: .refinementChat)
     }
 }
 struct Revision: Codable, Identifiable {
@@ -429,7 +431,6 @@ struct LyricDocument: FileDocument {
 
     var body: some Scene { DocumentGroup(newDocument: LyricDocument()) { file in
         StudioView(document: file.$document, title: file.fileURL?.deletingPathExtension().lastPathComponent ?? "")
-            .background(DocumentWindowTabs())
     }
         .commands { CommandGroup(after: .appInfo) { Button("Check for Updates…") { updates.check() }.disabled(!updates.available) } }
         Settings { AppSettingsView() }
@@ -437,16 +438,25 @@ struct LyricDocument: FileDocument {
 }
 
 /// Configure the document window before display so AppKit supplies its native tab bar.
-private struct DocumentWindowTabs: NSViewRepresentable {
-    func makeNSView(context: Context) -> TabConfigurationView { TabConfigurationView() }
+struct DocumentWindowTabs: NSViewRepresentable {
+    var onWindow: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> TabConfigurationView {
+        let view = TabConfigurationView()
+        view.onWindow = onWindow
+        return view
+    }
     func updateNSView(_ nsView: TabConfigurationView, context: Context) {}
 
     final class TabConfigurationView: NSView {
+        var onWindow: ((NSWindow) -> Void)?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
             window.tabbingIdentifier = "app.rxlab.LyricStudio.documents"
             window.tabbingMode = .preferred
+            onWindow?(window)
         }
     }
 }

@@ -8,6 +8,16 @@ protocol DocumentWorkspaceContent: View {
 /// Each document owns its auxiliary windows and their live bindings.
 @MainActor @Observable final class DocumentWorkspaceWindow<Content: DocumentWorkspaceContent>: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
+    @ObservationIgnored weak var documentWindow: NSWindow?
+
+    func trackingDocumentChanges<Value>(to binding: Binding<Value>) -> Binding<Value> {
+        Binding(get: { binding.wrappedValue }, set: { [weak self] value in
+            binding.wrappedValue = value
+            // A detached hosting window can update the binding without marking the owner for autosave.
+            let document = self?.documentWindow?.windowController?.document as? NSDocument
+            document?.updateChangeCount(.changeDone)
+        })
+    }
 
     func show(title: String, size: NSSize, content: (NSWindow) -> Content) {
         if let window {

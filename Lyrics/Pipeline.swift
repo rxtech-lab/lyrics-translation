@@ -281,7 +281,7 @@ enum PipelineError: LocalizedError {
              tools: [AnyAgentTool] = [], workingDirectory: URL? = nil,
              permissions: (any PermissionResolving)? = nil, disallowedTools: [String] = [],
              idleTimeout: Duration? = nil, imageGeneration: Bool = false, attachments: [AgentAttachment] = [],
-             onTextDelta: (String) -> Void = { _ in }) async throws -> String {
+             onEvent: (AgentEvent) -> Void = { _ in }) async throws -> String {
         try Task.checkCancellation()
         let clientName = setting.clientDisplayName
         toolActivity = []; generatedTokens = nil; agentActivity = "Connecting to \(clientName)…"
@@ -293,7 +293,7 @@ enum PipelineError: LocalizedError {
             return try await flowcy.chat(modelID: nil, instructions: context, prompt: prompt) { delta in
                 self.agentActivity = "Flowcy is responding…"
                 self.transcript += delta
-                onTextDelta(delta)
+                onEvent(.textDelta(delta))
             }
         }
         var messageTokens = 0
@@ -344,11 +344,11 @@ enum PipelineError: LocalizedError {
             if Task.isCancelled { await client.cancel(turn: turnID); await client.endSession(thread: thread); throw CancellationError() }
             watch.last = .now
             if watch.timedOut { await client.endSession(thread: thread); throw stalled() }
+            onEvent(event)
             switch event {
             case .textDelta(let text):
                 result += text; transcript += text
                 agentActivity = "\(clientName) is responding…"
-                onTextDelta(text)
             case .toolCallStarted(let id, let name):
                 transcript += "\n[tool] \(name)\n"
                 agentActivity = "Calling \(MCPToolName.bare(name))…"

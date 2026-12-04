@@ -6,6 +6,34 @@ import XCTest
 @testable import LyricStudio
 
 final class StoryboardRenderTests: XCTestCase {
+    @MainActor func testExportResolutionPresetsProduceExpectedMP4Sizes() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appending(path: "src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try #"{"audio":""}"#.write(to: src.appending(path: "song.json"), atomically: true, encoding: .utf8)
+        try """
+        import React from 'react';
+        import {Composition, registerRoot} from 'remotion';
+        const Video = () => <div style={{width:1920,height:1080,backgroundColor:'blue'}}/>;
+        registerRoot(() => <Composition id="Main" component={Video} width={1920} height={1080} fps={30} durationInFrames={2}/>);
+        """.write(to: src.appending(path: "index.tsx"), atomically: true, encoding: .utf8)
+
+        let engine = MotionVideoEngine()
+        defer { engine.closeAll() }
+        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx")
+        XCTAssertEqual(VideoResolution.allCases.map(\.label), ["720p", "1080p", "4K"])
+        let sizes = [CGSize(width: 1280, height: 720), CGSize(width: 1920, height: 1080), CGSize(width: 3840, height: 2160)]
+        for (resolution, expected) in zip(VideoResolution.allCases, sizes) {
+            let url = root.appending(path: "\(resolution.label).mp4")
+            try await engine.renderMovie(project: project, to: url,
+                                         settings: .init(width: resolution.width, height: resolution.height, fps: 30, concurrency: 1)) { _ in }
+            let tracks = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)
+            let actual = try await XCTUnwrap(tracks.first).load(.naturalSize)
+            XCTAssertEqual(actual, expected, resolution.label)
+        }
+    }
+
     @MainActor func testSavedClipInPreviewAndExport() async throws {
         try await verifySavedStoryboard(mode: .original)
     }

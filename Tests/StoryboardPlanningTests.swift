@@ -138,6 +138,58 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(try LyricVideoView.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
     }
 
+    @MainActor func testPreviewToolsRefreshLyricsFromTheLiveDocument() async throws {
+        final class Document { var song = Song() }
+        let document = Document()
+        document.song.lines = [LyricLine(original: "Home", translated: "Maison",
+                                         originalTiming: [TimedWord(text: "Home", start: 1, end: 3)])]
+        let original = try LyricVideoView.songData(song: document.song, mode: .both, duration: 4, title: "Test", appleMusic: true, fps: 60)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspace = VideoWorkspace(root: folder, probeFrame: 0)
+        defer {
+            workspace.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        try workspace.restoreLocked()
+        XCTAssertFalse(workspace.tools.contains { $0.name == "refresh_video_lyrics" || $0.name == "read_latest_lyrics" })
+        workspace.previewLyrics = .init(document: { document.song }, mode: .both, checkFPS: 30, preview: original)
+        let context = AgentToolContext(threadID: .init(), workingDirectory: folder)
+        let read = try XCTUnwrap(workspace.tools.first { $0.name == "read_latest_lyrics" })
+        let refresh = try XCTUnwrap(workspace.tools.first { $0.name == "refresh_video_lyrics" })
+
+        document.song.lines[0] = LyricLine(original: "Here", translated: "Ici",
+                                           originalTiming: [TimedWord(text: "Here", start: 2, end: 3)])
+        document.song.lines += Array(repeating: LyricLine(original: "Untimed", translated: "Sans minutage"), count: 25)
+        let page = await read.call(["start_line": 26], context: context)
+        XCTAssertFalse(page.isError)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(page.content.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["total"] as? Int, 26)
+        XCTAssertEqual((payload["lines"] as? [[String: Any]])?.first?["translation"] as? String, "Sans minutage")
+
+        let sync = await refresh.call([:], context: context)
+        XCTAssertFalse(sync.isError, sync.content)
+        let file = workspace.src.appendingPathComponent("song.json")
+        let checked = try Data(contentsOf: file)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: checked) as? [String: Any])
+        let line = try XCTUnwrap((json["lines"] as? [[String: Any]])?.first)
+        XCTAssertEqual(line["text"] as? String, "Here")
+        XCTAssertEqual(line["subtitle"] as? String, "Ici")
+        XCTAssertEqual(line["start"] as? Double, 2)
+        XCTAssertEqual(json["frames"] as? Int, 120)
+        let preview = try XCTUnwrap(workspace.previewLyrics?.preview)
+        XCTAssertEqual(preview.json["frames"] as? Int, 240)
+        XCTAssertEqual(preview.firstLyric, 2)
+        XCTAssertEqual((preview.json["lines"] as? NSArray), json["lines"] as? NSArray)
+
+        document.song.lines = []
+        let failed = await refresh.call([:], context: context)
+        XCTAssertTrue(failed.isError)
+        XCTAssertEqual(try Data(contentsOf: file), checked)
+        XCTAssertEqual(workspace.previewLyrics?.preview.firstLyric, 2)
+        let checkFailure = await workspace.check()
+        XCTAssertTrue(checkFailure?.contains("refresh_video_lyrics") == true)
+    }
+
     private func edit(_ json: String) throws -> VideoStoryboard.Edit {
         try JSONDecoder().decode(VideoStoryboard.Edit.self, from: Data(json.utf8))
     }

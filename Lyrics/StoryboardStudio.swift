@@ -47,6 +47,12 @@ import SwiftUI
         self.duration = duration
     }
 
+    func loadRefinedBoard(_ version: VideoStoryboard) {
+        guard version.id == id, board.versionID != version.versionID else { return }
+        board = version
+        failures = [:]
+    }
+
     func waitForMedia() async {
         let task = drawTask
         await withTaskCancellationHandler { await task?.value } onCancel: { task?.cancel() }
@@ -86,10 +92,11 @@ import SwiftUI
         }
     }
 
-    /// Whether a video was made from the current version, including documents saved before version IDs existed.
-    var hasVideo: Bool {
-        song.wrappedValue.videoHistory.contains { $0.storyboardID == id && $0.storyboardVersionID == board.versionID }
+    /// The newest saved video for this storyboard version, including preview refinements.
+    var savedVideo: LyricVideoScript? {
+        song.wrappedValue.videoHistory.first { $0.storyboardID == id && $0.storyboardVersionID == board.versionID }
     }
+    var hasVideo: Bool { savedVideo != nil }
 
     // MARK: Footage and versions
 

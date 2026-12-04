@@ -368,6 +368,7 @@ struct StudioView: View {
         .sheet(isPresented: $showingJobs) { TranslationJobsSheet(song: $document.song, pipeline: pipeline) }
         .sheet(isPresented: $sharing) { ShareLyricsSheet(song: $document.song, title: title, initialLineIDs: shareLineIDs) }
         .sheet(isPresented: $showingUsage) { UsageSheet(song: $document.song) }
+        .background(DocumentWindowTabs { videoWindow.documentWindow = $0 })
         .onChange(of: title) { videoWindow.updateTitle(title); karaokeWindow.updateTitle(title) }
         .task { await resumeStoryboardMedia() }
         .overlay(alignment: .topTrailing) {
