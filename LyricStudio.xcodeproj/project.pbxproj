@@ -80,6 +80,7 @@
 		C167F30BFAA9FAFA96DF7868 /* VideoKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = D41AB63C3242CCAE96BBCC78 /* VideoKit.swift */; };
 		C69BA04A7843493F72711242 /* FootageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC250DEBCCDA1A4DFB11B7CE /* FootageModel.swift */; };
 		CD1F3B7F728A4C1EFD0335CB /* AppUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */; };
+		D0E8B95FC8ABAEEAA8C795B3 /* AppNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55FD19534E0C985F4E286673 /* AppNotifications.swift */; };
 		D0FF8DE0A74B21508EEBA6FD /* theme-jpop.jpg in Resources */ = {isa = PBXBuildFile; fileRef = CE34AA44700DB4567C215C5A /* theme-jpop.jpg */; };
 		D249E539F307B50715A9F980 /* ACPRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DC50B6B9A581391FE98B125 /* ACPRegistry.swift */; };
 		D5482DB5D2AB1FA83DE4A3D0 /* FootagePreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA0DD703711BA16B5F98E2E0 /* FootagePreparation.swift */; };
@@ -167,6 +168,7 @@
 		4BDDEB133AA863719362729D /* AgentModelPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentModelPicker.swift; sourceTree = "<group>"; };
 		4DA5151D8E116400966F120D /* FlowcyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlowcyTranslationTests.swift; sourceTree = "<group>"; };
 		547E40C6B74C2B78C1204489 /* style-anime.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "style-anime.jpg"; sourceTree = "<group>"; };
+		55FD19534E0C985F4E286673 /* AppNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNotifications.swift; sourceTree = "<group>"; };
 		5A15FC477F95AB0B95522A4E /* ConversationStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationStore.swift; sourceTree = "<group>"; };
 		5C4281613FEC5AF6B115C640 /* LyricStudioTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LyricStudioTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		630D685B788D3808B3E63081 /* WaveformRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformRecorder.swift; sourceTree = "<group>"; };
@@ -272,6 +274,7 @@
 				4BDDEB133AA863719362729D /* AgentModelPicker.swift */,
 				DA26A17B166482BA9133F906 /* AgentSetting+Client.swift */,
 				2EA983A76DF4E1B78BBAA4CC /* App.entitlements */,
+				55FD19534E0C985F4E286673 /* AppNotifications.swift */,
 				F36D69894958408534DFBC8A /* AppSettingsView.swift */,
 				DE18244C72D78D4BFDE1CE33 /* AppUpdates.swift */,
 				D9A8D1ED7B674BE4B2ABCD34 /* ArtworkSettingsSheet.swift */,
@@ -616,6 +619,7 @@
 				E9F2AA7F6302D9AD88CCB99C /* ACPToolBridge.swift in Sources */,
 				B1E72B7318602565F58A9F70 /* AgentModelPicker.swift in Sources */,
 				2903EA9A0E7B738F22AAB151 /* AgentSetting+Client.swift in Sources */,
+				D0E8B95FC8ABAEEAA8C795B3 /* AppNotifications.swift in Sources */,
 				4EBB48241F215AD8280C5767 /* AppSettingsView.swift in Sources */,
 				CD1F3B7F728A4C1EFD0335CB /* AppUpdates.swift in Sources */,
 				B723A70C67E80792575A1524 /* ArtworkSettingsSheet.swift in Sources */,

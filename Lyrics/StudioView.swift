@@ -5,7 +5,7 @@ struct StudioView: View {
     @Binding var document: LyricDocument
     /// File name without extension; empty for untitled documents.
     var title = ""
-    @State private var pipeline = Pipeline()
+    @State private var pipeline = Pipeline(notifiesOnCompletion: true)
     @State private var selection: Set<UUID> = []
     @State private var pendingDelete: Set<UUID>?
     @State private var pendingClear: Set<UUID>?
@@ -393,7 +393,8 @@ struct StudioView: View {
         for board in document.song.storyboards {
             let journal = FlowcyMediaJournal(boardID: board.id)
             guard let records = try? journal.records(), records.contains(where: { $0.failure == nil }) else { continue }
-            let studio = StoryboardStudio(board: board, song: $document.song, title: title, lines: [], duration: board.shots.last?.end ?? 0)
+            let studio = StoryboardStudio(board: board, song: $document.song, title: title, lines: [],
+                                          duration: board.shots.last?.end ?? 0, notifiesOnCompletion: true)
             recoveringBoards[board.id] = studio
             studio.resumeMedia()
             running.append(studio)

@@ -242,8 +242,10 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 ToolbarItemGroup(placement: .primaryAction) {
                     storyboardMenus(studio)
                     if !studio.board.shots.isEmpty {
-                        Button("Preview Video", systemImage: "play.rectangle") { create(studio.board) }
-                            .disabled(!studio.isReady || !studio.board.problems.isEmpty)
+                        Button("Preview Video", systemImage: "play.rectangle") {
+                            direct(.create(studio.board), notify: !studio.hasVideo)
+                        }
+                        .disabled(!studio.isReady || !studio.board.problems.isEmpty)
                     }
                 }
             }
@@ -324,16 +326,18 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 Text("Last check: \(lastFailure)").font(.caption).foregroundStyle(.orange)
                     .lineLimit(3).multilineTextAlignment(.center).frame(maxWidth: 380)
             }
-            Button(cancelling ? "Cancelling…" : "Cancel") {
-                cancelling = true
-                status = "Cancelling…"
-                task?.cancel()
-                pipeline.stop()
-            }
+            Button(cancelling ? "Cancelling…" : "Cancel", action: cancelVideoWork)
             .disabled(cancelling)
         }
         .frame(minWidth: 260)
         .padding(28).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func cancelVideoWork() {
+        cancelling = true
+        status = "Cancelling…"
+        task?.cancel()
+        pipeline.stop()
     }
 
     private var directorActivitySheet: some View {
@@ -499,9 +503,9 @@ struct LyricVideoView: DocumentWorkspaceContent {
             previewPlayer(session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            PreviewDirectorChat(chat: previewChat, setting: director) { sendRefinement() }
-                .disabled(busy)
-                .overlay { if refiningPreview { progressOverlay } }
+            PreviewDirectorChat(chat: previewChat, setting: director, status: refiningPreview ? status : nil,
+                                activity: cancelling ? "" : pipeline.agentActivity,
+                                cancelling: cancelling, cancel: cancelVideoWork, send: sendRefinement)
                 .frame(width: 370)
         }
     }
@@ -509,16 +513,18 @@ struct LyricVideoView: DocumentWorkspaceContent {
     private func sendRefinement() {
         guard !busy, previewChat.canSend else { return }
         let instruction = previewChat.instruction
-        var context = previewChat.messages.suffix(12).map { ($0.user ? "User: " : "Director: ") + $0.text }
+        var context = previewChat.messages.suffix(12).map(\.context)
         if let session {
             let time = Double(session.frame) / max(1, session.composition?.fps ?? 1)
             let current = PreviewShotStrip.current(at: time, in: previewScenes)
             let shot = current.map { " in shot “\($0.title)” (\($0.id))" } ?? ""
             context.append("Preview playhead when the user sent this message: \(time.formatted())s\(shot).")
         }
-        previewChat.messages.append(.init(user: true, text: instruction))
+        previewChat.beginRefinement()
+        pipeline.agentActivity = ""
         refiningPreview = true
-        direct(.revise(notes: instruction, shots: previewChat.shots, context: context.joined(separator: "\n")))
+        direct(.revise(notes: instruction, shots: previewChat.shots, references: previewChat.references,
+                       context: context.joined(separator: "\n")))
     }
 
     private func previewPlayer(_ session: MotionVideoPreviewSession) -> some View {
@@ -608,7 +614,11 @@ struct LyricVideoView: DocumentWorkspaceContent {
     // MARK: Building
 
     private enum Source { case builtIn, saved(LyricVideoScript) }
-    private enum Request { case create(VideoStoryboard), revise(notes: String, shots: [ShotRefinement], context: String), repair(String) }
+    private enum Request {
+        case create(VideoStoryboard)
+        case revise(notes: String, shots: [ShotRefinement], references: [RefinementReference], context: String)
+        case repair(String)
+    }
     private static let builtInName = "Built-in"
 
     private func handleAudioImport(_ result: Result<URL, Error>) {
@@ -676,7 +686,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
             try Task.checkCancellation()
             let current = song.storyboards.first { $0.id == board.id } ?? board
             let active = studio.flatMap { $0.id == board.id ? $0 : nil }
-            let next = active ?? recoveringBoards[board.id] ?? StoryboardStudio(board: current, song: $song, title: title, lines: lines, duration: duration)
+            let next = active ?? recoveringBoards[board.id] ?? StoryboardStudio(board: current, song: $song, title: title,
+                                                                                 lines: lines, duration: duration, notifiesOnCompletion: true)
             if studio !== next { studio?.close() }
             next.loadTimeline(lines, duration: duration)
             if let version { next.restore(version) }
@@ -703,8 +714,6 @@ struct LyricVideoView: DocumentWorkspaceContent {
     }
 
     private func closeStudio() { studio?.close(); studio = nil }
-
-    private func create(_ board: VideoStoryboard) { direct(.create(board)) }
 
     /// A frame in the middle of every cut, and one labelled frame per shot, preferably while a line is sung.
     private static func moments(_ board: VideoStoryboard, data: SongData) -> [VideoWorkspace.Moment] {
@@ -780,10 +789,11 @@ struct LyricVideoView: DocumentWorkspaceContent {
 
     /// Runs the director in a project folder where it creates and edits files with tools, checks its own work,
     /// and gets up to two more turns to fix anything the final check still finds.
-    private func direct(_ request: Request) {
+    private func direct(_ request: Request, notify: Bool = true) {
         let setting = director.wrappedValue
         let current = script
-        run(status: "Directing with \(setting.clientDisplayName)…") {
+        run(status: "Directing with \(setting.clientDisplayName)…",
+            notification: notify ? ("Video preview ready", "Video preparation failed", title.isEmpty ? "Lyric Video" : title) : nil) {
             let data = try await loadSong()
             // Checks run at a low frame rate: the probe frame is reached by stepping from frame 0.
             let checkData = try await loadSong(fps: Self.checkFPS)
@@ -791,6 +801,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
             var note: String?
             var locked: [String: String] = [:], assets: [String: Data] = [:], files: [String: String] = [:]
             var drawsArtwork = true
+            var references: [RefinementReference] = []
             let task: String
             switch request {
             case .create(var plan):
@@ -840,11 +851,15 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 drawsArtwork = false
                 board = plan
                 task = Self.stageTask(plan)
-            case .revise(let notes, _, let context):
+            case .revise(let notes, _, let pastedReferences, let context):
                 guard let current else { throw MotionVideoError.resource("Create a video before revising it.") }
                 files = try Self.projectFiles(current); assets = current.assets ?? [:]
                 note = notes
-                task = "Refine the existing video in src/ following the user's instructions. Current style: \(current.style). Read the files first, inspect the existing scene plan and list the saved assets when present. Make targeted changes with edit_file (rewrite a file only when most of it changes), reuse existing generated layers, and preserve the current visual identity, scene pacing, independent layer motion, transitions and lyric timing unless the instructions request changing them. For a request to switch a shot between video and image, use set_scene_medium with the shot ID. Apply every requested medium change using that tool and include the requested movement when generating video. Keep the staged shot data in storyboard.ts as an exported JSON object, converting older non-JSON declarations before calling the tool. Implement the requested changes in the video, then verify with check_video.\nConversation and playback context:\n\(context)\nUser instructions: \(notes)"
+                references = pastedReferences
+                let imageGuidance = references.enumerated().map { index, reference in
+                    "\nReference image \(index + 1) for \(reference.scope): refinement-references/\(reference.filename). To use it with generate_image, pass \(reference.filename) as reference_name."
+                }.joined()
+                task = "Refine the existing video in src/ following the user's instructions. Current style: \(current.style). Read the files first, inspect the existing scene plan and list the saved assets when present. Make targeted changes with edit_file (rewrite a file only when most of it changes), reuse existing generated layers, and preserve the current visual identity, scene pacing, independent layer motion, transitions and lyric timing unless the instructions request changing them. For a request to switch a shot between video and image, use set_scene_medium with the shot ID. Apply every requested medium change using that tool and include the requested movement when generating video. Keep the staged shot data in storyboard.ts as an exported JSON object, converting older non-JSON declarations before calling the tool. Implement the requested changes in the video, then verify with check_video.\nConversation and playback context:\n\(context)\nUser instructions: \(notes)\(imageGuidance)"
             case .repair(let message):
                 guard let current else { throw MotionVideoError.resource("There is no script to fix.") }
                 files = try Self.projectFiles(current); assets = current.assets ?? [:]
@@ -868,8 +883,9 @@ struct LyricVideoView: DocumentWorkspaceContent {
             try workspace.restoreLocked()
             try workspace.write(files)
             try VideoWorkspace.writeAssets(assets, to: workspace.root)
+            try workspace.installRefinementReferences(Dictionary(references.map { ($0.filename, $0.data) }, uniquingKeysWith: { first, _ in first }))
             workspace.onActivity = { detail = $0; pipeline.agentActivity = $0 }
-            if case .revise(_, let shots, _) = request, let current, files["storyboard.ts"] != nil {
+            if case .revise(_, let shots, _, _) = request, let current, files["storyboard.ts"] != nil {
                 workspace.sceneMedia = PreviewSceneMedia(video: current, board: board)
                 workspace.expectedMedia = Dictionary(uniqueKeysWithValues: shots.filter(\.changesMedium).map { ($0.id, $0.medium) })
             }
@@ -891,23 +907,28 @@ struct LyricVideoView: DocumentWorkspaceContent {
                     status = attempt == 1 ? "\(setting.id) is building the video…" : "\(setting.id) is fixing the video (attempt \(attempt))…"
                     detail = ""
                     pipeline.transcript = ""
+                    if refiningPreview { previewChat.beginDirectorReply() }
                     let reply: String
                     do {
                         reply = try await pipeline.ask(setting, prompt, step: "Lyric video", context: agentContext,
                                                        tools: workspace.tools, workingDirectory: workspace.root,
                                                        permissions: VideoToolPermissions(root: workspace.root.path),
-                                                       disallowedTools: Self.blockedTools, idleTimeout: .seconds(Self.directorIdleSeconds), imageGeneration: false)
+                                                       disallowedTools: Self.blockedTools, idleTimeout: .seconds(Self.directorIdleSeconds),
+                                                       imageGeneration: false, attachments: setting.provider == "ACP" ? [] : references.map(\.image)) { delta in
+                            if refiningPreview { previewChat.appendDirectorReply(delta) }
+                        }
                     } catch {
                         // Keep the transcript of a failed or stalled turn so the run log shows where it stopped.
                         Self.record(attempt: attempt, prompt: prompt, transcript: pipeline.transcript,
                                     failure: "Agent turn ended: \(error.localizedDescription)", workspace: workspace, in: log)
                         throw error
                     }
+                    if refiningPreview { previewChat.finishDirectorReply() }
                     // A client that answers with code instead of using the tools still gets a project.
                     if workspace.files()["video.tsx"] == nil, let code = try? Self.module(Self.extractCode(reply)) {
                         try? workspace.write(["video.tsx": code])
                     }
-                    status = "Test-rendering the video…"; detail = ""
+                    status = "Test-rendering the video…"; detail = ""; pipeline.agentActivity = ""
                     let failure = await workspace.check()
                     Self.record(attempt: attempt, prompt: prompt, transcript: pipeline.transcript, failure: failure, workspace: workspace, in: log)
                     if let failure {
@@ -933,9 +954,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                     try await present(candidate, data: data)
                     save(candidate)
                     if case .revise = request {
-                        previewChat.messages.append(.init(user: false, text: reply.isEmpty ? "Saved the revised video." : reply))
-                        previewChat.shots = []
-                        previewChat.draft = ""
+                        previewChat.endRefinement(reply: reply.isEmpty ? "Saved the revised video." : reply, succeeded: true)
                     }
                     return
                 }
@@ -995,8 +1014,10 @@ struct LyricVideoView: DocumentWorkspaceContent {
         try? FileManager.default.copyItem(at: workspace.assetDirectory, to: log.appendingPathComponent("attempt-\(attempt)-scenes"))
     }
 
-    private func run(status: String, _ work: @escaping @MainActor () async throws -> Void) {
+    private func run(status: String, notification: (success: String, failure: String, body: String)? = nil,
+                     _ work: @escaping @MainActor () async throws -> Void) {
         task?.cancel()
+        if notification != nil { AppNotifications.prepare() }
         busy = true; cancelling = false; self.status = status; detail = ""
         task = Task { @MainActor in
             LocalCacheActivity.shared.videoUsers += 1
@@ -1004,15 +1025,23 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 LocalCacheActivity.shared.videoUsers = max(0, LocalCacheActivity.shared.videoUsers - 1)
                 busy = false; cancelling = false; refiningPreview = false; detail = ""; task = nil
             }
-            do { try await work(); try Task.checkCancellation(); finished += 1 }
-            catch is CancellationError {
-                if refiningPreview { previewChat.messages.append(.init(user: false, text: "Refinement cancelled.")) }
+            do {
+                try await work()
+                try Task.checkCancellation()
+                finished += 1
+                if let notification { AppNotifications.post(title: notification.success, body: notification.body) }
+            } catch is CancellationError {
+                if refiningPreview { previewChat.endRefinement(reply: "Refinement cancelled.") }
             }
             catch {
-                guard !Task.isCancelled else { return }
-                if refiningPreview { previewChat.messages.append(.init(user: false, text: error.localizedDescription)) }
+                guard !Task.isCancelled else {
+                    if refiningPreview { previewChat.endRefinement(reply: "Refinement cancelled.") }
+                    return
+                }
+                if refiningPreview { previewChat.endRefinement(reply: error.localizedDescription) }
                 if (error as? PipelineError) != nil { directorFailed = true }
                 self.error = error.localizedDescription
+                if let notification { AppNotifications.post(title: notification.failure, body: notification.body) }
             }
         }
     }
@@ -1249,7 +1278,10 @@ struct LyricVideoView: DocumentWorkspaceContent {
             guard panel.runModal() == .OK, let destination = panel.url else { return }
             url = destination
         }
-        run(status: "Preparing \(resolution.label) export…") {
+        run(status: "Preparing \(resolution.label) export…",
+            notification: (forPublishing ? "Video ready to publish" : "Video export complete",
+                           "Video export failed",
+                           forPublishing && !title.isEmpty ? title : url.lastPathComponent)) {
             defer {
                 if forPublishing && publishingVideo != url { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
             }

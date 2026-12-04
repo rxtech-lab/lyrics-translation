@@ -218,6 +218,7 @@ struct AutoTimingSheet: View {
     /// clock is sampled against that clock while playing, and the median difference maps every word onto song time.
     func listen() {
         guard let duration = appleMusicDuration else { return }
+        AppNotifications.prepare()
         phase = .listening; heardCount = 0; message = "Starting…"
         listenEnd = duration
         let lines = lines, keepExisting = keepExisting, offset = offset, locale = locale, hints = hints
@@ -264,19 +265,19 @@ struct AutoTimingSheet: View {
                 let result = await Task.detached(priority: .userInitiated) {
                     AutoTiming.align(lines: lines, recognized: songWords, keepExisting: keepExisting, offset: offset)
                 }.value
-                guard !Task.isCancelled else { return }
-                phase = .done(result)
+                finishDetection(result)
             } catch is CancellationError {
                 await capture.stop()
             } catch {
                 await capture.stop()
-                if !Task.isCancelled { phase = .failed(error.localizedDescription) }
+                failDetection(error)
             }
         }
     }
 
     func run() {
         guard let file else { return }
+        AppNotifications.prepare()
         phase = .running; progress = 0; message = "Preparing…"
         let lines = lines, keepExisting = keepExisting, offset = offset, locale = locale, hints = hints
         task = Task {
@@ -290,12 +291,26 @@ struct AutoTimingSheet: View {
                 let result = await Task.detached(priority: .userInitiated) {
                     AutoTiming.align(lines: lines, recognized: heard, keepExisting: keepExisting, offset: offset)
                 }.value
-                guard !Task.isCancelled else { return }
-                phase = .done(result)
+                finishDetection(result)
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled { phase = .failed(error.localizedDescription) }
+                failDetection(error)
             }
         }
+    }
+
+    private func finishDetection(_ result: AutoTiming.Alignment) {
+        guard !Task.isCancelled else { return }
+        phase = .done(result)
+        let count = result.matched + result.filled
+        let body = count == 0 ? "No new timings were found for the \(trackName.lowercased()) lyrics."
+            : "Review timings for \(count) \(count == 1 ? "word" : "words") in the \(trackName.lowercased()) lyrics."
+        AppNotifications.post(title: "Word timing detection complete", body: body)
+    }
+
+    private func failDetection(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        phase = .failed(error.localizedDescription)
+        AppNotifications.post(title: "Word timing detection failed", body: "Open Detect Word Timing for details.")
     }
 }

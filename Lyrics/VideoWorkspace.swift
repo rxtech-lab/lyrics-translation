@@ -31,6 +31,7 @@ import RxAgentSDK
     var expectedMedia: [String: StoryboardMedium] = [:]
     private var convertedMedia: [String: StoryboardMedium] = [:]
     private var conversionFailures: [String: String] = [:]
+    private var refinementReferences: [String: Data] = [:]
 
     func convertScene(_ id: String, to medium: StoryboardMedium, movement: String) async throws {
         guard !closed, conversion == nil, let sceneMedia else { throw ArtworkError("Scene conversion is unavailable or already running.") }
@@ -135,6 +136,20 @@ import RxAgentSDK
         }
     }
 
+    func installRefinementReferences(_ references: [String: Data]) throws {
+        guard !references.isEmpty else { return }
+        let directory = root.appendingPathComponent("refinement-references", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        for (name, data) in references {
+            let destination = directory.appendingPathComponent(name).standardizedFileURL
+            guard name == destination.lastPathComponent, destination.deletingLastPathComponent().path == directory.path else {
+                throw PipelineError.invalid("Invalid refinement reference filename.")
+            }
+            try data.write(to: destination, options: .atomic)
+        }
+        refinementReferences = references
+    }
+
     private func importImage(source: String, name: String) -> AgentToolResult {
         do {
             guard Self.validAssetName(name), !name.lowercased().hasSuffix(".mp4") else { return .error("Use a filename such as scene-01-background.png (PNG, JPEG or WebP).") }
@@ -180,8 +195,8 @@ import RxAgentSDK
             guard saved[name] == nil, saved.count < 80 else { throw ArtworkError("Use a new layer filename; at most 80 layers are allowed.") }
             var reference: Data?
             if let name = arguments["reference_name"]?.stringValue {
-                guard Self.validAssetName(name), !name.lowercased().hasSuffix(".mp4"), saved[name] != nil else { throw ArtworkError("reference_name must be an existing scene asset filename.") }
-                reference = saved[name]
+                reference = refinementReferences[name] ?? (name.lowercased().hasSuffix(".mp4") ? nil : saved[name])
+                guard reference != nil else { throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.") }
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
             onActivity?("Generating \(name) with \(artist.configuration.provider.rawValue)…")
@@ -312,7 +327,7 @@ import RxAgentSDK
                         "prompt": ["type": "string", "description": "Detailed art direction for this single layer."],
                         "name": ["type": "string", "description": "New .png filename, e.g. scene-01-character.png."],
                         "transparent": ["type": "boolean", "description": "Default true. Use false for full-bleed background plates."],
-                        "reference_name": ["type": "string", "description": "Optional existing scene asset filename for character/style continuity. Model must support image inputs."]
+                        "reference_name": ["type": "string", "description": "Optional existing scene image or refinement reference filename. Model must support image inputs."]
                      ], "required": ["prompt", "name"]]) { [self] arguments, _ in
                 await self.generateImage(arguments)
             },

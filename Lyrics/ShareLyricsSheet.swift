@@ -309,6 +309,7 @@ struct ShareLyricsSheet: View {
         guard !busy, let id = song.publicationID else { return }
         busy = true
         activity = unpublish ? "Unpublishing…" : "Checking publication…"
+        if unpublish { AppNotifications.prepare() }
         defer { busy = false }
         do {
             let auth = try LyricAccount.manager()
@@ -324,6 +325,9 @@ struct ShareLyricsSheet: View {
             if (response as? HTTPURLResponse)?.statusCode == 401 {
                 signedIn = false; loaded = false; sharedURL = nil
                 signInSession = SignInSession(manager: auth)
+                if unpublish {
+                    AppNotifications.post(title: "Couldn’t unpublish translation", body: "Sign in to Lyric Studio and try again.")
+                }
                 return
             }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ShareError.failed }
@@ -332,16 +336,24 @@ struct ShareLyricsSheet: View {
             sharedURL = reply.url
             publishedVideo = reply.lyricVideo
             loaded = true
-            if unpublish { status = "Translation unpublished." }
+            if unpublish {
+                status = "Translation unpublished."
+                AppNotifications.post(title: "Translation unpublished", body: displayTitle)
+            }
         } catch {
             if !unpublish { loaded = false }
             status = error.localizedDescription
+            if unpublish { notifyPublicationFailure(error, title: "Couldn’t unpublish translation") }
         }
     }
 
     private func publish() async {
-        activity = sharedURL == nil ? "Publishing…" : "Updating publication…"
+        guard !busy else { return }
+        let updating = sharedURL != nil
+        let failureTitle = updating ? "Couldn’t update publication" : "Couldn’t publish translation"
+        activity = updating ? "Updating publication…" : "Publishing…"
         busy = true; defer { busy = false }
+        AppNotifications.prepare()
         do {
             guard let client = Bundle.main.object(forInfoDictionaryKey: "RxAuthClientID") as? String, !client.isEmpty, !client.contains("$("), let endpoint = URL(string: server + "/api/shares"), endpoint.host != nil, !server.contains("$("), !server.isEmpty else { throw ShareError.configuration }
             let auth = try LyricAccount.manager()
@@ -387,13 +399,24 @@ struct ShareLyricsSheet: View {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type"); request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             let (response, result) = try await URLSession.shared.data(for: request)
             if (result as? HTTPURLResponse)?.statusCode == 401 {
-                signedIn = false; signInSession = SignInSession(manager: auth); return
+                signedIn = false; signInSession = SignInSession(manager: auth)
+                AppNotifications.post(title: failureTitle, body: "Sign in to Lyric Studio and try again.")
+                return
             }
             guard (result as? HTTPURLResponse)?.statusCode == 200 else { throw ShareError.failed }
             struct Reply: Decodable { let url: URL }
             sharedURL = try JSONDecoder().decode(Reply.self, from: response).url
             status = "Translation published."
-        } catch { status = error.localizedDescription }
+            AppNotifications.post(title: updating ? "Publication updated" : "Translation published", body: displayTitle)
+        } catch {
+            status = error.localizedDescription
+            notifyPublicationFailure(error, title: failureTitle)
+        }
+    }
+
+    private func notifyPublicationFailure(_ error: Error, title: String) {
+        guard !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+        AppNotifications.post(title: title, body: "Open Share Translation for details.")
     }
 
     private func uploadVideo(_ file: URL, token: String) async throws -> PublishedVideo {

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RxAgentSDK
 import SwiftUI
 import XCTest
 @testable import LyricStudio
@@ -50,6 +51,62 @@ final class StoryboardVersionTests: XCTestCase {
         for part in ["shot-1", "Switch from Video to Image", "Hold this frame", "shot-0", "Move closer", "Keep the timing"] {
             XCTAssertTrue(chat.instruction.contains(part))
         }
+
+        chat.removeShot(id: "shot-1")
+        XCTAssertEqual(chat.shots.map(\.id), ["shot-0"])
+        XCTAssertFalse(chat.instruction.contains("Hold this frame"))
+        XCTAssertTrue(chat.instruction.contains("Keep the timing"))
+    }
+
+    @MainActor func testPreviewRefinementKeepsImageReferencesWithTheirDraftOrShot() throws {
+        let scenes = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:]))).scenes
+        let chat = PreviewRefinementChat()
+        let draftData = try picture(width: 20, height: 10)
+        let draftImage = AgentAttachment(kind: .image(draftData, mimeType: "image/png"))
+        chat.images = [draftImage]
+        XCTAssertTrue(chat.canSend)
+        XCTAssertTrue(chat.instruction.contains("attached image references"))
+
+        let shotData = try picture(width: 10, height: 20)
+        let shotImage = AgentAttachment(kind: .image(shotData, mimeType: "image/png"))
+        chat.queue(ShotRefinement(scene: scenes[1], medium: .video, note: "Match the reference", images: [shotImage]))
+        XCTAssertEqual(chat.references.map(\.image.id), [shotImage.id, draftImage.id])
+        XCTAssertEqual(chat.references.map(\.scope), ["shot “Shot 1” (shot-1)", "the overall refinement"])
+        XCTAssertEqual(chat.references.map(\.data), [shotData, draftData])
+        XCTAssertEqual(Set(chat.references.map(\.filename)).count, 2)
+        XCTAssertTrue(chat.references.allSatisfy { $0.filename.hasSuffix(".png") })
+
+        chat.removeShot(id: "shot-1")
+        XCTAssertEqual(chat.references.map(\.image.id), [draftImage.id])
+
+        chat.queue(ShotRefinement(scene: scenes[0], medium: .video))
+        chat.draft = "Keep the timing"
+        chat.beginRefinement()
+        let submission = try XCTUnwrap(chat.messages.last)
+        XCTAssertEqual(chat.activeMessageID, submission.content.id)
+        XCTAssertEqual(submission.content.plainText, "Keep the timing")
+        XCTAssertEqual(submission.shots.map(\.id), ["shot-0"])
+        XCTAssertEqual(submission.content.attachments.map(\.id), [draftImage.id])
+        XCTAssertTrue(submission.context.contains("Refine shot"))
+
+        chat.beginDirectorReply()
+        chat.appendDirectorReply("Working")
+        let liveReply = try XCTUnwrap(chat.liveReply)
+        XCTAssertTrue(liveReply.isStreaming)
+        XCTAssertEqual(liveReply.plainText, "Working")
+        chat.finishDirectorReply()
+        XCTAssertEqual(chat.liveReply?.isStreaming, false)
+        chat.endRefinement(reply: "Refinement cancelled.")
+        XCTAssertNil(chat.activeMessageID)
+        XCTAssertNil(chat.liveReply)
+        XCTAssertEqual(chat.messages.last?.content.id, liveReply.id)
+        XCTAssertTrue(chat.canSend, "A cancelled refinement preserves the draft for another attempt")
+        chat.beginRefinement()
+        chat.endRefinement(reply: "Saved the revised video.", succeeded: true)
+        XCTAssertNil(chat.activeMessageID)
+        XCTAssertEqual(chat.messages.last?.content.plainText, "Saved the revised video.")
+        XCTAssertFalse(chat.canSend)
+        XCTAssertTrue(chat.references.isEmpty)
     }
 
     func testMarkedFootageStartsAVersionAndKeepsTheRest() throws {
@@ -148,15 +205,21 @@ final class StoryboardVersionTests: XCTestCase {
         let studio = StoryboardStudio(board: board, song: Binding(get: { box.song }, set: { box.song = $0 }), title: "Concert", lines: [], duration: 12)
         studio.setPrompt("Before the video", for: "shot-1", medium: .video)
         XCTAssertEqual(studio.board.version, 1)
+        XCTAssertFalse(studio.hasVideo)
         box.song.videoHistory = [LyricVideoScript(track: "Original", files: [:], style: "First", agent: "Director", storyboardID: board.id)]
+        XCTAssertTrue(studio.hasVideo)
         // Annotating footage leaves the plan alone.
         studio.annotate(try XCTUnwrap(studio.board.currentTake(of: studio.board.shots[0])).id, mark: .regenerate)
         XCTAssertEqual(studio.board.version, 1)
         studio.setPrompt("After the video", for: "shot-1", medium: .video)
         studio.setPrompt("Once more", for: "shot-1", medium: .video)
         XCTAssertEqual(studio.board.version, 2)
+        XCTAssertFalse(studio.hasVideo, "A saved video of the earlier version must not count as the new version’s preview")
         XCTAssertEqual(box.song.storyboards.count, 1)
         XCTAssertEqual(box.song.storyboards[0].snapshot(nil)?.shots[1].movement, "Before the video")
+        box.song.videoHistory.insert(LyricVideoScript(track: studio.board.track, files: [:], style: "Second", agent: "Director",
+                                                     storyboardID: board.id, storyboardVersionID: studio.board.versionID), at: 0)
+        XCTAssertTrue(studio.hasVideo)
     }
 
     func testRefinedVideosAreOneVideo() {

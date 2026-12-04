@@ -23,11 +23,13 @@ import SwiftUI
     @ObservationIgnored private let mediaJournal: FlowcyMediaJournal
     @ObservationIgnored private let song: Binding<Song>
     @ObservationIgnored private let songTitle: String
+    private let notifiesOnCompletion: Bool
     private var drawTask: Task<Void, Never>?
     @ObservationIgnored private var setup: Task<Void, Never>?
     @ObservationIgnored private var closed = false
 
-    init(board: VideoStoryboard, song: Binding<Song>, title: String, lines: [VideoStoryboard.Lyric], duration: Double) {
+    init(board: VideoStoryboard, song: Binding<Song>, title: String, lines: [VideoStoryboard.Lyric], duration: Double,
+         notifiesOnCompletion: Bool = false) {
         id = board.id
         mediaJournal = FlowcyMediaJournal(boardID: board.id)
         var board = board
@@ -35,6 +37,7 @@ import SwiftUI
         self.board = board
         self.song = song
         songTitle = title
+        self.notifiesOnCompletion = notifiesOnCompletion
         self.lines = lines
         self.duration = duration
     }
@@ -83,7 +86,7 @@ import SwiftUI
         }
     }
 
-    /// Whether a video was made from the version being edited.
+    /// Whether a video was made from the current version, including documents saved before version IDs existed.
     var hasVideo: Bool {
         song.wrappedValue.videoHistory.contains { $0.storyboardID == id && $0.storyboardVersionID == board.versionID }
     }
@@ -237,12 +240,43 @@ import SwiftUI
     }
 
     func plan() {
-        guard !closed, !isPlanning else { return }
+        guard !closed, let agent, !isPlanning else { return }
         let notes = board.direction.trimmingCharacters(in: .whitespacesAndNewlines)
-        let task = board.needsDesignReview
+        let designs = board.needsDesignReview
+        let task = designs
             ? "Propose character and scene designs using propose_designs, then wait for my review."
             : "Read the confirmed character and scene designs with read_storyboard and plan the timed shots using write_storyboard."
-        agent?.send("\(task) Music video for “\(songTitle)”. Look: \(board.look.label).\(notes.isEmpty ? "" : "\n\(notes)")")
+        let previous = notifiesOnCompletion ? board.report : nil
+        if notifiesOnCompletion { AppNotifications.prepare() }
+        agent.send("\(task) Music video for “\(songTitle)”. Look: \(board.look.label).\(notes.isEmpty ? "" : "\n\(notes)")")
+        guard let previous, case .streaming(let turn) = agent.phase else { return }
+        agent.onEvent = { [weak self, weak agent] event in
+            guard let self, let agent, !self.closed, self.agent === agent else { return }
+            switch event {
+            case .turnStarted(let id) where id != turn:
+                agent.onEvent = nil
+            case .failed(let error):
+                agent.onEvent = nil
+                if error != .cancelled { self.notifyPlanFailure() }
+            case .turnEnded(let result) where !result.isBackgroundFollowUp:
+                agent.onEvent = nil
+                if result.isError {
+                    self.notifyPlanFailure()
+                } else if self.board.report != previous {
+                    if designs, self.board.sceneDesigns?.isEmpty == false {
+                        AppNotifications.post(title: "Storyboard designs ready", body: "Review the character and scene designs in Lyric Studio.")
+                    } else if !designs, !self.board.shots.isEmpty {
+                        AppNotifications.post(title: "Storyboard plan ready", body: "Review the planned shots in Lyric Studio.")
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func notifyPlanFailure() {
+        AppNotifications.post(title: "Storyboard planning failed", body: "Open the storyboard to review the director’s response.")
     }
 
     func confirmDesigns() {
@@ -325,57 +359,66 @@ import SwiftUI
         let workers = board.imageGeneration.parallelWorkers
         startDrawingReferences {
             self.referenceProgress = (0, groups.reduce(0) { $0 + $1.count })
-            let problems = await withTaskGroup(of: String?.self, returning: [String].self) { group in
+            let result = await withTaskGroup(of: (saved: Bool, problem: String?).self) { group in
                 var running = 0
                 var problems: [String] = []
+                var saved = false
                 for targets in groups {
                     if running == workers {
-                        if let problem = await group.next() ?? nil { problems.append(problem) }
+                        if let result = await group.next() {
+                            saved = saved || result.saved
+                            if let problem = result.problem { problems.append(problem) }
+                        }
                         running -= 1
                     }
                     guard !Task.isCancelled else { break }
                     running += 1
                     group.addTask { await self.drawMissingReferences(targets, using: draw) }
                 }
-                for await problem in group {
-                    if let problem { problems.append(problem) }
+                for await result in group {
+                    saved = saved || result.saved
+                    if let problem = result.problem { problems.append(problem) }
                 }
-                return problems
+                return (saved, problems)
             }
-            if !problems.isEmpty { throw ArtworkError(problems.joined(separator: "\n")) }
+            if !result.1.isEmpty { throw ArtworkError(result.1.joined(separator: "\n")) }
+            return result.0
         }
     }
 
-    private func drawMissingReferences(_ targets: [DesignReference], using render: ReferenceRenderer) async -> String? {
+    private func drawMissingReferences(_ targets: [DesignReference], using render: ReferenceRenderer) async -> (saved: Bool, problem: String?) {
+        var saved = false
         for target in targets {
             guard !Task.isCancelled, syncSavedBoard() else { break }
             guard let request = target.request(in: board) else { continue }
             do {
                 if request.needsGeneration {
                     guard try await drawReference(target, request: request, using: render) else { continue }
+                    saved = true
                 }
                 referenceProgress?.completed += 1
             } catch {
-                return "\(request.name): \(error.localizedDescription)"
+                return (saved, "\(request.name): \(error.localizedDescription)")
             }
         }
-        return nil
+        return (saved, nil)
     }
 
     func generateReference(_ target: DesignReference, instructions: String? = nil, using renderer: ReferenceRenderer? = nil) {
         guard let request = target.request(in: board, instructions: instructions) else { return }
         startDrawingReferences {
             self.drawingDesign = request.name
-            _ = try await self.drawReference(target, request: request, instructions: instructions, using: renderer ?? self.drawReferenceImage)
+            return try await self.drawReference(target, request: request, instructions: instructions, using: renderer ?? self.drawReferenceImage)
         }
     }
 
-    private func startDrawingReferences(_ work: @escaping @MainActor () async throws -> Void) {
+    private func startDrawingReferences(_ work: @escaping @MainActor () async throws -> Bool) {
         guard !closed, !isPlanning, !isDrawing else { return }
         guard Self.activeMediaBoards.insert(id).inserted else {
             error = "This storyboard is already generating media in another window."
             return
         }
+        if notifiesOnCompletion { AppNotifications.prepare() }
         LocalCacheActivity.shared.videoUsers += 1
         drawTask = Task {
             defer {
@@ -387,9 +430,17 @@ import SwiftUI
             }
             do {
                 try Task.checkCancellation()
-                try await work()
+                let saved = try await work()
+                try Task.checkCancellation()
+                if saved, !closed, notifiesOnCompletion {
+                    AppNotifications.post(title: "Storyboard references ready", body: "Review the generated references in the storyboard.")
+                }
             } catch {
-                if !Task.isCancelled, !closed { self.error = error.localizedDescription }
+                guard !Task.isCancelled, !closed else { return }
+                self.error = error.localizedDescription
+                if notifiesOnCompletion, !(error is CancellationError) {
+                    AppNotifications.post(title: "Storyboard references need attention", body: "Open the storyboard to review the generation results.")
+                }
             }
         }
     }
@@ -689,6 +740,7 @@ import SwiftUI
             }
             do {
                 let resumed = try resumableRequests(snapshot, only: ids, generate: generate, pictureOnly: pictureOnly)
+                let priorFailures = failures
                 let clips = !generate || pictureOnly ? [] : snapshot.shots.filter { shot in
                     shot.medium == .video && !resumed.clips.contains(shot.id) && (ids?.contains(shot.id) ?? !isCurrent(shot))
                 }
@@ -699,16 +751,40 @@ import SwiftUI
                     return animated.contains(shot.id) && !snapshot.hasCurrentFrame(shot)
                 }
                 let usesFlowcy = artist.configuration.provider == .flowcy
+                let drawsPortraits = !usesFlowcy && ids == nil && !stalePortraits.isEmpty
+                if notifiesOnCompletion, generate, !resumed.work.isEmpty || !frames.isEmpty || !clips.isEmpty || drawsPortraits {
+                    AppNotifications.prepare()
+                }
                 let fresh = usesFlowcy ? await frameRequests(snapshot, frames, individually: ids != nil) : []
-                await run(resumed.work + fresh, only: ids, resuming: resumed.latest)
-                guard generate, !closed, !Task.isCancelled else { return }
-                if !usesFlowcy { await drawFrames(snapshot, frames, only: ids, with: artist) }
-                guard !clips.isEmpty, !closed, !Task.isCancelled, !isPlanning else { return }
-                await run(await clipRequests(clips.map { ($0.id, snapshot.mediaRevision($0, .video)) }), only: ids, resuming: [:])
+                var saved = await run(resumed.work + fresh, only: ids, resuming: resumed.latest)
+                if generate, !closed, !Task.isCancelled {
+                    if !usesFlowcy {
+                        let savedFrames = await drawFrames(snapshot, frames, only: ids, with: artist)
+                        saved = saved || savedFrames
+                    }
+                    if !clips.isEmpty, !closed, !Task.isCancelled, !isPlanning {
+                        let requests = await clipRequests(clips.map { ($0.id, snapshot.mediaRevision($0, .video)) })
+                        let savedClips = await run(requests, only: ids, resuming: [:])
+                        saved = saved || savedClips
+                    }
+                }
+                guard notifiesOnCompletion, !closed, !Task.isCancelled else { return }
+                // Recovery can retry the same temporarily unavailable request when the document reopens.
+                if generate, failures.contains(where: { priorFailures[$0.key] != $0.value }) {
+                    notifyMediaFailure()
+                } else if saved {
+                    AppNotifications.post(title: "Storyboard media ready", body: "Review the generated media in the storyboard.")
+                }
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                guard !Task.isCancelled, !closed else { return }
+                self.error = error.localizedDescription
+                if notifiesOnCompletion, generate, !(error is CancellationError) { notifyMediaFailure() }
             }
         }
+    }
+
+    private func notifyMediaFailure() {
+        AppNotifications.post(title: "Storyboard media needs attention", body: "Open the storyboard to review the generation results.")
     }
 
     private struct Resumable {
@@ -804,12 +880,16 @@ import SwiftUI
     }
 
     /// `latest` holds the requests read from the journal; anything else is new.
-    private func run(_ work: [FlowcyMediaRequest], only ids: Set<String>?, resuming latest: [String: UUID]) async {
+    private func run(_ work: [FlowcyMediaRequest], only ids: Set<String>?, resuming latest: [String: UUID]) async -> Bool {
         let journal = mediaJournal, existing = Set(latest.values)
-        await withTaskGroup(of: Void.self) { group in
+        return await withTaskGroup(of: Bool.self) { group in
             var active = 0
+            var saved = false
             for request in work {
-                if active >= board.imageGeneration.parallelWorkers { _ = await group.next(); active -= 1 }
+                if active >= board.imageGeneration.parallelWorkers {
+                    if await group.next() == true { saved = true }
+                    active -= 1
+                }
                 guard !Task.isCancelled, !closed else { break }
                 let resumes = existing.contains(request.id)
                 let targets = request.scenes.filter { target in
@@ -818,15 +898,17 @@ import SwiftUI
                 active += 1
                 group.addTask { await self.runMedia(request, journal: journal, targets: targets, fresh: !resumes) }
             }
+            for await result in group where result { saved = true }
+            return saved
         }
     }
 
-    private func drawFrames(_ snapshot: VideoStoryboard, _ shots: [VideoStoryboard.Shot], only ids: Set<String>?, with artist: VideoArtist) async {
+    private func drawFrames(_ snapshot: VideoStoryboard, _ shots: [VideoStoryboard.Shot], only ids: Set<String>?, with artist: VideoArtist) async -> Bool {
         let names = Set(shots.flatMap(\.cast))
         let portraits = ids == nil ? stalePortraits : snapshot.cast.filter { names.contains($0.name) && snapshot.currentPortrait($0) == nil }
         let portraitRequests = portraits.map { Request(id: $0.name, prompt: snapshot.portraitPrompt($0),
                                                        key: snapshot.portraitKey($0), revision: "", references: []) }
-        _ = await draw(portraitRequests, portraits: true, shotsPerImage: 1, with: artist, failureLimit: 3)
+        let savedPortraits = await draw(portraitRequests, portraits: true, shotsPerImage: 1, with: artist, failureLimit: 3)
         let requests = shots.filter { shot in
             board.shots.contains { $0.id == shot.id && board.mediaRevision($0, .image) == snapshot.mediaRevision(shot, .image) }
         }.compactMap { shot -> Request? in
@@ -848,15 +930,17 @@ import SwiftUI
             return Request(id: shot.id, prompt: snapshot.framePrompt(shot), key: snapshot.frameKey(shot),
                            revision: revision, references: references, individual: shot.medium == .video)
         }
-        _ = await draw(requests, portraits: false, shotsPerImage: snapshot.imageGeneration.shotsPerImage, with: artist, failureLimit: 3)
+        let savedFrames = await draw(requests, portraits: false, shotsPerImage: snapshot.imageGeneration.shotsPerImage,
+                                     with: artist, failureLimit: 3)
+        return savedPortraits || savedFrames
     }
 
-    private func runMedia(_ request: FlowcyMediaRequest, journal: FlowcyMediaJournal, targets: [FlowcyMediaRequest.Scene], fresh: Bool) async {
+    private func runMedia(_ request: FlowcyMediaRequest, journal: FlowcyMediaJournal, targets: [FlowcyMediaRequest.Scene], fresh: Bool) async -> Bool {
         func matches(_ target: FlowcyMediaRequest.Scene) -> Bool {
             board.shots.contains { $0.id == target.id && board.mediaRevision($0, request.kind == .video ? .video : .image) == target.revision }
         }
         let targets = targets.filter(matches)
-        guard !targets.isEmpty, !Task.isCancelled, !closed else { return }
+        guard !targets.isEmpty, !Task.isCancelled, !closed else { return false }
         let ids = Set(targets.map(\.id))
         drawing.formUnion(ids)
         defer {
@@ -869,7 +953,8 @@ import SwiftUI
                 for id in ids { progressText[id] = message }
             }
             try Task.checkCancellation()
-            guard !closed, syncSavedBoard() else { return }
+            guard !closed, syncSavedBoard() else { return false }
+            var saved = false
             for (slot, target) in request.scenes.enumerated() where ids.contains(target.id) && matches(target) {
                 guard let index = board.shots.firstIndex(where: { $0.id == target.id }) else { continue }
                 update { board in
@@ -881,16 +966,19 @@ import SwiftUI
                     }
                 }
                 failures[target.id] = nil
+                saved = true
             }
+            return saved
         } catch {
-            guard !Task.isCancelled, !closed else { return }
+            guard !Task.isCancelled, !closed else { return false }
             for target in targets where matches(target) { failures[target.id] = error.localizedDescription }
+            return false
         }
     }
 
     private struct Request: Sendable { var id: String; var prompt: String; var key: String; var revision: String; var references: [Data]; var individual = false }
 
-    private func draw(_ requests: [Request], portraits: Bool, shotsPerImage: Int, with artist: VideoArtist, failureLimit: Int) async -> Int {
+    private func draw(_ requests: [Request], portraits: Bool, shotsPerImage: Int, with artist: VideoArtist, failureLimit: Int) async -> Bool {
         // Each provider request accepts one reference image. Keep shots that use different portraits on separate sheets.
         var batches: [[Request]] = []
         for request in requests {
@@ -904,6 +992,7 @@ import SwiftUI
 
         return await withTaskGroup(of: ([Request], Result<[Data], any Error>).self) { group in
             var waiting = batches.makeIterator(), running = 0, failuresThisPass = 0
+            var saved = false
             while true {
                 while running < board.imageGeneration.parallelWorkers, !Task.isCancelled, !isPlanning,
                       failuresThisPass < failureLimit, let batch = waiting.next() {
@@ -919,7 +1008,7 @@ import SwiftUI
                         }
                     }
                 }
-                guard let (batch, result) = await group.next() else { return failuresThisPass }
+                guard let (batch, result) = await group.next() else { return saved }
                 running -= 1
                 drawing.subtract(batch.map(\.id))
                 guard !Task.isCancelled, !closed, board.look.style.usesArtwork else { continue }
@@ -932,6 +1021,7 @@ import SwiftUI
                         switch result {
                         case .success(let pictures):
                             update { $0.cast[index].portrait = pictures[slot]; $0.cast[index].portraitKey = request.key }
+                            saved = true
                         case .failure(let error): failures[request.id] = error.localizedDescription
                         }
                     } else {
@@ -943,6 +1033,7 @@ import SwiftUI
                                 $0.receive(pictures[slot], medium: .image, at: index,
                                            provider: artist.configuration.provider.rawValue, isFullResolution: false)
                             }
+                            saved = true
                         case .failure(let error): failures[request.id] = error.localizedDescription
                         }
                     }

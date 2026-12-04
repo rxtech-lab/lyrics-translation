@@ -424,6 +424,7 @@ struct LyricDocument: FileDocument {
     @StateObject private var updates = AppUpdates()
     init() {
         NSWindow.allowsAutomaticWindowTabbing = true
+        AppNotifications.configure()
     }
 
     var body: some Scene { DocumentGroup(newDocument: LyricDocument()) { file in

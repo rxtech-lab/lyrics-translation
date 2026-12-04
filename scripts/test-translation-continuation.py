@@ -20,6 +20,12 @@ import NaturalLanguage
 struct Rhyme: Codable { var words: String; var sound: String; var relatedLines: [Int] }
 struct AgentSetting { let id: String; var provider = "Codex" }
 struct FlowcyError: Error {}
+@MainActor enum AppNotifications {
+    static var prepared = 0
+    static var titles: [String] = []
+    static func prepare() { prepared += 1 }
+    static func post(title: String, body: String) { titles.append(title) }
+}
 typealias LyricLine = Line
 @MainActor final class Box<T> { var value: T; init(_ value: T) { self.value = value } }
 @MainActor struct Binding<T> {
@@ -50,6 +56,7 @@ struct Song {
     mutating func replaceAnalysisRhymes(_ rhymes: [Int: [Rhyme]]) {}
 }
 @MainActor final class Pipeline {
+    var notifiesOnCompletion = false
     var running = false
     var status = ""
     var error: String?
@@ -197,6 +204,9 @@ tests = r'''
         assert(analyzer.error != nil && analysisBinding.wrappedValue.jobs.isEmpty)
         print("Standalone analysis preserved prior results on malformed output, cancellation and reordered source")
         // Existing translations must survive a failed verification.
+        pipeline.notifiesOnCompletion = true
+        pipeline.start(song: binding, lines: [])
+        assert(AppNotifications.prepared == 0 && AppNotifications.titles.isEmpty)
         pipeline.start(song: binding, retryIDs: ids)
         await pipeline.wait()
         assert(!pipeline.running)
@@ -210,6 +220,7 @@ tests = r'''
         assert(job.state == .failed && job.pendingIDs == [binding.wrappedValue.lines[0].id])
         assert(job.error?.contains("Line 1 needs rhyme review") == true)
         assert(pipeline.canRetryTranslation)
+        assert(AppNotifications.prepared == 1 && AppNotifications.titles == ["Translation needs attention"])
         // Resume retries only unresolved lines and receives the prior failure evidence.
         pipeline.failRhyme = false
         pipeline.calls = []; pipeline.prompts = []
@@ -222,6 +233,7 @@ tests = r'''
         assert(binding.wrappedValue.jobs[0].error == nil)
         assert(!pipeline.calls.contains { $0.hasPrefix("Line 2") || $0.hasPrefix("Line 3") })
         assert(pipeline.prompts.contains { $0.contains("Unresolved embedded voice rhyme") })
+        assert(AppNotifications.prepared == 2 && AppNotifications.titles == ["Translation needs attention", "Translation complete"])
         let selected = Binding(box: Box(Song()))
         let flowcy = Pipeline()
         flowcy.failRhyme = false
@@ -253,6 +265,7 @@ tests = r'''
         // Cancellation at the failed check must stop before processing the next line.
         let stoppedBinding = Binding(box: Box(Song()))
         let stopped = Pipeline()
+        stopped.notifiesOnCompletion = true
         stopped.cancelAtLastCheck = true
         stopped.start(song: stoppedBinding, retryIDs: Set(stoppedBinding.wrappedValue.lines.map(\.id)))
         await stopped.wait()
@@ -260,6 +273,8 @@ tests = r'''
         assert(stoppedBinding.wrappedValue.jobs[0].state == .stopped)
         assert(stoppedBinding.wrappedValue.jobs[0].pendingIDs.count == 3)
         assert(!stopped.calls.contains { $0.hasPrefix("Line 2") })
+        assert(AppNotifications.prepared == 3 && AppNotifications.titles == ["Translation needs attention", "Translation complete"])
+        print("Translation notifications matched terminal outcomes across retry, resume, no-op and cancellation")
         // Use the local Japanese reading when available and the model's mora estimate for mixed lyrics.
         let meterSong = Song(lines: [
             Line(original: "ああいつものように", translated: "如往常", syllables: 3, stress: "010"),
