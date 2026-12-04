@@ -67,6 +67,9 @@ struct StoryboardView: View {
                     .toolbar { Button("Done") { showingDesigns = false } }
             }
             .frame(minWidth: 560, idealWidth: 680, minHeight: 480, idealHeight: 640, maxHeight: .infinity)
+            .alert("Storyboard Designs", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(studio.error ?? "") }
         }
         .sheet(isPresented: $studio.reviewingFootage) { FootageReviewSheet(studio: studio) }
         .alert("Media generation needs attention", isPresented: $showingFailure) {
@@ -198,7 +201,9 @@ struct StoryboardView: View {
     }
 
     @ViewBuilder private var status: some View {
-        if studio.isDrawing {
+        if studio.referenceProgress != nil {
+            if !studio.board.needsDesignReview { ReferenceBatchProgress(studio: studio) }
+        } else if studio.isDrawing {
             pill {
                 ProgressView().controlSize(.small)
                 Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? "Generating media…")
@@ -237,7 +242,17 @@ private struct StoryboardDesignReview: View {
         let board = studio.board
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text(board.title).font(.largeTitle.bold())
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                        Text(board.title).font(.largeTitle.bold()).fixedSize()
+                        Spacer()
+                        generateAllButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(board.title).font(.largeTitle.bold())
+                        generateAllButton
+                    }
+                }
                 Text(board.concept).foregroundStyle(.secondary).textSelection(.enabled)
                 HStack {
                     ForEach(Array(board.palette.enumerated()), id: \.offset) { _, hex in
@@ -271,8 +286,7 @@ private struct StoryboardDesignReview: View {
                 }
                 Text("Scene Designs").font(.title2.bold())
                 ForEach(board.sceneDesigns ?? []) { scene in
-                    designRow(scene.name, look: scene.look, target: .scene(scene.name),
-                              reference: scene.referenceKey == board.sceneDesignKey(scene) ? scene.reference : nil)
+                    sceneRow(scene)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -281,6 +295,7 @@ private struct StoryboardDesignReview: View {
         .sheet(item: $selectedCharacter) { person in
             CharacterDesignSheet(studio: studio, name: person.name)
         }
+        .overlay(alignment: .bottom) { ReferenceBatchProgress(studio: studio).padding() }
         .safeAreaInset(edge: .bottom) {
             if board.needsDesignReview {
                 HStack {
@@ -299,19 +314,48 @@ private struct StoryboardDesignReview: View {
         }
     }
 
-    private func designRow(_ name: String, look: String, target: StoryboardStudio.DesignReference, reference: Data?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(name).font(.headline)
+    private var generateAllButton: some View {
+        Button("Generate All References", systemImage: "photo.stack") { studio.generateAllReferences() }
+            .disabled(studio.isPlanning || studio.isDrawing || studio.missingReferenceGroups.isEmpty)
+            .help("Draw missing or outdated character sheets and scene references.")
+    }
+
+    private func sceneRow(_ scene: VideoStoryboard.SceneDesign) -> some View {
+        let target = StoryboardStudio.DesignReference.scene(scene.name)
+        let reference = studio.board.currentSceneReference(scene)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(scene.name).font(.headline)
+                RefineReferenceButton(title: scene.name, instructions: scene.referenceInstructions, busy: studio.isPlanning || studio.isDrawing) { notes in
+                    studio.generateReference(target, instructions: notes)
+                }
+            }
             if let reference {
-                StoryboardPicture(data: reference, key: name)
+                StoryboardPicture(data: reference, key: scene.referenceKey, drawing: studio.drawingDesign == scene.name)
                     .aspectRatio(16 / 9, contentMode: .fit).frame(maxWidth: 460)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             }
-            Text(look).textSelection(.enabled)
+            Text(scene.look).textSelection(.enabled)
             if reference == nil, studio.board.needsDesignReview {
                 Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
                     .disabled(studio.isPlanning || studio.isDrawing)
             }
+        }
+    }
+}
+
+private struct ReferenceBatchProgress: View {
+    let studio: StoryboardStudio
+
+    var body: some View {
+        if let progress = studio.referenceProgress {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Drawing references · \(progress.completed)/\(progress.total)").monospacedDigit()
+                Button("Stop") { studio.stopDrawing() }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
         }
     }
 }
@@ -331,9 +375,9 @@ private struct CharacterDesignSheet: View {
                             Text("Flowcy draws each sheet and opening frame from the written design. The video uses the opening frame.")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
-                        sheetView("3D Turnaround", data: studio.board.currentPortrait(person), details: false)
+                        sheetView("3D Turnaround", data: studio.board.currentPortrait(person), instructions: person.turnaroundInstructions, details: false)
                         if studio.board.currentPortrait(person) != nil {
-                            sheetView("Expressions and Details", data: studio.board.currentDetails(person), details: true)
+                            sheetView("Expressions and Details", data: studio.board.currentDetails(person), instructions: person.detailInstructions, details: true)
                         }
                     }
                     .padding(24)
@@ -346,7 +390,9 @@ private struct CharacterDesignSheet: View {
         }
         .frame(minWidth: 620, idealWidth: 900, minHeight: 440, idealHeight: 700, maxHeight: .infinity)
         .overlay(alignment: .bottom) {
-            if studio.drawingDesign == name {
+            if studio.referenceProgress != nil {
+                ReferenceBatchProgress(studio: studio).padding()
+            } else if studio.drawingDesign == name {
                 HStack { ProgressView().controlSize(.small); Text("Drawing reference…") }
                     .padding().background(.regularMaterial, in: Capsule()).padding()
             }
@@ -356,8 +402,13 @@ private struct CharacterDesignSheet: View {
         } message: { Text(studio.error ?? "") }
     }
 
-    @ViewBuilder private func sheetView(_ title: String, data: Data?, details: Bool) -> some View {
-        Text(title).font(.headline)
+    @ViewBuilder private func sheetView(_ title: String, data: Data?, instructions: String?, details: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.headline)
+            RefineReferenceButton(title: title, instructions: instructions, busy: studio.isPlanning || studio.isDrawing) { notes in
+                studio.generateReference(.character(name, details: details), instructions: notes)
+            }
+        }
         if let data, let image = NSImage(data: data) {
             Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(title)
         } else {
@@ -365,6 +416,47 @@ private struct CharacterDesignSheet: View {
                 studio.generateReference(.character(name, details: details))
             }
             .disabled(studio.isPlanning || studio.isDrawing)
+        }
+    }
+}
+
+private struct RefineReferenceButton: View {
+    let title: String
+    let instructions: String?
+    let busy: Bool
+    let generate: (String) -> Void
+    @State private var showing = false
+    @State private var draft = ""
+
+    private var notes: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Button("Refine…", systemImage: "wand.and.stars") {
+            draft = instructions ?? ""
+            showing = true
+        }
+        .controlSize(.small)
+        .accessibilityLabel("Refine \(title)")
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Refine \(title)").font(.headline)
+                TextField("Describe what to change…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(3...7)
+                    .accessibilityLabel("Refinement instructions")
+                HStack {
+                    Spacer()
+                    Button("Cancel", role: .cancel) { showing = false }
+                    Button("Generate") {
+                        showing = false
+                        generate(notes)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || notes.isEmpty || notes == instructions)
+                }
+            }
+            .padding()
+            .frame(width: 340)
         }
     }
 }

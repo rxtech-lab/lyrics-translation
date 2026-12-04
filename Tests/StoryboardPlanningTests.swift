@@ -116,6 +116,150 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(board.clipGenerationPrompt(shot).contains(VideoStyle.painted.medium))
     }
 
+    @MainActor func testRefinementUsesTheSelectedCharacterSheet() throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.imageModel = StoryboardImageModel(provider: .codex)
+        board.cast = [.init(name: "Rei", look: "Two silver hairpins")]
+        let turnaround = StoryboardStudio.DesignReference.character("Rei", details: false)
+        let details = StoryboardStudio.DesignReference.character("Rei", details: true)
+        let shot = VideoStoryboard.Shot(id: "intro", start: 0, end: 4, cast: ["Rei"])
+
+        let initial = try XCTUnwrap(turnaround.request(in: board, instructions: "  Use a navy jacket.\n"))
+        XCTAssertNil(initial.reference)
+        XCTAssertEqual(initial.instructions, "Use a navy jacket.")
+        XCTAssertTrue(initial.prompt.contains("Use a navy jacket."))
+        XCTAssertNil(details.request(in: board, instructions: "Emphasize the eyes."))
+        XCTAssertNil(turnaround.request(in: board, instructions: " \n "))
+
+        board.cast[0].portrait = Data([1])
+        board.cast[0].portraitKey = board.portraitKey(board.cast[0])
+        let originalFrameKey = board.frameKey(shot)
+        XCTAssertEqual(turnaround.request(in: board, instructions: initial.instructions)?.reference, Data([1]))
+        board.cast[0].turnaroundInstructions = initial.instructions
+        board.cast[0].portraitKey = initial.key
+        XCTAssertNotEqual(originalFrameKey, board.frameKey(shot))
+
+        let firstDetail = try XCTUnwrap(details.request(in: board, instructions: "Emphasize the eyes."))
+        XCTAssertEqual(firstDetail.reference, Data([1]))
+        board.cast[0].detailInstructions = firstDetail.instructions
+        board.cast[0].detailSheet = Data([2])
+        board.cast[0].detailSheetKey = firstDetail.key
+        let reopened = try JSONDecoder().decode(VideoStoryboard.self, from: JSONEncoder().encode(board))
+        let revisedDetail = try XCTUnwrap(details.request(in: reopened, instructions: "Add a singing expression."))
+        XCTAssertEqual(revisedDetail.reference, Data([2]))
+        XCTAssertTrue(revisedDetail.prompt.contains("Add a singing expression."))
+        XCTAssertNotEqual(revisedDetail.key, firstDetail.key)
+        XCTAssertEqual(reopened.currentDetails(reopened.cast[0]), Data([2]))
+        XCTAssertEqual(turnaround.request(in: reopened)?.key, initial.key)
+    }
+
+    @MainActor func testRefineSceneReplacesOnlyItsReferenceAfterSuccess() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.imageModel = StoryboardImageModel(provider: .codex)
+        var bridge = VideoStoryboard.SceneDesign(name: "Bridge", look: "Morning light", reference: Data([1]))
+        bridge.referenceKey = board.sceneDesignKey(bridge)
+        var platform = VideoStoryboard.SceneDesign(name: "Platform", look: "Wet tiles", reference: Data([2]))
+        platform.referenceKey = board.sceneDesignKey(platform)
+        board.sceneDesigns = [bridge, platform]
+        let shot = VideoStoryboard.Shot(id: "intro", start: 0, setting: bridge.name)
+        let target = StoryboardStudio.DesignReference.scene(bridge.name)
+        XCTAssertNil(target.request(in: board, instructions: "  \n"))
+
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Journey", lines: [], duration: 8)
+        studio.generateReference(target, instructions: "Add fog") { _ in throw ArtworkError("Try again") }
+        await studio.waitForMedia()
+        XCTAssertEqual(studio.board.sceneDesigns, [bridge, platform])
+        studio.error = nil
+        studio.generateReference(target, instructions: " Add fog ") { request in
+            XCTAssertEqual(request.name, bridge.name)
+            XCTAssertEqual(request.reference, bridge.reference)
+            XCTAssertTrue(request.prompt.contains("Morning light"))
+            XCTAssertTrue(request.prompt.contains("Add fog"))
+            XCTAssertEqual(studio.board.sceneDesigns, [bridge, platform])
+            return Data([3])
+        }
+        await studio.waitForMedia()
+        XCTAssertNil(studio.error)
+        let saved = try XCTUnwrap(song.storyboards.first)
+        let reopened = try JSONDecoder().decode(VideoStoryboard.self, from: JSONEncoder().encode(saved))
+        let result = try XCTUnwrap(reopened.sceneDesigns?.first)
+        XCTAssertEqual(result.referenceInstructions, "Add fog")
+        XCTAssertEqual(reopened.currentSceneReference(result), Data([3]))
+        XCTAssertEqual(reopened.sceneDesigns?.last, platform)
+        XCTAssertNotEqual(reopened.frameKey(shot), board.frameKey(shot))
+        XCTAssertTrue(studio.missingReferenceGroups.isEmpty)
+    }
+
+    @MainActor func testGenerateAllReferencesPreservesCurrentArtAndRetriesFailedDesigns() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.imageGeneration = .init(parallelWorkers: 2)
+        board.cast = [.init(name: "Rei", look: "Hairpins"), .init(name: "Ari", look: "Scarf")]
+        board.cast[1].portraitKey = board.portraitKey(board.cast[1])
+        board.cast[1].portrait = Data([42])
+        board.sceneDesigns = [.init(name: "Station", look: "Wet tile", reference: Data([0]), referenceKey: "outdated")]
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Journey", lines: [], duration: 8)
+        var calls = [String]()
+        var active = 0
+        studio.generateAllReferences { request in
+            calls.append(request.name)
+            active += 1
+            defer { active -= 1 }
+            XCTAssertLessThanOrEqual(active, 2)
+            try await Task.sleep(for: .milliseconds(5))
+            switch request.name {
+            case "Rei": throw ArtworkError("Turnaround failed")
+            case "Ari": XCTAssertEqual(request.reference, Data([42]))
+            default: XCTAssertEqual(request.name, "Station")
+            }
+            return Data([1])
+        }
+        await studio.waitForMedia()
+        XCTAssertEqual(calls.sorted(), ["Ari", "Rei", "Station"])
+        XCTAssertTrue(studio.error?.contains("Rei") == true)
+        XCTAssertEqual(song.storyboards.first?.sceneDesigns?.first?.reference, Data([1]))
+        XCTAssertEqual(studio.board.cast[1].portrait, Data([42]))
+        XCTAssertEqual(studio.missingReferenceGroups, [[.character("Rei", details: false), .character("Rei", details: true)]])
+
+        var inputs = [Data?]()
+        studio.generateAllReferences { request in
+            inputs.append(request.reference)
+            return Data([UInt8(inputs.count)])
+        }
+        await studio.waitForMedia()
+        XCTAssertEqual(inputs, [nil, Data([1])])
+        XCTAssertTrue(studio.missingReferenceGroups.isEmpty)
+        XCTAssertEqual(song.storyboards.first?.cast.first?.detailSheet, Data([2]))
+        studio.generateAllReferences { _ in XCTFail("All references are current"); return Data() }
+        XCTAssertFalse(studio.isDrawing)
+    }
+
+    @MainActor func testStoppingReferenceBatchKeepsCompletedImages() async {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.imageGeneration = .init(parallelWorkers: 1)
+        board.sceneDesigns = ["Dawn", "Noon", "Dusk"].map { .init(name: $0, look: "Lake") }
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Day", lines: [], duration: 8)
+        var calls = [String]()
+        studio.generateAllReferences { request in
+            calls.append(request.name)
+            if request.name == "Noon" { studio.stopDrawing() }
+            return Data([1])
+        }
+        await studio.waitForMedia()
+        XCTAssertEqual(calls, ["Dawn", "Noon"])
+        XCTAssertEqual(studio.missingReferenceGroups, [[.scene("Noon")], [.scene("Dusk")]])
+        XCTAssertNil(studio.error)
+        XCTAssertNil(studio.referenceProgress)
+    }
+
     func testDesignProposalCanDescribeAnUninhabitedScene() throws {
         var board = VideoStoryboard(track: "Original", look: VideoLook())
         var proposal = VideoStoryboard.DesignProposal(title: "Dawn", concept: "Light reaches the valley.",
