@@ -96,7 +96,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
     private var audioReady: Bool { useAppleMusic && hasAppleMusic || audioFile != nil }
 
     var body: some View {
-        NavigationStack(path: Binding(get: { path }, set: navigate)) {
+        NavigationStack(path: Binding(get: { path }, set: { next in navigate(to: next) })) {
             VideoLibraryView(song: $song, canOpen: audioReady, openVideo: openVideo,
                              openStoryboard: { open($0) })
                 .navigationTitle("Library")
