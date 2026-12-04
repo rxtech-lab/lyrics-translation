@@ -86,6 +86,36 @@ final class StoryboardPlanningTests: XCTestCase {
         }
     }
 
+    @MainActor func testCharacterSheetsAndTextOnlyClipFollowTheSelectedLook() throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(theme: .jpop, style: .anime), direction: "Cold blue light")
+        board.imageModel = StoryboardImageModel(provider: .codex)
+        board.cast = [.init(name: "Rei", look: "Two silver hairpins")]
+        var shot = VideoStoryboard.Shot(id: "intro", start: 0, end: 4, action: "Rei turns.", cast: ["Rei"])
+        shot.picture = "Rei stands beneath a lamp."
+        let details = StoryboardStudio.DesignReference.character("Rei", details: true)
+        XCTAssertNil(details.request(in: board))
+        let turnaround = try XCTUnwrap(StoryboardStudio.DesignReference.character("Rei", details: false).request(in: board))
+        XCTAssertTrue(turnaround.prompt.contains("front, three-quarter, side and back"))
+        XCTAssertTrue(turnaround.prompt.contains("3D character model"))
+        board.cast[0].portrait = Data([1, 2])
+        board.cast[0].portraitKey = turnaround.key
+        let detail = try XCTUnwrap(details.request(in: board))
+        XCTAssertTrue(detail.prompt.contains("Expression and detail sheet"))
+        XCTAssertEqual(detail.reference, board.cast[0].portrait)
+        XCTAssertNotEqual(detail.key, turnaround.key)
+        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: "veo-3", account: "fixture")
+        XCTAssertNil(request.frame)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let prompt = try XCTUnwrap(json["prompt"] as? String)
+        for instruction in [VideoStyle.anime.medium, "J-pop", "Cold blue light", "Two silver hairpins", shot.picture, shot.action] {
+            XCTAssertTrue(prompt.contains(instruction))
+        }
+        board.look.style = .painted
+        XCTAssertNil(details.request(in: board))
+        XCTAssertTrue(board.characterReferences(for: shot).isEmpty)
+        XCTAssertTrue(board.clipGenerationPrompt(shot).contains(VideoStyle.painted.medium))
+    }
+
     func testDesignProposalCanDescribeAnUninhabitedScene() throws {
         var board = VideoStoryboard(track: "Original", look: VideoLook())
         var proposal = VideoStoryboard.DesignProposal(title: "Dawn", concept: "Light reaches the valley.",

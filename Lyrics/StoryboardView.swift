@@ -63,7 +63,7 @@ struct StoryboardView: View {
         .sheet(isPresented: $showingDesigns) {
             NavigationStack {
                 StoryboardDesignReview(studio: studio)
-                    .navigationTitle("Confirmed Designs")
+                    .navigationTitle("Storyboard Designs")
                     .toolbar { Button("Done") { showingDesigns = false } }
             }
             .frame(minWidth: 560, idealWidth: 680, minHeight: 480, idealHeight: 640, maxHeight: .infinity)
@@ -148,21 +148,8 @@ struct StoryboardView: View {
                 if let problem = problems.first {
                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
                 }
-                if studio.board.sceneDesigns != nil {
-                    Button("View Confirmed Designs…", systemImage: "paintpalette") { showingDesigns = true }
-                } else if !studio.board.cast.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 18) {
-                            ForEach(studio.board.cast) { character in
-                                HStack(spacing: 10) {
-                                    StoryboardPicture(data: character.portrait, key: character.portraitKey, drawing: studio.drawing.contains(character.name))
-                                        .frame(width: 84, height: 54).clipShape(RoundedRectangle(cornerRadius: 8))
-                                    Text(character.name).font(.headline)
-                                }
-                            }
-                        }
-                    }
-                    .scrollIndicators(.never)
+                if studio.board.sceneDesigns != nil || !studio.board.cast.isEmpty {
+                    Button("View Designs…", systemImage: "paintpalette") { showingDesigns = true }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 340), spacing: 18, alignment: .top)], alignment: .leading, spacing: 22) {
                     ForEach(studio.board.shots) { shot in
@@ -244,6 +231,7 @@ struct StoryboardView: View {
 private struct StoryboardDesignReview: View {
     let studio: StoryboardStudio
     @State private var confirming = false
+    @State private var selectedCharacter: VideoStoryboard.Character?
 
     var body: some View {
         let board = studio.board
@@ -259,8 +247,17 @@ private struct StoryboardDesignReview: View {
                 Text("Character Designs").font(.title2.bold())
                 if board.cast.isEmpty { Text("This concept has no recurring characters.").foregroundStyle(.secondary) }
                 ForEach(board.cast) { person in
-                    designRow(person.name, look: person.look, target: .character(person.name),
-                              reference: person.portraitKey == board.portraitKey(person) ? person.portrait : nil)
+                    Button { selectedCharacter = person } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(person.name).font(.headline)
+                                Text(person.look).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
                 Text("Scene Designs").font(.title2.bold())
                 ForEach(board.sceneDesigns ?? []) { scene in
@@ -270,6 +267,9 @@ private struct StoryboardDesignReview: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
+        }
+        .sheet(item: $selectedCharacter) { person in
+            CharacterDesignSheet(studio: studio, name: person.name)
         }
         .safeAreaInset(edge: .bottom) {
             if board.needsDesignReview {
@@ -302,6 +302,59 @@ private struct StoryboardDesignReview: View {
                 Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
                     .disabled(studio.isPlanning || studio.isDrawing)
             }
+        }
+    }
+}
+
+private struct CharacterDesignSheet: View {
+    let studio: StoryboardStudio
+    let name: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let person = studio.board.cast.first(where: { $0.name == name }) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(person.look).textSelection(.enabled)
+                        if studio.board.artworkConfiguration.provider == .flowcy {
+                            Text("Flowcy draws each sheet and opening frame from the written design. The video uses the opening frame.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        sheetView("3D Turnaround", data: studio.board.currentPortrait(person), details: false)
+                        if studio.board.currentPortrait(person) != nil {
+                            sheetView("Expressions and Details", data: studio.board.currentDetails(person), details: true)
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(name)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .frame(minWidth: 620, idealWidth: 900, minHeight: 440, idealHeight: 700, maxHeight: .infinity)
+        .overlay(alignment: .bottom) {
+            if studio.drawingDesign == name {
+                HStack { ProgressView().controlSize(.small); Text("Drawing reference…") }
+                    .padding().background(.regularMaterial, in: Capsule()).padding()
+            }
+        }
+        .alert("Character Design", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(studio.error ?? "") }
+    }
+
+    @ViewBuilder private func sheetView(_ title: String, data: Data?, details: Bool) -> some View {
+        Text(title).font(.headline)
+        if let data, let image = NSImage(data: data) {
+            Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(title)
+        } else {
+            Button("Draw \(title)", systemImage: "paintbrush") {
+                studio.generateReference(.character(name, details: details))
+            }
+            .disabled(studio.isPlanning || studio.isDrawing)
         }
     }
 }

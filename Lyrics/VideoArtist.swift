@@ -135,10 +135,11 @@ struct VideoArtist: Sendable {
                 }
             }
         } else {
-            let portraits = Dictionary(board.cast.compactMap { item in item.portrait.map { (item.name, $0) } }, uniquingKeysWith: { first, _ in first })
             for shot in imageShots {
+                let frame = board.hasCurrentFrame(shot) ? shot.frame : nil
+                let characters = frame == nil ? try ArtworkPNG.referenceSheet(board.characterReferences(for: shot)) : nil
                 for (index, plan) in shot.layers.enumerated() {
-                    let reference = shot.frame ?? (plan.role == "subject" ? shot.cast.lazy.compactMap { portraits[$0] }.first : nil)
+                    let reference = frame ?? (plan.role == "subject" ? characters : nil)
                     let prompt = board.layerPrompt(plan, in: shot)
                     jobs.append(Job(shot: shot.id, index: index, attempts: 2) {
                         try await layer(prompt, opaque: plan.role == "background", figure: plan.role == "subject" && !shot.cast.isEmpty, reference: reference)

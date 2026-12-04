@@ -36,7 +36,11 @@ struct FlowcyError: LocalizedError {
     try config.save()
     var board = draft
     board.imageModel = StoryboardImageModel(provider: .flowcy, model: ArtworkModel(id: "board-art", name: "Board Art", chat: false))
+    board.look = VideoLook(theme: .jpop, style: .anime)
+    board.direction = "Use pale blue rim lighting."
+    board.cast = [.init(name: "Rei", look: "Black bob and two silver hairpins")]
     board.shots = Array(board.shots.prefix(3))
+    board.shots[1].cast = ["Rei"]
     board.shots[1].proposedMedium = .video
     board.shots[1].movement = "The singer walks into the spotlight."
     precondition(board.problems.isEmpty)

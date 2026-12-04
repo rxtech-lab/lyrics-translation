@@ -304,6 +304,34 @@ extension ArtworkPNG {
         return try jpeg(image, quality: quality)
     }
 
+    /// Image providers accept a single reference. Tile the cast's sheets in shot order without cropping them.
+    static func referenceSheet(_ sheets: [Data]) throws -> Data? {
+        guard sheets.count > 1 else { return sheets.first }
+        let columns = Int(ceil(sqrt(Double(sheets.count))))
+        let rows = (sheets.count + columns - 1) / columns
+        let cellWidth = max(1, 2560 / columns)
+        let cellHeight = max(1, cellWidth * 9 / 16)
+        guard let context = CGContext(data: nil, width: columns * cellWidth, height: rows * cellHeight,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw ArtworkError("Could not lay out character references.") }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.interpolationQuality = .high
+        for (index, data) in sheets.enumerated() {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: cellWidth] as CFDictionary) else { throw ArtworkError("Could not read a character reference.") }
+            let scale = min(Double(cellWidth) / Double(image.width), Double(cellHeight) / Double(image.height))
+            let width = Double(image.width) * scale, height = Double(image.height) * scale
+            let x = Double(index % columns * cellWidth) + (Double(cellWidth) - width) / 2
+            let y = Double((rows - 1 - index / columns) * cellHeight) + (Double(cellHeight) - height) / 2
+            context.draw(image, in: CGRect(x: x, y: y, width: width, height: height))
+        }
+        guard let result = context.makeImage() else { throw ArtworkError("Could not save character references.") }
+        return try jpeg(result, quality: 0.92)
+    }
+
     /// The start of a clip: the 16:9 part of the picture that the storyboard shows, large enough for a 720p clip.
     static func firstFrame(_ data: Data) throws -> Data {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
