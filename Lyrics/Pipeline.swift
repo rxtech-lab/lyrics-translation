@@ -65,8 +65,9 @@ struct TranslationRhymePlan: Codable {
 
 struct Analysis: Decodable {
     var syllables: Int; var stress: String; var moraCount: Int?; var rhymes: [Rhyme]
+    private(set) var moraBeats: String?
     let hasCompleteRhymeList: Bool
-    enum CodingKeys: String, CodingKey { case syllables, stress, moraCount, rhymes }
+    enum CodingKeys: String, CodingKey { case syllables, stress, moraCount, moraBeats, rhymes }
     /// Lenient: models often send numbers as strings, stress with spaces or "x/" marks, or omit rhymes.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -75,6 +76,7 @@ struct Analysis: Decodable {
         syllables = LenientJSON.int(c, .syllables) ?? stress.count
         moraCount = (try? c.decode(Int.self, forKey: .moraCount))
             ?? (try? c.decode(String.self, forKey: .moraCount)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        moraBeats = (try? c.decode(String.self, forKey: .moraBeats))?.filter { !$0.isWhitespace }
         let entries = try? c.decode([LenientRhyme].self, forKey: .rhymes)
         rhymes = entries?.compactMap(\.value) ?? []
         hasCompleteRhymeList = entries?.allSatisfy { $0.hasCompleteEvidence } ?? false
@@ -724,10 +726,14 @@ enum PipelineError: LocalizedError {
         let japanese = morae != nil || JapaneseMeter.isJapanese(original, trackText: trackText)
         let rhythmRequest: String
         if japanese {
-            let countInstruction = morae.map { "The Japanese original has \($0.count) morae." }
+            let countInstruction = morae.map { "The Japanese original has \($0.count) morae in this order: \($0.joined(separator: " · "))." }
                 ?? "Estimate the mora count of the entire sung line using its Japanese pronunciation in context."
             let countField = morae == nil ? #""moraCount":7,"# : ""
-            rhythmRequest = countInstruction + #" Analyze the Japanese rhyme sounds. Return JSON only: {\#(countField)"rhymes":[{"words":"こと / おと","sound":"oto","relatedLines":[\#(index + 2)]}]}."#
+            rhythmRequest = countInstruction + """
+             Estimate a plausible sung beat pattern from the Japanese phrasing. In moraBeats give exactly one digit per mora in order:
+            1 for a strong beat and 0 for a weak beat. Estimate rhythmic emphasis, not lexical pitch accent or recording timestamps.
+            Analyze the Japanese rhyme sounds. Return JSON only: {\(countField)"moraBeats":"<binary pattern>","rhymes":[{"words":"こと / おと","sound":"oto","relatedLines":[\(index + 2)]}]}.
+            """
         } else {
             rhythmRequest = #"Estimate the source meter with one 0/1 stress value per syllable. Return JSON only: {"syllables":8,"stress":"01010101","rhymes":[{"words":"night / light","sound":"aɪt","relatedLines":[\#(index + 2)]}]}."#
         }
@@ -746,11 +752,15 @@ enum PipelineError: LocalizedError {
             guard let count = morae?.count ?? analysis.moraCount, count > 0 else {
                 throw PipelineError.invalid("Missing Japanese mora count.")
             }
+            guard let beats = analysis.moraBeats, beats.count == count,
+                  beats.allSatisfy({ $0 == "0" || $0 == "1" }) else {
+                throw PipelineError.invalid("Expected one beat estimate per mora (\(count) total) for line \(index + 1).")
+            }
             analysis.moraCount = count
             analysis.syllables = 0
-            analysis.stress = ""
+            analysis.stress = beats
             let pronunciation = morae.map { " (" + $0.joined(separator: " · ") + ")" } ?? ""
-            let guidance = "The Japanese original has \(count) morae\(pronunciation). Fit the target lyric's phrasing to that timing."
+            let guidance = "The Japanese original has \(count) morae\(pronunciation). Estimated beats: \(beats) (1 strong, 0 weak). Fit the target lyric's phrasing to this pattern."
             let findings = String(decoding: try JSONEncoder().encode(analysis.rhymes), as: UTF8.self)
             return (analysis, findings, guidance)
         }

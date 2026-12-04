@@ -232,7 +232,7 @@ tests = r'''
         assert(!stopped.calls.contains { $0.hasPrefix("Line 2") })
         // Use the local Japanese reading when available and the model's mora estimate for mixed lyrics.
         let meterSong = Song(lines: [
-            Line(original: "でもそれでいい", translated: "也可以", syllables: 3, stress: "010"),
+            Line(original: "ああいつものように", translated: "如往常", syllables: 3, stress: "010"),
             Line(original: "Hello いいね"),
             Line(original: "A line in English", moraCount: 3)
         ])
@@ -240,24 +240,46 @@ tests = r'''
         let meterPipeline = Pipeline()
         meterPipeline.failRhyme = false
         meterPipeline.interruptSecondLine = false
+        meterPipeline.rhythmReply = { step in
+            switch step {
+            case "Line 1 · Rhythm": return #"{"moraBeats":"10 100 1010","rhymes":[]}"#
+            case "Line 2 · Rhythm": return #"{"moraCount":6,"moraBeats":"100101","rhymes":[]}"#
+            default: return nil
+            }
+        }
         meterPipeline.start(song: meterBinding)
         await meterPipeline.wait()
         assert(meterBinding.wrappedValue.jobs[0].state == .completed)
         let analyzed = meterBinding.wrappedValue.lines
-        assert(analyzed.map(\.moraCount) == [7, 12, nil])
+        assert(analyzed.map(\.moraCount) == [9, 6, nil])
         assert(analyzed.map(\.syllables) == [0, 0, 8])
-        assert(analyzed.map(\.stress) == ["", "", "01010101"])
+        assert(analyzed.map(\.stress) == ["101001010", "100101", "01010101"])
         let prompts = Dictionary(uniqueKeysWithValues: zip(meterPipeline.calls, meterPipeline.prompts))
-        assert(prompts["Line 1 · Rhythm"]!.contains("7 morae"))
+        assert(prompts["Line 1 · Rhythm"]!.contains("9 morae in this order: あ · あ · い · つ · も · の · よ · う · に"))
+        assert(prompts["Line 1 · Rhythm"]!.contains("one digit per mora"))
         assert(prompts["Line 2 · Rhythm"]!.contains(#""moraCount":"#))
         assert(prompts["Line 3 · Rhythm"]!.contains("per syllable"))
         for stage in ["Draft", "Review", "Revise"] {
             let local = prompts["Line 1 · \(stage)"]!
-            assert(local.contains("7 morae") && !local.contains("01010101"))
-            assert(prompts["Line 2 · \(stage)"]!.contains("12 morae"))
+            assert(local.contains("9 morae") && local.contains("Estimated beats: 101001010"))
+            assert(prompts["Line 2 · \(stage)"]!.contains("6 morae"))
             assert(prompts["Line 3 · \(stage)"]!.contains("01010101"))
         }
-        print("Local Japanese meter, mixed-language meter and English stress checks passed")
+        let selectedLine = analyzed[0].id
+        let analysisOnly = Pipeline()
+        for reply in [#"{"rhymes":[]}"#, #"{"moraBeats":"10","rhymes":[]}"#,
+                      #"{"moraBeats":"10?001010","rhymes":[]}"#] {
+            analysisOnly.rhythmReply = { _ in reply }
+            analysisOnly.analyze(song: meterBinding, lines: [selectedLine])
+            await analysisOnly.wait()
+            assert(analysisOnly.error?.contains("one beat estimate per mora") == true)
+            assert(meterBinding.wrappedValue.lines[0].stress == "101001010")
+        }
+        analysisOnly.rhythmReply = { _ in #"{"moraBeats":"100010010","rhymes":[]}"# }
+        analysisOnly.analyze(song: meterBinding, lines: [selectedLine])
+        await analysisOnly.wait()
+        assert(analysisOnly.error == nil && meterBinding.wrappedValue.lines[0].stress == "100010010")
+        print("Japanese beats, reanalysis, mixed-language meter and English stress checks passed")
         print("Translation continuation, transport retry, resume and cancellation checks passed")
     }
 }

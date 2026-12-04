@@ -194,46 +194,59 @@ struct LineDetailView: View {
                 }
             }
             if let japanese {
-                if !japanese.morae.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(japanese.morae.enumerated()), id: \.offset) { _, mora in
-                                Text(verbatim: mora)
-                                    .font(.body.weight(.medium))
-                                    .padding(.horizontal, 6).frame(minWidth: 28, minHeight: 28)
-                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                if let beats = japanese.beats {
+                    beatChart(beats, morae: japanese.morae)
+                } else {
+                    if !japanese.morae.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(japanese.morae.enumerated()), id: \.offset) { _, mora in
+                                    Text(verbatim: mora)
+                                        .font(.body.weight(.medium))
+                                        .padding(.horizontal, 6).frame(minWidth: 28, minHeight: 28)
+                                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                                }
                             }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("Mora sequence: \(japanese.morae.joined(separator: ", "))")
                         }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Mora sequence: \(japanese.morae.joined(separator: ", "))")
                     }
-                } else if japanese.count == nil {
-                    Text("Analyze the line to estimate its mora count.").font(.callout).foregroundStyle(.secondary)
+                    Button("Estimate beats…", action: onAnalyze)
+                        .buttonStyle(.link).disabled(busy)
                 }
             } else if line.stress.isEmpty {
                 Text(line.syllables > 0 ? "No stress pattern recorded." : "Analyze the line to see its estimated meter.").font(.callout).foregroundStyle(.secondary)
             } else {
-                ScrollView(.horizontal) {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        ForEach(Array(line.stress.enumerated()), id: \.offset) { index, beat in
-                            let stressed = beat == "1"
-                            VStack(spacing: 6) {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(stressed ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary))
-                                    .frame(width: 18, height: stressed ? 44 : 20)
+                beatChart(line.stress)
+            }
+        }
+    }
+
+    private func beatChart(_ pattern: String, morae: [String]? = nil) -> some View {
+        let japanese = morae != nil
+        return VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    ForEach(Array(pattern.enumerated()), id: \.offset) { index, beat in
+                        let strong = beat == "1"
+                        VStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(strong ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary))
+                                .frame(width: 18, height: strong ? 44 : 20)
+                            if let morae, morae.indices.contains(index) {
+                                Text(verbatim: morae[index]).font(.body.weight(.medium))
+                            } else {
                                 Text("\(index + 1)").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                     }
-                    .frame(height: 64, alignment: .bottom)
-                    .accessibilityElement()
-                    .accessibilityLabel("Stress pattern \(line.stress)")
                 }
-                .frame(height: 80)
-                HStack(spacing: 14) {
-                    Legend(style: AnyShapeStyle(.tint), title: "Stressed")
-                    Legend(style: AnyShapeStyle(.quaternary), title: "Unstressed")
-                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(japanese ? "Estimated mora beats \(pattern)" : "Stress pattern \(pattern)")
+            }
+            HStack(spacing: 14) {
+                Legend(style: AnyShapeStyle(.tint), title: japanese ? "Strong beat" : "Stressed")
+                Legend(style: AnyShapeStyle(.quaternary), title: japanese ? "Weak beat" : "Unstressed")
             }
         }
     }

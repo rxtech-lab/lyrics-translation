@@ -363,7 +363,7 @@ struct ShareLyricsSheet: View {
                 var published = line
                 published.moraCount = meter.count
                 published.syllables = 0
-                published.stress = ""
+                published.stress = meter.beats ?? ""
                 return published
             }
             let encodedLines = try JSONEncoder().encode(publicationLines)
