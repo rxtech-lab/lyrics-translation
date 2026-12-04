@@ -17,7 +17,7 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
  const [focus,setFocus]=useState<Focus|null>(null),[enabled,setEnabled]=useState(true);
  useEffect(()=>{try{if(localStorage.getItem(storageKey)==='off')setEnabled(false);}catch{}},[]);
  const toggle=(on:boolean)=>{setEnabled(on);if(!on)setFocus(null);try{localStorage.setItem(storageKey,on?'on':'off');}catch{}};
- const hasAnalysis=lines.some(l=>(l.syllables||0)>0||!!l.stress||(l.rhymes?.length||0)>0);
+ const hasAnalysis=lines.some(l=>(l.moraCount ?? (l.syllables || l.stress?.length || 0))>0 || !!l.rhymes?.length);
  const marked=new Set(highlighted);
 
  // Words to colour in each line for the hovered line (and, if hovering one row, just that rhyme).
@@ -45,8 +45,12 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
   </label>
  </div>}
  <div className={`lyrics${enabled?'':' analysis-off'}`}>{lines.map((l,i)=>{
-  const rhymes=l.rhymes||[],stress=(l.stress||'').replace(/[^01]/g,''),syllables=l.syllables||stress.length;
-  const analyzed=enabled&&(syllables>0||rhymes.length>0),words=highlights.get(i);
+  const rhymes=l.rhymes||[];
+  const usesMorae=l.moraCount != null;
+  const stress=usesMorae ? '' : (l.stress||'').replace(/[^01]/g,'');
+  const count=l.moraCount ?? (l.syllables || stress.length);
+  const unit=usesMorae ? (count===1?'mora':'morae') : (count===1?'syllable':'syllables');
+  const analyzed=enabled&&(count>0||rhymes.length>0),words=highlights.get(i);
   return <article key={i} id={`line-${i+1}`}
    className={`translation-line${analyzed?' has-analysis':''}${related.has(i)?' is-rhyme-partner':''}${focus?.line===i?' is-analysis-open':''}`}
    style={marked.has(i+1)?{background:'#fff0b3',color:'#222',borderRadius:12,boxShadow:'inset 4px 0 #d4a017'}:undefined}
@@ -59,7 +63,7 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
    <div className="line-context">
     <span className="line-number">{String(i+1).padStart(2,'0')}</span>
     {(l.speaker||l.section)&&<small>{[l.section,l.speaker].filter(Boolean).join(' · ')}</small>}
-    {analyzed&&<span className="analysis-hint" aria-hidden="true">{syllables>0&&`${syllables} syl`}{syllables>0&&rhymes.length>0&&' · '}{rhymes.length>0&&`${rhymes.length} rhyme${rhymes.length===1?'':'s'}`}</span>}
+    {analyzed&&<span className="analysis-hint" aria-hidden="true">{count>0&&`${count} ${usesMorae?unit:'syl'}`}{count>0&&rhymes.length>0&&' · '}{rhymes.length>0&&`${rhymes.length} rhyme${rhymes.length===1?'':'s'}`}</span>}
    </div>
    <p className="original"><Words text={l.original} colors={words}/></p>
    <p className="translation">{l.translated}</p>
@@ -70,11 +74,13 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
      if(article?.contains(document.activeElement))(document.activeElement as HTMLElement)?.blur();
      setFocus(null);
     }}>Unpin</button>
-    {syllables>0&&<section className="analysis-card meter-card">
-     <div className="analysis-card-head"><span><MeterIcon/>Estimated meter</span><span className="analysis-count"><strong>{syllables}</strong> {syllables===1?'syllable':'syllables'}</span></div>
-     {stress?<>
-      <div className="meter-bars" role="img" aria-label={`Stress pattern ${stress}`}>{[...stress].map((beat,b)=><div key={b} className="meter-beat"><i className={beat==='1'?'is-stressed':''}/><span>{b+1}</span></div>)}</div>
-      <div className="meter-legend"><span><i className="is-stressed"/>Stressed</span><span><i/>Unstressed</span></div>
+    {count>0&&<section className="analysis-card meter-card">
+     <div className="analysis-card-head"><span><MeterIcon/>Estimated meter</span><span className="analysis-count"><strong>{count}</strong> {unit}</span></div>
+     {usesMorae || stress ? <>
+      <div className="meter-bars" role="img" aria-label={usesMorae ? `${count} ${unit}` : `Stress pattern ${stress}`}>
+       {Array.from({length:usesMorae ? count : stress.length}, (_,b)=><div key={b} className="meter-beat"><i className={stress[b]==='1'?'is-stressed':''}/><span>{b+1}</span></div>)}
+      </div>
+      {!usesMorae && <div className="meter-legend"><span><i className="is-stressed"/>Stressed</span><span><i/>Unstressed</span></div>}
      </>:<p className="analysis-empty">No stress pattern yet.</p>}
     </section>}
     {rhymes.length>0&&<section className="analysis-card rhyme-card">

@@ -1,12 +1,13 @@
 import Foundation
 
 enum LocalCache: String, CaseIterable, Identifiable, Sendable {
-    case network, waveforms, videoFiles, compiledVideo, temporaryFiles
+    case network, waveforms, sceneArtwork, videoFiles, compiledVideo, temporaryFiles
     var id: String { rawValue }
     var title: String {
         switch self {
         case .network: "Network"
         case .waveforms: "Waveforms"
+        case .sceneArtwork: "Scene Artwork"
         case .videoFiles: "Video Files"
         case .compiledVideo: "Compiled Videos"
         case .temporaryFiles: "Temporary Files"
@@ -16,6 +17,7 @@ enum LocalCache: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .network: "network"
         case .waveforms: "waveform"
+        case .sceneArtwork: "photo.stack"
         case .videoFiles, .compiledVideo: "film"
         case .temporaryFiles: "doc"
         }
@@ -24,6 +26,7 @@ enum LocalCache: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .network: "Cached web responses and downloaded artwork."
         case .waveforms: "Recorded waveforms. Listen to the recording again to rebuild them."
+        case .sceneArtwork: "Painted music video layers, kept so an interrupted video can continue. Finished videos have their own copies."
         case .videoFiles: "Temporary previews, audio copies, render workspaces, and videos prepared for upload."
         case .compiledVideo: "Legacy compiled video scripts from earlier versions of LyricStudio and other apps that shared the cache."
         case .temporaryFiles: "Temporary artwork and exported sharing images."
@@ -51,6 +54,9 @@ struct LocalCacheFiles: Sendable {
         case .waveforms:
             root = support.appendingPathComponent("LyricStudio/Waveforms")
             expected = support.resolvingSymlinksInPath().appendingPathComponent("LyricStudio/Waveforms")
+        case .sceneArtwork:
+            root = caches.appendingPathComponent("LyricStudio/VideoArtwork")
+            expected = caches.resolvingSymlinksInPath().appendingPathComponent("LyricStudio/VideoArtwork")
         case .compiledVideo:
             root = caches.appendingPathComponent("app.rxlab.RxRemotion/compiled")
             expected = caches.resolvingSymlinksInPath().appendingPathComponent("app.rxlab.RxRemotion/compiled")
@@ -68,6 +74,7 @@ struct LocalCacheFiles: Sendable {
                 return url.lastPathComponent.hasPrefix("LyricArtwork-")
                     || (url.pathExtension == "png" && ["Lyrics-", "Usage-"].contains { url.lastPathComponent.hasPrefix($0) })
             case .waveforms: return url.pathExtension == "waveform"
+            case .sceneArtwork: return ["jpg", "png"].contains(url.pathExtension)
             case .compiledVideo: return url.pathExtension == "json"
             case .network: return false
             }

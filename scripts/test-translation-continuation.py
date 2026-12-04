@@ -3,14 +3,21 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-source = (Path(__file__).resolve().parents[1] / "Lyrics/Pipeline.swift").read_text()
+lyrics = Path(__file__).resolve().parents[1] / "Lyrics"
+source = (lyrics / "Pipeline.swift").read_text()
+karaoke = (lyrics / "Karaoke.swift").read_text()
+readings = (karaoke[karaoke.index("struct TimedWord:"):karaoke.index("struct KaraokeReadingPicker:")]
+            + karaoke[karaoke.index("extension TimedWord {"):karaoke.index("extension LyricLine {")])
 models = source[source.index("struct FormattedLyrics:"):source.index("@MainActor @Observable")]
 jobs = source[source.index("    private func updateJob("):source.index("    private var task:")]
 start = source[source.index("    func start(song:"):source.index("\n}\n\n\n/// Conservative Mandarin")]
 checker = source[source.index("enum MandarinRhyme {"):]
 harness = r'''
 import Foundation
+import NaturalLanguage
 struct Rhyme: Codable { var words: String; var sound: String; var relatedLines: [Int] }
+typealias AgentSetting = Int
+typealias LyricLine = Line
 @MainActor final class Box<T> { var value: T; init(_ value: T) { self.value = value } }
 @MainActor struct Binding<T> {
     let box: Box<T>
@@ -25,6 +32,7 @@ struct Line {
     var approved = false
     var translationTiming: Int?
     var syllables = 0
+    var moraCount: Int?
     var stress = ""
     var comment = ""
 }
@@ -52,6 +60,7 @@ struct Song {
     var agents = [0, 1, 2, 3, 4]
     mutating func checkpoint(_ title: String) {}
     mutating func setRhymes(_ rhymes: [Rhyme], at index: Int) {}
+    mutating func replaceAnalysisRhymes(_ rhymes: [Int: [Rhyme]]) {}
 }
 @MainActor final class Pipeline {
     var running = false
@@ -69,6 +78,7 @@ struct Song {
     var failRhyme = true
     var interruptSecondLine = true
     var cancelAtLastCheck = false
+    var rhythmReply: ((String) -> String?)?
     var calls: [String] = []
     var prompts: [String] = []
     func beginUsage(_ title: String, song: Binding<Song>) {}
@@ -79,11 +89,12 @@ struct Song {
         if step == "Direction" { return "Direction" }
         if step == "Rhyme plan" { return #"{"groups":[],"conflicts":[]}"# }
         if step.hasSuffix("Rhythm") {
+            if let reply = rhythmReply?(step) { return reply }
             if step.hasPrefix("Line 2"), interruptSecondLine {
                 interruptSecondLine = false
                 throw PipelineError.invalid("Simulated transport failure")
             }
-            return #"{"syllables":8,"stress":"01010101","rhymes":[]}"#
+            return #"{"syllables":8,"stress":"01010101","moraCount":12,"rhymes":[]}"#
         }
         if step.hasSuffix("Rhyme check") {
             if step.hasPrefix("Line 1"), failRhyme {
@@ -100,9 +111,57 @@ tests = r'''
 }
 @main struct Checks {
     @MainActor static func main() async {
+        let japaneseContext = "でもそれでいい。きょうはどこに行こうか。"
+        let readings = [
+            ("でもそれでいい", ["で", "も", "そ", "れ", "で", "い", "い"]),
+            ("「キャット」、ｽｰﾊﾟｰ！", ["きゃ", "っ", "と", "す", "ー", "ぱ", "ー"]),
+            ("しんぶん・です", ["し", "ん", "ぶ", "ん", "で", "す"]),
+            ("繰り返し", ["く", "り", "か", "え", "し"]),
+            ("本屋", ["ほ", "ん", "や"])
+        ]
+        for (line, expected) in readings {
+            let actual = JapaneseMeter.morae(for: line, trackText: japaneseContext)
+            precondition(actual == expected, "\(line): expected \(expected), got \(String(describing: actual))")
+        }
+        for line in ["Hello", "안녕하세요", "也可以。", "、・", "いいね baby"] {
+            precondition(JapaneseMeter.morae(for: line, trackText: line) == nil, line)
+        }
         let binding = Binding(box: Box(Song()))
         let pipeline = Pipeline()
         let ids = Set(binding.wrappedValue.lines.map(\.id))
+        let analysisBinding = Binding(box: Box(Song(lines: [
+            Line(original: "West", syllables: 9), Line(original: "Rest", syllables: 7)
+        ])))
+        let analyzer = Pipeline()
+        let analysisIDs = Set(analysisBinding.wrappedValue.lines.map(\.id))
+        analyzer.interruptSecondLine = false
+        let incompleteReplies = [
+            "{}",
+            #"{"syllables":1,"stress":"1","rhymes":[{"words":"west / rest","sound":"est"}]}"#,
+            #"{"syllables":1,"stress":"1","rhymes":[{"words":"west / rest","sound":"est","relatedLines":1e99}]}"#
+        ]
+        for reply in incompleteReplies {
+            analyzer.rhythmReply = { $0 == "Line 2 · Rhythm" ? reply : nil }
+            analyzer.analyze(song: analysisBinding, lines: analysisIDs)
+            await analyzer.wait()
+            assert(analyzer.error != nil && analysisBinding.wrappedValue.lines.map(\.syllables) == [9, 7])
+        }
+        analyzer.rhythmReply = { step in
+            if step == "Line 2 · Rhythm" { analyzer.task?.cancel() }
+            return nil
+        }
+        analyzer.analyze(song: analysisBinding, lines: analysisIDs)
+        await analyzer.wait()
+        assert(!analyzer.running && analysisBinding.wrappedValue.lines.map(\.syllables) == [9, 7])
+        analyzer.rhythmReply = { step in
+            if step == "Line 2 · Rhythm" { analysisBinding.wrappedValue.lines.reverse() }
+            return nil
+        }
+        analyzer.analyze(song: analysisBinding, lines: analysisIDs)
+        await analyzer.wait()
+        assert(analysisBinding.wrappedValue.lines.map(\.syllables) == [7, 9])
+        assert(analyzer.error != nil && analysisBinding.wrappedValue.jobs.isEmpty)
+        print("Standalone analysis preserved prior results on malformed output, cancellation and reordered source")
         // Existing translations must survive a failed verification.
         pipeline.start(song: binding, retryIDs: ids)
         await pipeline.wait()
@@ -139,6 +198,34 @@ tests = r'''
         assert(stoppedBinding.wrappedValue.jobs[0].state == .stopped)
         assert(stoppedBinding.wrappedValue.jobs[0].pendingIDs.count == 3)
         assert(!stopped.calls.contains { $0.hasPrefix("Line 2") })
+        // Use the local Japanese reading when available and the model's mora estimate for mixed lyrics.
+        let meterSong = Song(lines: [
+            Line(original: "でもそれでいい", translated: "也可以", syllables: 3, stress: "010"),
+            Line(original: "Hello いいね"),
+            Line(original: "A line in English", moraCount: 3)
+        ])
+        let meterBinding = Binding(box: Box(meterSong))
+        let meterPipeline = Pipeline()
+        meterPipeline.failRhyme = false
+        meterPipeline.interruptSecondLine = false
+        meterPipeline.start(song: meterBinding)
+        await meterPipeline.wait()
+        assert(meterBinding.wrappedValue.jobs[0].state == .completed)
+        let analyzed = meterBinding.wrappedValue.lines
+        assert(analyzed.map(\.moraCount) == [7, 12, nil])
+        assert(analyzed.map(\.syllables) == [0, 0, 8])
+        assert(analyzed.map(\.stress) == ["", "", "01010101"])
+        let prompts = Dictionary(uniqueKeysWithValues: zip(meterPipeline.calls, meterPipeline.prompts))
+        assert(prompts["Line 1 · Rhythm"]!.contains("7 morae"))
+        assert(prompts["Line 2 · Rhythm"]!.contains(#""moraCount":"#))
+        assert(prompts["Line 3 · Rhythm"]!.contains("per syllable"))
+        for stage in ["Draft", "Review", "Revise"] {
+            let local = prompts["Line 1 · \(stage)"]!
+            assert(local.contains("7 morae") && !local.contains("01010101"))
+            assert(prompts["Line 2 · \(stage)"]!.contains("12 morae"))
+            assert(prompts["Line 3 · \(stage)"]!.contains("01010101"))
+        }
+        print("Local Japanese meter, mixed-language meter and English stress checks passed")
         print("Translation continuation, transport retry, resume and cancellation checks passed")
     }
 }
@@ -146,8 +233,8 @@ tests = r'''
 with tempfile.TemporaryDirectory() as folder:
     path = Path(folder) / "checks.swift"
     prelude, pipeline = harness.split("@MainActor final class Pipeline", 1)
-    path.write_text(prelude + models + "@MainActor final class Pipeline" + pipeline + jobs + start + tests + checker)
+    path.write_text(prelude + readings + models + "@MainActor final class Pipeline" + pipeline + jobs + start + tests + checker)
     binary = Path(folder) / "checks"
-    subprocess.run(["swiftc", "-parse-as-library", "-module-cache-path",
+    subprocess.run(["swiftc", "-parse-as-library", "-enable-bare-slash-regex", "-module-cache-path",
                     "/tmp/lyric-translation-test-cache", str(path), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

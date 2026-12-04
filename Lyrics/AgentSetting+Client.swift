@@ -2,6 +2,12 @@ import Foundation
 import RxAgentSDK
 
 extension AgentSetting {
+    func toolPermissions(fallback: any PermissionResolving) -> (mode: PermissionMode, resolver: any PermissionResolving) {
+        // ACP adapters send approval requests back to the host even in bypass mode.
+        if provider == "ACP" { return (.bypassPermissions, AllowAllPermissions()) }
+        return (.default, fallback)
+    }
+
     func client(imageGeneration: Bool = false) throws -> any AgentClient {
         switch provider {
         case "Claude Code":

@@ -146,6 +146,59 @@ final class MotionVideoEngine {
         }
     }
 
+    /// Renders scattered frames at half size and lays them out on contact sheets of twelve, in `frames` order.
+    func renderSheets(project: MotionVideoPreparedProject, frames: [Int], labels: [String], to directory: URL) async throws -> [URL] {
+        let composition = try project.composition()
+        // Frames must ascend for the pipeline; a label can be empty for frames that are only test-rendered.
+        let wanted = zip(frames, labels).map { (frame: min(max(0, $0), composition.durationInFrames - 1), label: $1) }.sorted { $0.frame < $1.frame }
+        let cancellation = Cancellation()
+        do {
+            return try await withTaskCancellationHandler {
+                try await Self.work(on: renderQueue) {
+                    let unique = Array(Set(wanted.map(\.frame))).sorted()
+                    let size = try Renderer.pixelSize(width: composition.width, height: composition.height, scale: 0.5)
+                    var cells: [(String, CGImage)] = []
+                    try FramePipeline.run(bundle: project.bundle, composition: composition, frames: unique, props: "{}",
+                                          options: .init(workers: 4, backend: .cpu, scale: 0.5)) { rendered in
+                        try cancellation.check()
+                        guard let item = wanted.first(where: { $0.frame == rendered.frame && !$0.label.isEmpty }) else { return }
+                        cells.append((item.label, try Self.image(rendered.pixels, width: size.width, height: size.height)))
+                    }
+                    return try stride(from: 0, to: cells.count, by: 12).map { start in
+                        let url = directory.appendingPathComponent("check-\(start / 12 + 1).jpg")
+                        try Self.writeSheet(Array(cells[start..<min(cells.count, start + 12)]), to: url)
+                        return url
+                    }
+                }
+            } onCancel: { cancellation.cancel() }
+        } catch let error as CancellationError { throw error }
+        catch { throw MotionVideoError.rendering(Self.message(error)) }
+    }
+
+    private nonisolated static func writeSheet(_ cells: [(String, CGImage)], to output: URL) throws {
+        let columns = 3, width = 640, height = 360, caption = 30
+        let rows = (cells.count + columns - 1) / columns, total = rows * (height + caption)
+        guard let context = CGContext(data: nil, width: columns * width, height: total, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw MotionVideoError.rendering("Cannot create the contact sheet.")
+        }
+        for (index, cell) in cells.enumerated() {
+            let x = index % columns * width, y = total - (index / columns + 1) * (height + caption)
+            context.draw(cell.1, in: CGRect(x: x, y: y + caption, width: width, height: height))
+            context.textPosition = CGPoint(x: x + 8, y: y + 9)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .init(kCTFontAttributeName as String): CTFontCreateWithName("Menlo" as CFString, 16, nil),
+                .init(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)]
+            CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: cell.0, attributes: attributes)), context)
+        }
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw MotionVideoError.rendering("Cannot create the contact sheet.")
+        }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw MotionVideoError.rendering("Cannot write the contact sheet.") }
+    }
+
     func renderMovie(project: MotionVideoPreparedProject, to output: URL, settings: MotionVideoRenderSettings,
                      onProgress: @escaping @MainActor (MotionVideoProgress) -> Void) async throws {
         let composition = try project.composition()
@@ -253,15 +306,22 @@ final class MotionVideoEngine {
         return scope.split(separator: "\n").joined() + bundle
     }
 
-    private nonisolated static func writePNG(_ pixels: Data, width: Int, height: Int, to output: URL) throws {
+    private nonisolated static func image(_ pixels: Data, width: Int, height: Int) throws -> CGImage {
         guard pixels.count == width * height * 4,
               let colors = CGColorSpace(name: CGColorSpace.sRGB),
               let provider = CGDataProvider(data: pixels as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                   bytesPerRow: width * 4, space: colors,
                                   bitmapInfo: .init(rawValue: CGImageAlphaInfo.last.rawValue), provider: provider,
-                                  decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-              let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                                  decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+            throw MotionVideoError.rendering("Cannot encode the still frame.")
+        }
+        return image
+    }
+
+    private nonisolated static func writePNG(_ pixels: Data, width: Int, height: Int, to output: URL) throws {
+        let image = try image(pixels, width: width, height: height)
+        guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw MotionVideoError.rendering("Cannot encode the still frame.")
         }
         CGImageDestinationAddImage(destination, image, nil)

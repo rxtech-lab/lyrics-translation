@@ -19,6 +19,7 @@ struct LineDetailView: View {
     var onReview: () -> Void
     var onTranslate: () -> Void
     var onTranslateWithInstructions: () -> Void
+    var onAnalyze: () -> Void
     var onEditTranslation: () -> Void
     var onDeleteTranslation: () -> Void
     var onSelectLine: (Int) -> Void
@@ -181,15 +182,36 @@ struct LineDetailView: View {
     // MARK: Meter
 
     var meterCard: some View {
-        Card {
+        let japanese = line.japaneseMeter(trackText: lines.map(\.original).joined(separator: "\n"))
+        return Card {
             HStack(alignment: .firstTextBaseline) {
                 SectionLabel(title: "Estimated meter", systemImage: "waveform")
                 Spacer()
-                Text("\(line.syllables)").font(.title2.weight(.semibold)).monospacedDigit()
-                Text(line.syllables == 1 ? "syllable" : "syllables").font(.caption).foregroundStyle(.secondary)
+                if let japanese {
+                    if let count = japanese.count { meterCount(count, unit: count == 1 ? "mora" : "morae") }
+                } else if line.syllables > 0 {
+                    meterCount(line.syllables, unit: line.syllables == 1 ? "syllable" : "syllables")
+                }
             }
-            if line.stress.isEmpty {
-                Text("Translate the line to analyze its rhythm.").font(.callout).foregroundStyle(.secondary)
+            if let japanese {
+                if !japanese.morae.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(japanese.morae.enumerated()), id: \.offset) { _, mora in
+                                Text(verbatim: mora)
+                                    .font(.body.weight(.medium))
+                                    .padding(.horizontal, 6).frame(minWidth: 28, minHeight: 28)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Mora sequence: \(japanese.morae.joined(separator: ", "))")
+                    }
+                } else if japanese.count == nil {
+                    Text("Analyze the line to estimate its mora count.").font(.callout).foregroundStyle(.secondary)
+                }
+            } else if line.stress.isEmpty {
+                Text(line.syllables > 0 ? "No stress pattern recorded." : "Analyze the line to see its estimated meter.").font(.callout).foregroundStyle(.secondary)
             } else {
                 ScrollView(.horizontal) {
                     HStack(alignment: .bottom, spacing: 8) {
@@ -216,6 +238,14 @@ struct LineDetailView: View {
         }
     }
 
+    private func meterCount(_ count: Int, unit: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("\(count)").font(.title2.weight(.semibold)).monospacedDigit()
+            Text(unit).font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     // MARK: Rhymes
 
     var rhymeCard: some View {
@@ -226,7 +256,9 @@ struct LineDetailView: View {
                 if !line.rhymes.isEmpty { Text("\(line.rhymes.count)").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
             }
             if line.rhymes.isEmpty {
-                Text("No rhymes detected yet.").font(.callout).foregroundStyle(.secondary)
+                let analyzed = line.syllables > 0 || line.moraCount != nil || !line.stress.isEmpty
+                Text(analyzed ? "No rhymes found." : "Analyze the line to find internal rhymes and rhyming lines.")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(line.rhymes.enumerated()), id: \.offset) { index, rhyme in
@@ -236,6 +268,9 @@ struct LineDetailView: View {
                     }
                 }
             }
+            Button("Analyze Rhyme & Rhythm…", systemImage: "waveform", action: onAnalyze)
+                .buttonStyle(.link)
+                .disabled(busy || line.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 

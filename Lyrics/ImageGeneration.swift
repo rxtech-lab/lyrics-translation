@@ -95,6 +95,7 @@ struct ArtworkAPI: Sendable {
             if native {
                 body["background"] = transparent ? "transparent" : "opaque"
                 body["output_format"] = "png"
+                if !transparent { body["size"] = "1536x1024" }
             } else { body["response_format"] = "b64_json" }
         }
         request.httpMethod = "POST"
@@ -136,7 +137,11 @@ struct ArtworkAPI: Sendable {
         request.setValue("0.0.1", forHTTPHeaderField: "ai-gateway-protocol-version")
         let hasAPIKey = !key.isEmpty || !(ProcessInfo.processInfo.environment["AI_GATEWAY_API_KEY"] ?? "").isEmpty
         request.setValue(hasAPIKey ? "api-key" : "oidc", forHTTPHeaderField: "ai-gateway-auth-method")
-        var body: [String: Any] = ["prompt": Self.prompt(prompt, transparent: transparent, native: model.nativeTransparency), "n": 1, "size": "1024x1024"]
+        var body: [String: Any] = ["prompt": Self.prompt(prompt, transparent: transparent, native: model.nativeTransparency), "n": 1]
+        // Background plates and frames are widescreen; a square plate loses almost half its pixels to cropping.
+        if transparent { body["size"] = "1024x1024" }
+        else if model.nativeTransparency { body["size"] = "1536x1024" }
+        else { body["aspectRatio"] = "16:9" }
         if model.nativeTransparency {
             body["providerOptions"] = ["openai": ["background": transparent ? "transparent" : "opaque", "outputFormat": "png"]]
         }
@@ -228,5 +233,112 @@ enum ArtworkPNG {
             pixels[p + 2] = UInt8(b * keep)
             pixels[p + 3] = UInt8(Double(pixels[p + 3]) * keep)
         }
+    }
+}
+
+extension ArtworkPNG {
+    struct Cutout: Sendable { var png: Data; var aspect: Double; var edges: String }
+
+    private static func pixels(_ data: Data) throws -> (bytes: [UInt8], width: Int, height: Int) {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ArtworkError("Could not decode the artwork.")
+        }
+        let width = image.width, height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height)); return true
+        }
+        guard drawn else { throw ArtworkError("Could not decode the artwork.") }
+        return (bytes, width, height)
+    }
+
+    /// Clears faint haze, trims empty margins and records which sides the subject itself is cut off at ("l", "r", "t", "b").
+    /// A `figure` with a wide flat base is a person cut at the waist or chest, so its base counts as cut off too.
+    static func cutout(_ data: Data, figure: Bool = false) throws -> Cutout {
+        var (bytes, width, height) = try pixels(data)
+        var left = width, right = -1, top = height, bottom = -1
+        for y in 0..<height {
+            for x in 0..<width {
+                let p = (y * width + x) * 4, alpha = Int(bytes[p + 3])
+                guard alpha > 0, alpha < 255 else { if alpha == 255 { left = min(left, x); right = max(right, x); top = min(top, y); bottom = max(bottom, y) }; continue }
+                let next = min(255, max(0, (alpha - 14) * 255 / 228))
+                for channel in 0..<3 { bytes[p + channel] = UInt8(min(next, Int(bytes[p + channel]) * next / alpha)) }
+                bytes[p + 3] = UInt8(next)
+                if next > 24 { left = min(left, x); right = max(right, x); top = min(top, y); bottom = max(bottom, y) }
+            }
+        }
+        guard right > left, bottom > top else { throw ArtworkError("The cutout is empty. Try drawing it again.") }
+        // A side counts as cut off when a good part of it is solid right at the image border.
+        func solid(_ points: [(Int, Int)]) -> Bool { points.filter { bytes[($0.1 * width + $0.0) * 4 + 3] > 150 }.count * 8 > points.count }
+        let rows = Array(top...bottom), columns = Array(left...right)
+        var edges = ""
+        if left <= 3, solid(rows.map { (2, $0) }) { edges += "l" }
+        if right >= width - 4, solid(rows.map { (width - 3, $0) }) { edges += "r" }
+        if top <= 3, solid(columns.map { ($0, 2) }) { edges += "t" }
+        if bottom >= height - 4, solid(columns.map { ($0, height - 3) }) { edges += "b" }
+        else if figure {
+            let y = max(top, bottom - (bottom - top) / 80)
+            if columns.filter({ bytes[(y * width + $0) * 4 + 3] > 150 }).count * 10 > columns.count * 3 { edges += "b" }
+        }
+        let output = NSMutableData()
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil,
+                                  shouldInterpolate: true, intent: .defaultIntent)?
+                .cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)),
+              let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else { throw ArtworkError("Could not save the cutout.") }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw ArtworkError("Could not save the cutout.") }
+        return Cutout(png: output as Data, aspect: Double(image.width) / Double(image.height), edges: edges)
+    }
+
+    /// Opaque pictures are stored as JPEG: a storyboard holds dozens of them.
+    static func jpeg(_ data: Data, maxPixels: Int, quality: Double) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels] as CFDictionary) else { throw ArtworkError("Could not decode the artwork.") }
+        return try jpeg(image, quality: quality)
+    }
+
+    /// Cuts the normalized PNG before scaling each preview. On odd dimensions the last row or column keeps the extra pixel.
+    static func storyboardFrames(from sheet: Data, count: Int) throws -> [Data] {
+        guard (1...4).contains(count),
+              let source = CGImageSourceCreateWithData(sheet as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width >= 2, image.height >= 2 else { throw ArtworkError("Could not read the four-panel storyboard sheet.") }
+        let middleX = image.width / 2
+        let middleY = image.height / 2
+        return try (0..<count).map { index in
+            let onRight = index % 2 == 1
+            let onBottom = index >= 2
+            let bounds = CGRect(x: onRight ? middleX : 0, y: onBottom ? middleY : 0,
+                                width: onRight ? image.width - middleX : middleX,
+                                height: onBottom ? image.height - middleY : middleY)
+            guard let panel = image.cropping(to: bounds) else { throw ArtworkError("Could not cut a frame from the storyboard sheet.") }
+            let longestSide = max(panel.width, panel.height)
+            guard longestSide > 1280 else { return try jpeg(panel, quality: 0.8) }
+            let scale = 1280.0 / Double(longestSide)
+            let width = max(1, Int((Double(panel.width) * scale).rounded()))
+            let height = max(1, Int((Double(panel.height) * scale).rounded()))
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw ArtworkError("Could not resize the storyboard frame.") }
+            context.interpolationQuality = .high
+            context.draw(panel, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let preview = context.makeImage() else { throw ArtworkError("Could not resize the storyboard frame.") }
+            return try jpeg(preview, quality: 0.8)
+        }
+    }
+
+    private static func jpeg(_ image: CGImage, quality: Double) throws -> Data {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else { throw ArtworkError("Could not encode the picture.") }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw ArtworkError("Could not save the picture.") }
+        return output as Data
     }
 }

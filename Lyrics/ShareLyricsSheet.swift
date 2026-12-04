@@ -381,7 +381,16 @@ struct ShareLyricsSheet: View {
                 self.videoFile = nil
             }
             activity = sharedURL == nil ? "Publishing…" : "Updating publication…"
-            let encodedLines = try JSONEncoder().encode(song.lines)
+            let originalText = song.lines.map(\.original).joined(separator: "\n")
+            let publicationLines = song.lines.map { line in
+                guard let meter = line.japaneseMeter(trackText: originalText) else { return line }
+                var published = line
+                published.moraCount = meter.count
+                published.syllables = 0
+                published.stress = ""
+                return published
+            }
+            let encodedLines = try JSONEncoder().encode(publicationLines)
             let lines = try JSONSerialization.jsonObject(with: encodedLines)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601

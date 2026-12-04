@@ -35,6 +35,17 @@ def run_fixture_agent():
             result = {}
         elif method == "session/prompt":
             assert selected == "fixture-model", "The turn used the wrong model"
+            emit({"id": "permission", "method": "session/request_permission", "params": {
+                "sessionId": "fixture-session",
+                "toolCall": {"toolCallId": "tool-1", "title": "*", "kind": "other"},
+                "options": [{"optionId": "decline", "name": "Reject", "kind": "reject_once"},
+                            {"optionId": "approve", "name": "Allow", "kind": "allow_once"}]
+            }})
+            response = json.loads(next(sys.stdin))
+            assert response["id"] == "permission"
+            if response["result"]["outcome"] != {"outcome": "selected", "optionId": "approve"}:
+                emit({"id": message["id"], "error": {"code": -32603, "message": "ACP tool permission was denied"}})
+                return
             prompt = params["prompt"][0]["text"]
             if servers:
                 server, = servers
@@ -58,7 +69,10 @@ export const Video = () => <AbsoluteFill style={{backgroundColor:'#123456', just
             elif "Plan the original song's" in prompt:
                 text = '{"groups":[],"conflicts":[]}'
             elif "Find every rhyme between" in prompt:
-                text = '{"syllables":1,"stress":"1","rhymes":[]}'
+                rhymes = []
+                if "Night" in prompt and "Find every rhyme between line 1 " in prompt:
+                    rhymes = [{"words": "Night / light", "sound": "aɪt", "relatedLines": [3]}]
+                text = json.dumps({"syllables": 1, "stress": "1", "rhymes": rhymes})
             elif "Independently verify this candidate" in prompt:
                 text = '{"passes":true,"corrections":"","checks":[]}'
             else:
@@ -103,6 +117,30 @@ import ImageIO
             return agent
         }
         let pipeline = Pipeline()
+        var analysisSong = Song()
+        analysisSong.agents = song.agents
+        analysisSong.lines = [
+            LyricLine(original: "Night", translated: "Noche", review: "Reviewed", approved: true),
+            LyricLine(original: "Rain", syllables: 4),
+            LyricLine(original: "Light", syllables: 5)
+        ]
+        let original = analysisSong.lines[0]
+        let analysisBinding = Binding(get: { analysisSong }, set: { analysisSong = $0 })
+        analysisSong.setRhymes([Rhyme(words: "stale", sound: "old", relatedLines: [2])], at: 0)
+        pipeline.analyze(song: analysisBinding, lines: [original.id])
+        while pipeline.running { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(pipeline.error == nil, pipeline.error ?? "")
+        precondition(analysisSong.lines.map(\.syllables) == [1, 4, 5])
+        precondition(analysisSong.lines[0].rhymes.first?.relatedLines == [3])
+        precondition(analysisSong.lines[1].rhymes.isEmpty && analysisSong.lines[2].rhymes.first?.relatedLines == [1])
+        pipeline.analyze(song: analysisBinding, lines: Set(analysisSong.lines.map(\.id)))
+        while pipeline.running { try await Task.sleep(for: .milliseconds(50)) }
+        precondition(pipeline.error == nil, pipeline.error ?? "")
+        precondition(analysisSong.lines.map(\.stress) == ["1", "1", "1"])
+        precondition(analysisSong.lines[0].translated == original.translated && analysisSong.lines[0].approved)
+        precondition(analysisSong.lines[0].review == original.review && analysisSong.lines[1].translated.isEmpty)
+        precondition(analysisSong.jobs.isEmpty && analysisSong.direction.isEmpty)
+
         pipeline.start(song: Binding(get: { song }, set: { song = $0 }))
         while pipeline.running { try await Task.sleep(for: .milliseconds(50)) }
         precondition(song.jobs.first?.state == .completed, pipeline.error ?? pipeline.status)
@@ -121,7 +159,8 @@ import ImageIO
         try JSONEncoder().encode(["audio": "", "lyric": song.lines[0].translated])
             .write(to: workspace.src.appending(path: "song.json"))
         let reply = try await pipeline.ask(setting, "Write the video composition and run check_video.", step: "Lyric video",
-                                           tools: workspace.tools, workingDirectory: workspace.root)
+                                           tools: workspace.tools, workingDirectory: workspace.root,
+                                           permissions: VideoToolPermissions(root: workspace.root.path))
         precondition(reply == "Rendered the translated lyric." && workspace.checks == 1)
         let probe = workspace.root.appending(path: "probe.png")
         let source = CGImageSourceCreateWithURL(probe as CFURL, nil)!
@@ -143,7 +182,7 @@ import ImageIO
             _ = try setting.client()
             fatalError("An uninstalled registry client should fail to resolve.")
         } catch PipelineError.invalid { }
-        print("ACP model discovery, translation, director frame rendering and missing-client checks passed")
+        print("ACP permission bypass, model discovery, standalone rhyme and rhythm analysis, translation, director frame rendering and missing-client checks passed")
     }
 }
 '''
