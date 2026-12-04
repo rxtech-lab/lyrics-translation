@@ -6,6 +6,7 @@ import SwiftUI
 /// The plan beside its chat: every shot as a picture, and the director to change them with.
 struct StoryboardView: View {
     @Bindable var studio: StoryboardStudio
+    @Binding var director: AgentSetting
     let openStoryboardSettings: () -> Void
     @State private var selected: String?
     @State private var openSettingsAfterShot = false
@@ -34,12 +35,26 @@ struct StoryboardView: View {
             Divider()
             Group {
                 if let agent = studio.agent {
-                    AgentChatView(agent: agent, row: { AgentMessageRow(item: Self.readable($0)) }).agentToolbar(.hidden)
+                    AgentChatView(agent: agent, row: { AgentMessageRow(item: Self.readable($0)) }) {
+                        DirectorModelMenu(setting: $director).disabled(studio.isPlanning)
+                    }
+                    .agentToolbar(.hidden)
+                    .onChange(of: director.model) { _, model in agent.model = model.isEmpty ? nil : model }
+                } else if let failure = studio.connectionFailure {
+                    ContentUnavailableView {
+                        Label("Director Unavailable", systemImage: "exclamationmark.bubble")
+                    } description: {
+                        Text(failure)
+                    } actions: {
+                        DirectorModelMenu(setting: $director)
+                        Button("Reconnect") { studio.open(director) }
+                    }
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .frame(width: 370)
+            .onChange(of: [director.clientSelectionID, director.executable, director.arguments]) { studio.open(director) }
         }
         .overlay(alignment: .bottomLeading) { status.padding(20) }
         .onChange(of: studio.isPlanning) { _, planning in if !planning { studio.save() } }

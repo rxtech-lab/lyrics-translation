@@ -127,10 +127,23 @@ enum VideoKit {
       return need;
     };
 
+    /** Artwork that is cut off at a side of its own image stays against that side of the frame, so it cannot travel away from it. */
+    const motionOf = ({motion, edges}: Layer) => {
+      const l = edges.includes('l'), r = edges.includes('r');
+      switch (motion) {
+        case 'spin': return edges ? 'sway' : motion;
+        case 'pass-left': return l || r ? 'drift-left' : motion;
+        case 'pass-right': return l || r ? 'drift-right' : motion;
+        case 'enter-left': return !r ? motion : l ? 'breathe' : 'enter-right';
+        case 'enter-right': return !l ? motion : r ? 'breathe' : 'enter-left';
+        case 'enter-bottom': return edges.includes('t') ? 'breathe' : motion;
+        default: return motion;
+      }
+    };
     const layerMotion = (layer: Layer, shot: Shot, p: number, t: number, pulse: number, seed: number) => {
       const a = 0.7 + 0.6 * shot.energy, s = t + seed * 2.3, enter = out(clamp01((t - shot.start + 0.2) / 1.3));
       let x = 0, y = 0, r = 0, sx = 1, sy = 1;
-      switch (layer.motion) {
+      switch (motionOf(layer)) {
         case 'still': break;
         case 'sway': r = 1.5 * a * Math.sin(s * 1.05); x = 7 * Math.sin(s * 0.8); break;
         case 'float': y = 20 * a * Math.sin(s * 0.95); x = 13 * Math.sin(s * 0.6); r = 1.6 * Math.sin(s * 0.7); break;
@@ -157,27 +170,66 @@ enum VideoKit {
         transform: `translate(${f.x - 960}px, ${f.y - 540}px) scale(${Math.max(1, at.scale)}) translate(${960 - f.x}px, ${540 - f.y}px) perspective(1900px) translate(${at.x}px, ${at.y}px) rotateY(${at.tilt}deg) rotate(${at.r}deg) scale(${coverScale(layer, shot)})`}}/>;
     };
 
+    type Box = {h: number; cx: number; cy: number};
+    const spins = (layer: Layer) => ['spin', 'float'].includes(motionOf(layer));
+    /** Zoom around the shared focus so planes separate as the camera moves. The image scales about its own origin, so place that point. */
+    const cutoutPose = (layer: Layer, shot: Shot, box: Box, p: number, t: number, pulse: number, seed: number) => {
+      const at = planeTransform(layer, shot, p, t), own = layerMotion(layer, shot, p, t, pulse, seed), f = focusOf(shot);
+      const oy = box.cy + (spins(layer) ? 0 : box.h * 0.38);
+      return {x: (box.cx - f.x) * (at.scale - 1) + at.x + own.x, y: (oy - f.y) * (at.scale - 1) + at.y + own.y, oy,
+        tilt: at.tilt, r: at.r + own.r, sx: at.scale * own.sx, sy: at.scale * own.sy};
+    };
+
+    /** How far each side of a cutout reaches into the frame at worst during the shot. Negative: it stays outside. */
+    const gapsOf = (layer: Layer, shot: Shot, box: Box, seed: number) => {
+      const w = box.h * layer.aspect, span = Math.max(0.1, shot.end - shot.start), safe = 14, gap = {l: -1e6, r: -1e6, t: -1e6, b: -1e6};
+      for (let i = 0; i < 28; i++) {
+        const t = shot.start - 0.6 + (span + 1.2) * (i >> 1) / 13, pose = cutoutPose(layer, shot, box, (t - shot.start) / span, t, i % 2, seed);
+        const r = pose.r * Math.PI / 180, tilt = pose.tilt * Math.PI / 180;
+        const corner = (u: number, v: number) => {
+          const a = u * w * pose.sx, b = (box.cy + v * box.h - pose.oy) * pose.sy, x = a * Math.cos(r) - b * Math.sin(r), y = a * Math.sin(r) + b * Math.cos(r);
+          const k = 1700 / (1700 + x * Math.sin(tilt));
+          return {x: box.cx + (x * Math.cos(tilt) + pose.x) * k, y: pose.oy + (y + pose.y) * k};
+        };
+        const tl = corner(-0.5, -0.5), tr = corner(0.5, -0.5), bl = corner(-0.5, 0.5), br = corner(0.5, 0.5);
+        gap.l = Math.max(gap.l, tl.x + safe, bl.x + safe); gap.r = Math.max(gap.r, 1920 + safe - tr.x, 1920 + safe - br.x);
+        gap.t = Math.max(gap.t, tl.y + safe, tr.y + safe); gap.b = Math.max(gap.b, 1080 + safe - bl.y, 1080 + safe - br.y);
+      }
+      return gap;
+    };
+
+    /** The planned position, adjusted so that a side where the artwork is cut off never shows inside the frame. Fixed for the whole shot. */
+    const boxes = new Map<string, Box>();
+    const boxOf = (layer: Layer, shot: Shot, seed: number): Box => {
+      const key = [shot.id, layer.src, layer.motion, seed].join('|'), known = boxes.get(key);
+      if (known) return known;
+      const box = {h: layer.height * 1080, cx: layer.x * 1920, cy: layer.y * 1080}, planned = box.h;
+      const [l, r, t, b] = ['l', 'r', 't', 'b'].map(side => layer.edges.includes(side));
+      for (let i = 0; layer.edges && i < 8; i++) {
+        // Cut off at opposite sides: it has to span the frame. Otherwise figures grow a little at the base, and
+        // foregrounds at the side, before they move outwards, so more of them stays in view.
+        let gap = gapsOf(layer, shot, box, seed);
+        const missing = Math.max(t && b ? gap.t + gap.b : 0, l && r ? (gap.l + gap.r) / layer.aspect : 0);
+        if (missing > 0) box.h = Math.min(planned * 3, box.h + missing);
+        else {
+          const side = layer.role === 'foreground' && l !== r ? (l ? gap.l : gap.r) / layer.aspect : 0;
+          const more = Math.max(0, Math.min(planned * 1.35 - box.h, Math.max(b && !t ? gap.b : 0, side)));
+          box.h += more; if (b && !t) box.cy += more / 2; if (l !== r) box.cx += (l ? -1 : 1) * more * layer.aspect / 2;
+        }
+        gap = gapsOf(layer, shot, box, seed);
+        if (t && gap.t > 0) box.cy -= gap.t; else if (b && gap.b > 0) box.cy += gap.b;
+        if (l && gap.l > 0) box.cx -= gap.l; else if (r && gap.r > 0) box.cx += gap.r;
+      }
+      boxes.set(key, box);
+      return box;
+    };
+
     const Cutout: React.FC<{layer: Layer; shot: Shot; p: number; t: number; pulse: number; seed: number; shift?: number; style?: React.CSSProperties}> =
       ({layer, shot, p, t, pulse, seed, shift = 0, style}) => {
-      const at = planeTransform(layer, shot, p, t), own = layerMotion(layer, shot, p, t, pulse, seed);
-      const spare = 150;
-      // A figure cut off by its own image edge must run past the same edge of the frame: first by growing, then by moving.
-      let h = layer.height * 1080, cx = layer.x * 1920, cy = layer.y * 1080;
-      if (layer.edges.includes('b')) {
-        const top = cy - h / 2;
-        h *= Math.max(1, Math.min(1.35, (1080 + spare - top) / h));
-        cy = Math.max(top + h / 2, 1080 + spare - h / 2);
-      }
-      const w = h * layer.aspect;
-      if (layer.role === 'foreground' && layer.edges.includes('t') && !layer.edges.includes('b')) cy = Math.min(cy, h / 2 - spare);
-      if (layer.edges.includes('l') && !layer.edges.includes('r')) cx = Math.min(cx, w / 2 - spare);
-      if (layer.edges.includes('r') && !layer.edges.includes('l')) cx = Math.max(cx, 1920 + spare - w / 2);
-      // Zoom around the shared focus so planes separate as the camera moves. The image scales about its own origin, so place that point.
-      const spun = layer.motion === 'spin' || layer.motion === 'float', f = focusOf(shot), oy = cy + (spun ? 0 : h * 0.38);
-      const x = (cx - f.x) * (at.scale - 1) + at.x + own.x + shift, y = (oy - f.y) * (at.scale - 1) + at.y + own.y;
+      const box = boxOf(layer, shot, seed), {h, cx, cy} = box, w = h * layer.aspect, pose = cutoutPose(layer, shot, box, p, t, pulse, seed);
       return <Img src={staticFile('scenes/' + layer.src)} style={{position: 'absolute', left: cx - w / 2, top: cy - h / 2, width: w, height: h, objectFit: 'contain',
-        transformOrigin: spun ? '50% 50%' : '50% 88%',
-        transform: `perspective(1700px) translate(${x}px, ${y}px) rotateY(${at.tilt}deg) rotate(${at.r + own.r}deg) scale(${at.scale * own.sx}, ${at.scale * own.sy})`, ...style}}/>;
+        transformOrigin: spins(layer) ? '50% 50%' : '50% 88%',
+        transform: `perspective(1700px) translate(${pose.x + shift}px, ${pose.y}px) rotateY(${pose.tilt}deg) rotate(${pose.r}deg) scale(${pose.sx}, ${pose.sy})`, ...style}}/>;
     };
 
     /** Moving colour field for shots without a painted plate. */
@@ -243,18 +295,20 @@ enum VideoKit {
       })}
     </AbsoluteFill>;
 
-    const Bokeh: React.FC<Cue> = ({t, shot, pulse}) => <>{Array.from({length: 16}, (_, i) => {
-      const k = shot.id + 'b' + i, size = mix(70, 270, random(k)), c = i % 3 ? color(i) : '#fff0d0';
+    // Light has no outline: every glow below fades to nothing at its edge, and stays faint enough to keep the picture readable.
+    const Bokeh: React.FC<Cue> = ({t, shot, pulse}) => <>{Array.from({length: 14}, (_, i) => {
+      const k = shot.id + 'b' + i, size = mix(90, 260, random(k)), c = i % 3 ? color(i) : '#fff0d0';
       return <div key={i} style={{position: 'absolute', left: random(k + 'x') * 1980 - size / 2 + 60 * Math.sin(t * 0.23 + i), top: random(k + 'y') * 1080 - size / 2 - 40 * Math.sin(t * 0.19 + i * 2),
-        width: size, height: size, borderRadius: size / 2, mixBlendMode: 'screen', opacity: (0.13 + 0.1 * Math.sin(t * 0.9 + i) + 0.16 * pulse) * 0.9, backgroundColor: c}}/>;
+        width: size, height: size, mixBlendMode: 'screen', opacity: 0.15 + 0.07 * Math.sin(t * 0.9 + i) + 0.08 * pulse,
+        background: `radial-gradient(circle closest-side, ${alpha(c, 0.9)} 0%, ${alpha(c, 0.6)} 45%, ${alpha(c, 0)} 100%)`}}/>;
     })}</>;
 
     const Rays: React.FC<Cue> = ({t, shot, pulse}) => {
       const side = random(shot.id + 'side') > 0.5 ? 1 : -1;
       return <AbsoluteFill style={{mixBlendMode: 'screen', opacity: 0.5 + 0.3 * pulse}}>{Array.from({length: 7}, (_, i) =>
-        <div key={i} style={{position: 'absolute', left: side > 0 ? 1500 : 320, top: -320, width: 90 + 70 * random('w' + i), height: 2100, transformOrigin: '50% 0%',
+        <div key={i} style={{position: 'absolute', left: side > 0 ? 1400 : 220, top: -320, width: 220 + 140 * random('w' + i), height: 2100, transformOrigin: '50% 0%',
           opacity: 0.35 + 0.35 * Math.sin(t * (0.5 + i * 0.13) + i * 1.7), transform: `rotate(${side * (12 + i * 10 + 3 * Math.sin(t * 0.24 + i))}deg)`,
-          background: 'linear-gradient(180deg, rgba(255, 240, 205, 0.75) 0%, rgba(255, 226, 170, 0) 88%)'}}/>)}</AbsoluteFill>;
+          background: 'radial-gradient(ellipse 50% 66% at 50% 34%, rgba(255, 240, 205, 0.55) 0%, rgba(255, 226, 170, 0) 100%)'}}/>)}</AbsoluteFill>;
     };
 
     const Spotlights: React.FC<Cue> = ({t, pulse}) => <AbsoluteFill style={{mixBlendMode: 'screen'}}><svg width={1920} height={1080} viewBox="0 0 1920 1080">
@@ -266,10 +320,10 @@ enum VideoKit {
     const Flare: React.FC<Cue> = ({t, p, pulse}) => {
       const x = mix(420, 1500, clamp01(p)), y = 330 + 30 * Math.sin(t * 0.4), glow = 0.65 + 0.35 * pulse;
       return <AbsoluteFill style={{mixBlendMode: 'screen', opacity: glow}}>
-        <div style={{position: 'absolute', left: x - 1500, top: y - 8, width: 3000, height: 16, background: 'linear-gradient(90deg, rgba(110, 180, 255, 0) 8%, rgba(170, 215, 255, 0.95) 50%, rgba(110, 180, 255, 0) 92%)'}}/>
+        <div style={{position: 'absolute', left: x - 1100, top: y - 14, width: 2200, height: 28, background: 'radial-gradient(ellipse 50% 50% at 50% 50%, rgba(190, 222, 255, 0.6) 0%, rgba(110, 180, 255, 0) 100%)'}}/>
         <div style={{position: 'absolute', left: x - 330, top: y - 330, width: 660, height: 660, background: 'radial-gradient(circle closest-side, rgba(255, 246, 220, 0.95) 0%, rgba(255, 205, 130, 0.35) 24%, rgba(255, 190, 110, 0) 100%)'}}/>
         {[0.45, 0.8, 1.25, 1.6].map((k, i) => <div key={i} style={{position: 'absolute', left: x + (960 - x) * 2 * k - 60 - i * 22, top: y + (540 - y) * 2 * k - 60 - i * 22, width: 120 + i * 44, height: 120 + i * 44,
-          borderRadius: 200, opacity: 0.16, backgroundColor: ['#8fd0ff', '#ffd08f', '#b9ffd8', '#ffa9c9'][i]}}/>)}
+          opacity: 0.16, background: `radial-gradient(circle closest-side, ${['#8fd0ff', '#ffd08f', '#b9ffd8', '#ffa9c9'][i]} 0%, ${alpha(['#8fd0ff', '#ffd08f', '#b9ffd8', '#ffa9c9'][i], 0)} 100%)`}}/>)}
       </AbsoluteFill>;
     };
 
@@ -278,7 +332,7 @@ enum VideoKit {
         background: `radial-gradient(ellipse 48% 48% at 50% 50%, rgba(${c}, 0.85) 0%, rgba(${c}, 0) 100%)`}}/>)}</AbsoluteFill>;
 
     const Fog: React.FC<Cue & {front?: boolean}> = ({t, front}) => <>{[0, 1, 2].map(i => <div key={i} style={{position: 'absolute', width: 2300, height: 620,
-      left: -190 + (front ? 260 : 150) * Math.sin(t * (0.11 + i * 0.04) + i * 2), top: 560 + i * 110, opacity: front ? 0.28 : 0.4,
+      left: -190 + (front ? 260 : 150) * Math.sin(t * (0.11 + i * 0.04) + i * 2), top: 560 + i * 110, opacity: front ? 0.07 : 0.12, // six banks overlap near the floor
       background: 'radial-gradient(ellipse 50% 50% at 50% 50%, rgba(226, 234, 246, 0.85) 0%, rgba(226, 234, 246, 0) 100%)'}}/>)}</>;
 
     const Film: React.FC<Cue> = ({t}) => {

@@ -9,7 +9,7 @@ struct StudioView: View {
     @State private var selection: Set<UUID> = []
     @State private var pendingDelete: Set<UUID>?
     @State private var pendingClear: Set<UUID>?
-    @State private var video = false
+    @State private var videoWindow = LyricVideoWindow()
     @State private var recoveringBoards: [UUID: StoryboardStudio] = [:]
     @State private var sharing = false
     @State private var shareLineIDs: Set<UUID>?
@@ -192,7 +192,9 @@ struct StudioView: View {
                     Button("Karaoke…", systemImage: "music.mic") { karaoke = true }
                         .disabled(document.song.lines.isEmpty)
                         .keyboardShortcut("k", modifiers: [.command, .shift])
-                    Button("Lyric Video…", systemImage: "film") { video = true }
+                    Button("Lyric Video…", systemImage: "film") {
+                        videoWindow.open(song: $document.song, title: title, recoveringBoards: $recoveringBoards)
+                    }
                 }
                 .help("Karaoke timing and lyric video")
             }
@@ -347,10 +349,10 @@ struct StudioView: View {
         .sheet(isPresented: $showingJobs) { TranslationJobsSheet(song: $document.song, pipeline: pipeline) }
         .sheet(isPresented: $sharing) { ShareLyricsSheet(song: $document.song, title: title, initialLineIDs: shareLineIDs) }
         .sheet(isPresented: $showingUsage) { UsageSheet(song: $document.song) }
-        .sheet(isPresented: $video) { LyricVideoSheet(song: $document.song, title: title, recoveringBoards: recoveringBoards) }
+        .onChange(of: title) { videoWindow.updateTitle(title) }
         .task { await resumeStoryboardMedia() }
         .overlay(alignment: .topTrailing) {
-            if !video, let studio = recoveringBoards.values.first(where: { $0.isDrawing }) {
+            if videoWindow.window == nil, let studio = recoveringBoards.values.first(where: { $0.isDrawing }) {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(studio.progressText.values.sorted().first ?? "Resuming storyboard media…")
@@ -359,11 +361,15 @@ struct StudioView: View {
             }
         }
         .sheet(isPresented: $karaoke) { KaraokeSheet(song: $document.song, title: title) }
-        .onDisappear { pipeline.stop(); ConversationWindow.close(id: conversationID) }
+        .onDisappear {
+            pipeline.stop()
+            ConversationWindow.close(id: conversationID)
+            videoWindow.window?.close()
+        }
     }
     @MainActor private func resumeStoryboardMedia() async {
         // Media recovery needs neither an audio file nor a running storyboard planner.
-        // Opening the video sheet while a request runs adopts this same studio.
+        // Opening the video window while a request runs adopts this same studio.
         var running: [StoryboardStudio] = []
         for board in document.song.storyboards {
             let journal = FlowcyMediaJournal(boardID: board.id)

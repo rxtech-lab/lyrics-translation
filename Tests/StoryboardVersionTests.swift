@@ -32,6 +32,26 @@ final class StoryboardVersionTests: XCTestCase {
         return board
     }
 
+    @MainActor func testPreviewQueuesShotsFromThePlayingVersion() throws {
+        let plan = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:])))
+        let scenes = plan.scenes
+        XCTAssertEqual(PreviewShotStrip.current(at: 3.99, in: scenes)?.id, "shot-0")
+        XCTAssertEqual(PreviewShotStrip.current(at: 4, in: scenes)?.id, "shot-1")
+        let chat = PreviewRefinementChat()
+        XCTAssertFalse(chat.canSend)
+        chat.queue(ShotRefinement(scene: scenes[1], medium: .video))
+        XCTAssertTrue(chat.canSend, "A single shot can be sent without extra notes")
+        chat.queue(ShotRefinement(scene: scenes[1], medium: .image))
+        XCTAssertTrue(chat.canSend)
+        chat.queue(ShotRefinement(scene: scenes[0], medium: .video, note: "Move closer"))
+        chat.queue(ShotRefinement(scene: scenes[1], medium: .image, note: "Hold this frame"))
+        XCTAssertEqual(chat.shots.map(\.id), ["shot-1", "shot-0"])
+        chat.draft = "Keep the timing"
+        for part in ["shot-1", "Switch from Video to Image", "Hold this frame", "shot-0", "Move closer", "Keep the timing"] {
+            XCTAssertTrue(chat.instruction.contains(part))
+        }
+    }
+
     func testMarkedFootageStartsAVersionAndKeepsTheRest() throws {
         var board = legacyBoard()
         let id = board.id, original = board.shots, firstRequest = try XCTUnwrap(original[0].clipRequestID)
@@ -168,10 +188,10 @@ final class StoryboardVersionTests: XCTestCase {
                                      style: "First", agent: "Director", storyboardID: version.id)
         var plan = version
         plan.shots[0].clip = Data([1])
-        XCTAssertEqual(LyricVideoSheet.lettering(from: video, madeFrom: version, for: &plan), ["video.tsx": "lettering"])
+        XCTAssertEqual(LyricVideoView.lettering(from: video, madeFrom: version, for: &plan), ["video.tsx": "lettering"])
         XCTAssertEqual(plan.shots[1].effects, ["lyric-shake"])
         plan.shots[1].start += 1
-        XCTAssertNil(LyricVideoSheet.lettering(from: video, madeFrom: version, for: &plan))
+        XCTAssertNil(LyricVideoView.lettering(from: video, madeFrom: version, for: &plan))
     }
 
     func testDocumentStoresSharedMediaOnce() throws {

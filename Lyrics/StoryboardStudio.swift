@@ -9,6 +9,7 @@ import SwiftUI
     private(set) var lines: [VideoStoryboard.Lyric]
     private(set) var board: VideoStoryboard
     private(set) var agent: Agent?
+    private(set) var connectionFailure: String?
     /// Shot ids and cast names whose picture is being drawn.
     private(set) var drawing: Set<String> = []
     /// Why a picture could not be drawn, by shot id or cast name.
@@ -205,8 +206,17 @@ import SwiftUI
 
     /// Connects the director. A new storyboard starts planning right away.
     func open(_ setting: AgentSetting) {
-        resumeMedia()
+        save()
+        connectionFailure = nil
+        let previous = agent
+        agent = nil
+        if previous == nil { resumeMedia() }
         setup = Task {
+            if let previous {
+                await LocalToolServer.shared.withdraw(threadID: previous.thread.id)
+                await previous.shutdown()
+            }
+            guard !closed else { return }
             do {
                 let client = try setting.client()
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LyricStudio", isDirectory: true)
@@ -215,14 +225,14 @@ import SwiftUI
                 let next = Agent(clients: [client], tools: tools, context: AgentContext(segments: [.text(instructions)]), workingDirectory: folder,
                                  permissions: policy.resolver, permissionMode: policy.mode, model: setting.model.isEmpty ? nil : setting.model)
                 next.disallowedTools = ["Bash", "BashOutput", "KillShell", "WebFetch", "WebSearch", "Task", "NotebookEdit", "Write", "Edit", "Read"]
-                if let saved = ConversationStore.load(id) { next.resume(saved) }
+                if let saved = previous?.thread ?? ConversationStore.load(id) { next.resume(saved) }
                 let server = try await LocalToolServer.shared.publish(tools: next.effectiveTools, for: next.thread.id,
                                                                      context: AgentToolContext(threadID: next.thread.id, workingDirectory: folder))
                 guard !closed else { await LocalToolServer.shared.withdraw(threadID: next.thread.id); return }
                 next.toolServer = setting.provider == "ACP" ? server?.withACPStdioBridge : server
                 agent = next
-                if board.shots.isEmpty && (!board.needsDesignReview || board.sceneDesigns == nil) { plan() }
-            } catch { self.error = error.localizedDescription }
+                if previous == nil && board.shots.isEmpty && (!board.needsDesignReview || board.sceneDesigns == nil) { plan() }
+            } catch { if !closed { connectionFailure = error.localizedDescription } }
         }
     }
 

@@ -5,16 +5,62 @@ import RxAgentSDK
 @testable import LyricStudio
 
 final class StoryboardPlanningTests: XCTestCase {
+    @MainActor func testVideoWindowStaysWithItsDocument() async throws {
+        final class DocumentBox { var song = Song() }
+        let first = DocumentBox()
+        let song = Binding(get: { first.song }, set: { first.song = $0 })
+        let initialVideoUsers = LocalCacheActivity.shared.videoUsers
+        let editor = LyricVideoWindow()
+        let otherEditor = LyricVideoWindow()
+        defer {
+            editor.window?.close()
+            otherEditor.window?.close()
+        }
+
+        editor.open(song: song, title: "", recoveringBoards: .constant([:]))
+        let window = try XCTUnwrap(editor.window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertFalse(window.isSheet)
+        XCTAssertTrue(window.styleMask.contains(.resizable))
+        XCTAssertEqual(window.tabbingMode, .disallowed)
+        let host = try XCTUnwrap(window.contentViewController as? NSHostingController<LyricVideoView>)
+        editor.updateTitle("First Song")
+        XCTAssertEqual(window.title, "Lyric Video — First Song")
+        XCTAssertEqual(host.rootView.title, "First Song")
+        host.rootView.song.lines = [LyricLine(original: "Window edit")]
+        XCTAssertEqual(first.song.lines.first?.original, "Window edit")
+
+        otherEditor.open(song: .constant(Song()), title: "Second Song", recoveringBoards: .constant([:]))
+        XCTAssertFalse(otherEditor.window === window)
+        await Task.yield()
+        XCTAssertEqual(LocalCacheActivity.shared.videoUsers, initialVideoUsers + 2)
+        editor.open(song: song, title: "First Song", recoveringBoards: .constant([:]))
+        XCTAssertTrue(editor.window === window)
+        host.rootView.onBusyChange(true)
+        window.performClose(nil)
+        XCTAssertTrue(editor.window === window)
+        host.rootView.onBusyChange(false)
+        window.performClose(nil)
+        XCTAssertNil(editor.window)
+        await Task.yield()
+        XCTAssertEqual(LocalCacheActivity.shared.videoUsers, initialVideoUsers + 1)
+        XCTAssertEqual(otherEditor.window?.isVisible, true)
+
+        editor.open(song: song, title: "First Song", recoveringBoards: .constant([:]))
+        XCTAssertNotNil(editor.window)
+        XCTAssertFalse(editor.window === window)
+    }
+
     @MainActor func testLyricSelectionInStoryboardAndVideo() throws {
         var song = Song()
         var line = LyricLine(original: "Home", translated: "Maison")
         line.originalTiming = [TimedWord(text: "Home", start: 1, end: 3)]
         song.lines = [line]
-        let both = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        let both = try XCTUnwrap(LyricVideoView.storyboardLines(song: song, mode: .both, duration: 4).first)
         XCTAssertEqual(both.text, "Home")
         XCTAssertEqual(both.subtitle, "Maison")
         for (mode, expected) in [(VideoLyricMode.original, "Home"), (.translation, "Maison")] {
-            let row = try XCTUnwrap(LyricVideoSheet.timedLines(song: song, mode: mode, duration: 4).first)
+            let row = try XCTUnwrap(LyricVideoView.timedLines(song: song, mode: mode, duration: 4).first)
             XCTAssertEqual(row["text"] as? String, expected)
             XCTAssertEqual(row["subtitle"] as? String, "")
             XCTAssertEqual(row["start"] as? Double, 1)
@@ -22,12 +68,12 @@ final class StoryboardPlanningTests: XCTestCase {
             XCTAssertEqual(words.first?["text"] as? String, expected)
         }
         song.lines[0].translationTiming = [TimedWord(text: "Maison", start: 1.5, end: 3.5)]
-        let translated = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        let translated = try XCTUnwrap(LyricVideoView.storyboardLines(song: song, mode: .both, duration: 4).first)
         XCTAssertEqual(translated.text, "Maison")
         XCTAssertEqual(translated.subtitle, "Home")
         XCTAssertEqual(translated.start, 1.5)
-        XCTAssertTrue(try LyricVideoSheet.timedLines(song: song, mode: .none, duration: 4).isEmpty)
-        XCTAssertTrue(try LyricVideoSheet.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
+        XCTAssertTrue(try LyricVideoView.timedLines(song: song, mode: .none, duration: 4).isEmpty)
+        XCTAssertTrue(try LyricVideoView.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
     }
 
     private func edit(_ json: String) throws -> VideoStoryboard.Edit {

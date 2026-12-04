@@ -257,6 +257,7 @@ extension ArtworkPNG {
 
     /// Clears faint haze, trims empty margins and records which sides the subject itself is cut off at ("l", "r", "t", "b").
     /// A `figure` with a wide flat base is a person cut at the waist or chest, so its base counts as cut off too.
+    /// Most standing figures match as well. That keeps them on the frame's lower edge, where a misplaced one cannot float above the floor.
     static func cutout(_ data: Data, figure: Bool = false) throws -> Cutout {
         var (bytes, width, height) = try pixels(data)
         var left = width, right = -1, top = height, bottom = -1
@@ -271,17 +272,21 @@ extension ArtworkPNG {
             }
         }
         guard right > left, bottom > top else { throw ArtworkError("The cutout is empty. Try drawing it again.") }
-        // A side counts as cut off when a good part of it is solid right at the image border.
-        func solid(_ points: [(Int, Int)]) -> Bool { points.filter { bytes[($0.1 * width + $0.0) * 4 + 3] > 150 }.count * 8 > points.count }
-        let rows = Array(top...bottom), columns = Array(left...right)
+        func solid(row y: Int) -> Int { (left...right).count { bytes[(y * width + $0) * 4 + 3] > 150 } }
+        func solid(column x: Int) -> Int { (top...bottom).count { bytes[($0 * width + x) * 4 + 3] > 150 } }
+        // A side counts as cut off when a good part of it is solid right at the image border, or when a narrow part
+        // such as a rail or an arm runs straight off it. Something that only touches the border widens quickly further in.
+        let depth = max(4, min(width, height) / 64)
+        func cut(_ border: Int, _ inside: Int, of length: Int) -> Bool {
+            border * 8 > length || (border * 50 > length && border * 5 >= inside * 4)
+        }
         var edges = ""
-        if left <= 3, solid(rows.map { (2, $0) }) { edges += "l" }
-        if right >= width - 4, solid(rows.map { (width - 3, $0) }) { edges += "r" }
-        if top <= 3, solid(columns.map { ($0, 2) }) { edges += "t" }
-        if bottom >= height - 4, solid(columns.map { ($0, height - 3) }) { edges += "b" }
+        if left <= 3, cut(solid(column: 2), solid(column: min(right, 2 + depth)), of: bottom - top + 1) { edges += "l" }
+        if right >= width - 4, cut(solid(column: width - 3), solid(column: max(left, width - 3 - depth)), of: bottom - top + 1) { edges += "r" }
+        if top <= 3, cut(solid(row: 2), solid(row: min(bottom, 2 + depth)), of: right - left + 1) { edges += "t" }
+        if bottom >= height - 4, cut(solid(row: height - 3), solid(row: max(top, height - 3 - depth)), of: right - left + 1) { edges += "b" }
         else if figure {
-            let y = max(top, bottom - (bottom - top) / 80)
-            if columns.filter({ bytes[(y * width + $0) * 4 + 3] > 150 }).count * 10 > columns.count * 3 { edges += "b" }
+            if solid(row: bottom - (bottom - top) / 80) * 10 > (right - left + 1) * 3 { edges += "b" }
         }
         let output = NSMutableData()
         guard let provider = CGDataProvider(data: Data(bytes) as CFData),

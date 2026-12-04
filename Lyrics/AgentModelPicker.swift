@@ -120,3 +120,52 @@ struct AgentModelPicker: View {
         }
     }
 }
+
+/// The director model for the next turn, shared by the storyboard and video composers.
+struct DirectorModelMenu: View {
+    @Binding var setting: AgentSetting
+    @State private var models: [AgentModelOption] = []
+    @State private var error: String?
+    @State private var loading = false
+    @State private var refresh = 0
+    @State private var configuring = false
+    @State private var draft = AgentSetting(id: "Video director")
+
+    var body: some View {
+        Menu {
+            Picker("Model", selection: $setting.model) {
+                Text("Provider default").tag("")
+                if !setting.model.isEmpty, !models.contains(where: { $0.id == setting.model }) {
+                    Text(setting.model).tag(setting.model)
+                }
+                ForEach(models) { Text($0.displayName).tag($0.id) }
+            }
+            if let error { Text(error) }
+            Divider()
+            Button("Choose Director…") {
+                draft = setting
+                configuring = true
+            }
+            Button(loading ? "Loading models…" : "Reload Models") { refresh += 1 }.disabled(loading)
+        } label: {
+            let name = models.first { $0.id == setting.model }?.displayName
+            Label("\(setting.clientDisplayName) · \(name ?? (setting.model.isEmpty ? "Default model" : setting.model))", systemImage: "cpu")
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel("Director model")
+        .sheet(isPresented: $configuring, onDismiss: { setting = draft }) { DirectorSheet(setting: $draft) }
+        .task(id: "\(setting.clientSelectionID)|\(setting.executable)|\(setting.arguments)|\(refresh)") {
+            error = nil
+            loading = true
+            models = []
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                let options = try await ProviderModels.load(setting)
+                if !Task.isCancelled { models = options }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ import RxAgentSDK
 /// Layout: `src/index.tsx` (app entry) and `src/song.json` (timings) belong to the app; everything else under
 /// `src/` belongs to the agent, with `src/video.tsx` exporting the root `Video` component.
 @MainActor final class VideoWorkspace {
-    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "check_video"]
+    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "check_video"]
     static let reserved: Set<String> = ["index.tsx", "song.json"]
     static let extensions: Set<String> = ["tsx", "ts", "jsx", "js", "css"]
     private static let maxFileSize = 200_000, maxFiles = 24
@@ -26,6 +26,28 @@ import RxAgentSDK
     private let locked: [String: String]
     private let drawsArtwork: Bool
     private let artist: VideoArtist
+    var sceneMedia: PreviewSceneMedia?
+    private var conversion: Task<Void, Error>?
+    var expectedMedia: [String: StoryboardMedium] = [:]
+    private var convertedMedia: [String: StoryboardMedium] = [:]
+    private var conversionFailures: [String: String] = [:]
+
+    func convertScene(_ id: String, to medium: StoryboardMedium, movement: String) async throws {
+        guard !closed, conversion == nil, let sceneMedia else { throw ArtworkError("Scene conversion is unavailable or already running.") }
+        if let requested = expectedMedia[id], requested != medium { throw ArtworkError("The user selected \(requested.label) for \(id).") }
+        let work = Task { try await sceneMedia.convert(id: id, to: medium, movement: movement, in: self) }
+        conversion = work
+        defer { conversion = nil }
+        do {
+            try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            convertedMedia[id] = medium
+            conversionFailures[id] = nil
+        } catch {
+            conversionFailures[id] = error.localizedDescription
+            throw error
+        }
+    }
+
     private var generatingImage = false
     private var imageTask: Task<Data, Error>?
     private var closed = false
@@ -40,7 +62,7 @@ import RxAgentSDK
         artist = VideoArtist(artwork)
     }
 
-    func close() { closed = true; imageTask?.cancel(); engine.closeAll() }
+    func close() { closed = true; conversion?.cancel(); imageTask?.cancel(); engine.closeAll() }
 
     /// Agent-owned files keyed by path relative to src/.
     func files() -> [String: String] {
@@ -75,16 +97,21 @@ import RxAgentSDK
     /// Images live outside src/ so Remotion can wait for them using Img + staticFile.
     var assetDirectory: URL { root.appendingPathComponent("public/scenes", isDirectory: true) }
 
+    func assetURL(named name: String) throws -> URL {
+        guard Self.validAssetName(name) else { throw PipelineError.invalid("Invalid scene asset filename.") }
+        let resolved = assetDirectory.appendingPathComponent(name).resolvingSymlinksInPath()
+        guard resolved.deletingLastPathComponent() == assetDirectory.resolvingSymlinksInPath() else {
+            throw PipelineError.invalid("Scene assets must stay in public/scenes/.")
+        }
+        return resolved
+    }
+
     func assets() throws -> [String: Data] {
         guard FileManager.default.fileExists(atPath: assetDirectory.path) else { return [:] }
         var result: [String: Data] = [:]
         for url in try FileManager.default.contentsOfDirectory(at: assetDirectory, includingPropertiesForKeys: nil) {
             guard Self.validAssetName(url.lastPathComponent) else { continue }
-            let resolved = url.resolvingSymlinksInPath()
-            guard resolved.deletingLastPathComponent() == assetDirectory.resolvingSymlinksInPath() else {
-                throw PipelineError.invalid("Scene assets must stay in public/scenes/.")
-            }
-            result[url.lastPathComponent] = try Data(contentsOf: resolved)
+            result[url.lastPathComponent] = try Data(contentsOf: assetURL(named: url.lastPathComponent))
         }
         return result
     }
@@ -203,6 +230,17 @@ import RxAgentSDK
         engine.close(projectURL: root)
         do {
             try restoreLocked()
+            if conversion != nil { return "Wait for the shot conversion to finish." }
+            if let failure = conversionFailures.first { return "Shot \(failure.key): \(failure.value)" }
+            for (id, medium) in expectedMedia where convertedMedia[id] != medium {
+                return "Call set_scene_medium for shot \(id) with medium \(medium.rawValue) before finishing."
+            }
+            if !convertedMedia.isEmpty {
+                let scenes = PreviewScenePlan(files()["storyboard.ts"])?.scenes ?? []
+                for (id, medium) in convertedMedia where !scenes.contains(where: { $0.id == id && $0.medium == medium }) {
+                    return "Shot \(id) must use the requested \(medium.label) medium."
+                }
+            }
             guard FileManager.default.fileExists(atPath: src.appendingPathComponent("video.tsx").path) else {
                 return "src/video.tsx does not exist. Create it and export the root component: export const Video = () => …"
             }
@@ -227,7 +265,7 @@ import RxAgentSDK
 
     var tools: [AnyAgentTool] {
         let path: JSONValue = ["type": "string", "description": "Path inside src/, e.g. \"video.tsx\" or \"parts/Title.tsx\"."]
-        let all: [AnyAgentTool] = [
+        var all: [AnyAgentTool] = [
             .dynamic(name: "list_files",
                      description: "List the files in the video project's src/ folder with their sizes. song.json and index.tsx are app-owned and read-only.",
                      inputSchema: ["type": "object", "properties": [:]],
@@ -293,6 +331,22 @@ import RxAgentSDK
                 await self.checkTool()
             },
         ]
+        if sceneMedia != nil {
+            all.append(.dynamic(name: "set_scene_medium",
+                description: "Switch a staged shot to Image or Video. Generates real video footage with Flowcy or uses a still for an image. Pass the exact shot ID from storyboard.ts.",
+                inputSchema: ["type": "object", "properties": [
+                    "id": ["type": "string"], "medium": ["type": "string", "enum": ["image", "video"]],
+                    "movement": ["type": "string", "description": "Requested on-screen motion when generating a clip."]
+                ], "required": ["id", "medium"]]) { [self] args, _ in
+                    guard let id = args["id"]?.stringValue, let medium = args["medium"]?.stringValue.flatMap(StoryboardMedium.init(rawValue:)) else {
+                        return .error("Provide a shot ID and image or video.")
+                    }
+                    do {
+                        try await self.convertScene(id, to: medium, movement: args["movement"]?.stringValue ?? "")
+                        return .text("Shot \(id) now uses \(medium.label).")
+                    } catch { return .error(error.localizedDescription) }
+                })
+        }
         return drawsArtwork ? all : all.filter { !["generate_image", "import_image"].contains($0.name) }
     }
 

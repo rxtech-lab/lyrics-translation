@@ -69,6 +69,120 @@ final class StoryboardRenderTests: XCTestCase {
         }
     }
 
+    private func artwork(_ width: Int, _ height: Int, _ shapes: [CGRect], ellipses: [CGRect] = []) throws -> Data {
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        // Shapes use image coordinates, with y pointing down.
+        canvas.translateBy(x: 0, y: CGFloat(height)); canvas.scaleBy(x: 1, y: -1)
+        canvas.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+        canvas.fill(shapes)
+        for ellipse in ellipses { canvas.fillEllipse(in: ellipse) }
+        let output = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(canvas.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return output as Data
+    }
+
+    func testCutOffSides() throws {
+        // A rail only 7% as wide as the artwork that leaves through the top.
+        let rail = try artwork(800, 400, [CGRect(x: 40, y: 0, width: 50, height: 300), CGRect(x: 40, y: 250, width: 700, height: 50)])
+        XCTAssertEqual(try ArtworkPNG.cutout(rail).edges, "t")
+        // Hair that just touches the top border above shoulders that leave through the base.
+        let bust = try artwork(800, 800, [CGRect(x: 100, y: 500, width: 600, height: 300)], ellipses: [CGRect(x: 250, y: 0, width: 300, height: 600)])
+        XCTAssertEqual(try ArtworkPNG.cutout(bust, figure: true).edges, "b")
+        // A person cut straight at the waist above the border.
+        let waist = try artwork(800, 800, [CGRect(x: 200, y: 40, width: 400, height: 700)])
+        XCTAssertEqual(try ArtworkPNG.cutout(waist, figure: true).edges, "b")
+    }
+
+    /// One shot per case on a dark plate. The artwork is red and fills its image, so a visible cut-off side shows as plate in the probed strip.
+    @MainActor func testCutOffArtworkStaysAgainstTheFrameAndLightIsSoft() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        let plate = root.appendingPathComponent("plate.png")
+        try ffmpeg(["-f", "lavfi", "-i", "color=c=0x202840:s=1920x1080", "-frames:v", "1", plate.path])
+        try VideoWorkspace.writeAssets(["plate.png": Data(contentsOf: plate), "art.png": artwork(160, 90, [CGRect(x: 0, y: 0, width: 160, height: 90)])], to: root)
+
+        struct Case { var edges: String, role = "subject", camera: String, motion: String, x: Double, y: Double, height: Double }
+        let cases = [Case(edges: "tb", camera: "tilt-down", motion: "breathe", x: 0.28, y: 0.73, height: 1.08),
+                     Case(edges: "t", role: "foreground", camera: "tilt-up", motion: "still", x: 0.5, y: 0.48, height: 0.76),
+                     Case(edges: "b", camera: "crane-up", motion: "bounce", x: 0.5, y: 0.6, height: 0.5),
+                     Case(edges: "l", role: "foreground", camera: "orbit", motion: "pass-left", x: 0.4, y: 0.5, height: 0.6),
+                     Case(edges: "r", role: "midground", camera: "pan-left", motion: "enter-left", x: 0.6, y: 0.5, height: 0.6),
+                     Case(edges: "lr", role: "midground", camera: "roll", motion: "sway", x: 0.5, y: 0.5, height: 0.5)]
+        let lights = ["bokeh", "rays", "fog"]
+        var shots: [[String: Any]] = [], layer: [String: Any] = ["src": "plate.png", "role": "background", "motion": "still", "x": 0.5, "y": 0.5, "height": 0.85, "aspect": 1.778, "edges": ""]
+        let background = layer
+        for (index, item) in cases.enumerated() {
+            layer = ["src": "art.png", "role": item.role, "motion": item.motion, "x": item.x, "y": item.y, "height": item.height, "aspect": 16.0 / 9, "edges": item.edges]
+            shots.append(["id": "case\(index)", "start": index * 6, "end": index * 6 + 6, "title": "", "camera": item.camera, "transition": "cut", "energy": 0.9,
+                          "effects": [String](), "lyrics": "top", "layers": [background, layer]])
+        }
+        for (index, light) in lights.enumerated() {
+            let start = (cases.count + index) * 6
+            shots.append(["id": light, "start": start, "end": start + 6, "title": "", "camera": "drift", "transition": "cut", "energy": 0.9,
+                          "effects": [light], "lyrics": "top", "layers": [background]])
+        }
+        let board = try JSONSerialization.data(withJSONObject: ["title": "", "palette": ["#8A98AD", "#D4C4AE", "#F2EBDE"], "shots": shots])
+        try "export const storyboard = \(String(decoding: board, as: UTF8.self));".write(to: src.appendingPathComponent("storyboard.ts"), atomically: true, encoding: .utf8)
+        try VideoKit.source.write(to: src.appendingPathComponent("kit.tsx"), atomically: true, encoding: .utf8)
+        try #"{"fps":2,"audio":"","lines":[]}"#.write(to: src.appendingPathComponent("song.json"), atomically: true, encoding: .utf8)
+        try """
+        import React from 'react';
+        import {registerRoot, Composition, useCurrentFrame} from 'remotion';
+        import {Stage} from './kit';
+        const Video = () => <Stage t={useCurrentFrame() / 2} scrim={false}/>;
+        registerRoot(() => <Composition id="Main" component={Video} width={1920} height={1080} fps={2} durationInFrames={\(shots.count * 12)}/>);
+        """.write(to: src.appendingPathComponent("index.tsx"), atomically: true, encoding: .utf8)
+        let engine = MotionVideoEngine()
+        defer { engine.closeAll() }
+        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx")
+        func render(_ frame: Int) async throws -> (bytes: [UInt8], row: Int) {
+            let url = root.appendingPathComponent("\(frame).png")
+            try await engine.renderStill(project: project, frame: frame, to: url)
+            let image = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+            var bytes = [UInt8](repeating: 0, count: 1920 * 1080 * 4)
+            bytes.withUnsafeMutableBytes {
+                CGContext(data: $0.baseAddress, width: 1920, height: 1080, bitsPerComponent: 8, bytesPerRow: 7680, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.draw(image, in: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+            }
+            return (bytes, 7680)
+        }
+        for (index, item) in cases.enumerated() {
+            for step in [4, 6, 8, 11] { // after the entrance
+                let (bytes, row) = try await render(index * 12 + step)
+                func red(_ x: Int, _ y: Int) -> Bool { bytes[y * row + x * 4] > 180 && bytes[y * row + x * 4 + 2] < 80 }
+                // Somewhere along each cut-off side the artwork has to meet the frame itself.
+                for side in item.edges {
+                    let touches = switch side {
+                    case "l": (0..<1080).contains { red(1, $0) }
+                    case "r": (0..<1080).contains { red(1918, $0) }
+                    case "t": (0..<1920).contains { red($0, 1) }
+                    default: (0..<1920).contains { red($0, 1078) }
+                    }
+                    XCTAssertTrue(touches, "\(item.camera) \(item.motion): the \(side) side of \(item.edges) artwork is inside the frame at step \(step)")
+                }
+            }
+        }
+        for (index, light) in lights.enumerated() {
+            let (bytes, row) = try await render((cases.count + index) * 12 + 6)
+            var step = 0, brightest = 0
+            for y in stride(from: 4, to: 1076, by: 3) {
+                for x in stride(from: 4, to: 1912, by: 3) {
+                    let p = y * row + x * 4 + 1, value = Int(bytes[p])
+                    step = max(step, abs(value - Int(bytes[p + 16])), abs(value - Int(bytes[p + 4 * row])))
+                    brightest = max(brightest, value)
+                }
+            }
+            XCTAssertLessThan(step, 12, "\(light) has a visible outline")
+            XCTAssertGreaterThan(brightest, 50, "\(light) is not visible")
+            XCTAssertLessThan(brightest, 190, "\(light) washes out the picture")
+        }
+    }
+
     func testFootageTarget() {
         XCTAssertEqual(footageTarget(CGSize(width: 1280, height: 720), video: true), CGSize(width: 3840, height: 2160))
         XCTAssertEqual(footageTarget(CGSize(width: 360, height: 640), video: true), CGSize(width: 2160, height: 3840))
@@ -144,7 +258,7 @@ final class StoryboardRenderTests: XCTestCase {
             width:480,height:200,backgroundColor:'#ffffff',color:'#000000',fontSize:24}}>{line.text}</div>}</>;
         };
         """
-        try (mode == .none ? LyricVideoSheet.pictureOnlyStage : lyricStage)
+        try (mode == .none ? LyricVideoView.pictureOnlyStage : lyricStage)
             .write(to: src.appendingPathComponent("video.tsx"), atomically: true, encoding: .utf8)
         let entry = """
         import React from 'react';
@@ -248,6 +362,35 @@ final class StoryboardRenderTests: XCTestCase {
         context.draw(lyricArea, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let isWhite = (0..<3).allSatisfy { rgb[$0] > 220 }
         XCTAssertEqual(isWhite, lyricsVisible, "Lyric visibility at frame \(frame)")
+    }
+
+    @MainActor func testPreviewRefinementConvertsClipToStillAndBack() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = VideoWorkspace(root: root, probeFrame: 0)
+        defer { workspace.close() }
+        var board = VideoStoryboard(track: "Original", look: .initial)
+        board.shots = [.init(id: "scene", start: 0, end: 1, title: "Opening", userMedium: .video),
+                       .init(id: "next", start: 1, end: 2, title: "Next")]
+        let source = try board.source([:])
+        let script = LyricVideoScript(track: board.track, files: ["storyboard.ts": source], style: "Concert", agent: "Storyboard")
+        try workspace.write(script.files ?? [:])
+        try VideoWorkspace.writeAssets([:], to: root)
+        let clip = VideoStoryboard.clipFilename(index: 0)
+        try ffmpeg(["-f", "lavfi", "-i", "color=c=red:s=160x90:r=8:d=1", "-c:v", "libx264", workspace.assetDirectory.appending(path: clip).path])
+        workspace.sceneMedia = PreviewSceneMedia(video: script, board: board)
+        try await workspace.convertScene("scene", to: .image, movement: "")
+        let image = try XCTUnwrap(PreviewScenePlan(workspace.files()["storyboard.ts"]))
+        XCTAssertEqual(image.scenes[0].medium, .image)
+        let filename = try XCTUnwrap(image.shots[0]["layers"]?[0]?["src"]?.stringValue)
+        let data = try XCTUnwrap(workspace.assets()[filename])
+        XCTAssertNotNil(CGImageSourceCreateWithData(data as CFData, nil))
+        try await workspace.convertScene("scene", to: .video, movement: "")
+        let restored = try XCTUnwrap(PreviewScenePlan(workspace.files()["storyboard.ts"]))
+        XCTAssertEqual(restored.shots[0]["clip"]?.stringValue, clip)
+        XCTAssertEqual(restored.scenes[0].medium, .video)
+        XCTAssertEqual(restored.shots[1], PreviewScenePlan(source)?.shots[1])
+        XCTAssertEqual(script.files?["storyboard.ts"], source)
     }
 
     private func ffmpeg(_ arguments: [String]) throws {
