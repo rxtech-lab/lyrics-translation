@@ -27,7 +27,7 @@ enum LocalCache: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .network: "Cached web responses and downloaded artwork."
         case .waveforms: "Recorded waveforms. Listen to the recording again to rebuild them."
-        case .enhancedFootage: "4K stills and clips. LyricStudio can enhance the original footage again."
+        case .enhancedFootage: "Enhanced stills, clips, and 1080p preview images. LyricStudio can regenerate these from the original footage."
         case .sceneArtwork: "Painted music video layers, kept so an interrupted video can continue. Finished videos have their own copies."
         case .videoFiles: "Temporary previews, audio copies, render workspaces, and videos prepared for upload."
         case .compiledVideo: "Legacy compiled video scripts from earlier versions of LyricStudio and other apps that shared the cache."

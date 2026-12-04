@@ -21,7 +21,7 @@ packages:
     exactVersion: 1.3.1
   MotionSwift:
     url: https://github.com/rxtech-lab/MotionSwift.git
-    exactVersion: 1.2.0
+    exactVersion: 1.2.1
   RxAgentSDK:
     path: ../rxlab/RxAgentSDK
 targets:

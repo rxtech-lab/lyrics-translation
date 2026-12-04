@@ -14,7 +14,7 @@ final class StoryboardRenderTests: XCTestCase {
         try await verifySavedStoryboard(mode: .none)
     }
 
-    @MainActor func testEnhancedFootageIn4KPreviewAndExport() async throws {
+    @MainActor func testEnhancedFootageIn1080pPreviewAnd4KExport() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["LYRIC_VERIFY_UPSCALE"] == "1",
                           "Enable LYRIC_VERIFY_UPSCALE to download and run the real MLX models.")
         try await verifySavedStoryboard(mode: .original, enhance: true)
@@ -156,6 +156,7 @@ final class StoryboardRenderTests: XCTestCase {
         let engine = MotionVideoEngine()
         defer { engine.closeAll() }
         var enhanced: [String: String] = [:]
+        var previewAssets: [String: String] = [:]
         if enhance {
             let prep = FootagePreparation(cache: root.appending(path: "cache"), models: root.appending(path: "models"))
             enhanced = try await prep.prepare(in: root, model: .general) { _ in }
@@ -171,10 +172,18 @@ final class StoryboardRenderTests: XCTestCase {
             XCTAssertEqual(still.height, 2160)
             let second = try await prep.prepare(in: root, model: .general) { _ in XCTFail("Unexpected cache miss") }
             XCTAssertEqual(second, enhanced)
+            previewAssets = try await prep.prepare(in: root, model: .general, forPreview: true) { _ in }
+            let previewPNG = try XCTUnwrap(previewAssets.values.first(where: { $0.hasSuffix(".png") }))
+            let previewSource = try XCTUnwrap(CGImageSourceCreateWithURL(URL(fileURLWithPath: previewPNG) as CFURL, nil))
+            let previewStill = try XCTUnwrap(CGImageSourceCreateImageAtIndex(previewSource, 0, nil))
+            XCTAssertEqual(previewStill.width, 1920)
+            XCTAssertEqual(previewStill.height, 1080)
+            let cachedPreview = try await prep.prepare(in: root, model: .general, forPreview: true) { _ in XCTFail("Unexpected preview cache miss") }
+            XCTAssertEqual(cachedPreview, previewAssets)
             try FileManager.default.removeItem(at: root.appending(path: "public/scenes"))
         }
-        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx", enhancedAssets: enhanced)
-        let preview = try await engine.makePreviewSession(project: project, uhd: enhance)
+        let previewProject = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx", enhancedAssets: previewAssets)
+        let preview = try await engine.makePreviewSession(project: previewProject)
         let frames = [(7, 2), (8, 0), (12, 1), (16, 2), (9, 0)]
         for (frame, channel) in frames {
             try await preview.seek(to: frame)
@@ -182,11 +191,13 @@ final class StoryboardRenderTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(25))
             }
             let displayed = try XCTUnwrap(preview.player.displayedFrame)
-            if enhance { XCTAssertEqual(displayed.image.width, 3840); XCTAssertEqual(displayed.image.height, 2160) }
+            XCTAssertEqual(displayed.image.width, 1920)
+            XCTAssertEqual(displayed.image.height, 1080)
             XCTAssertEqual(displayed.frame, frame)
             try assertColor(displayed.image, channel: channel, frame: frame, lyricsVisible: mode != .none && (8..<16).contains(frame))
         }
         let output = root.appendingPathComponent("export.mp4")
+        let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx", enhancedAssets: enhanced)
         try await engine.renderMovie(project: project, to: output,
                                      settings: .init(width: enhance ? 3840 : 320, height: enhance ? 2160 : 180, fps: 8, concurrency: 2)) { _ in }
         let movie = AVURLAsset(url: output)

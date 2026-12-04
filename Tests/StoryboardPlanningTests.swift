@@ -34,6 +34,71 @@ final class StoryboardPlanningTests: XCTestCase {
         try JSONDecoder().decode(VideoStoryboard.Edit.self, from: Data(json.utf8))
     }
 
+    @MainActor func testDesignReviewGatesShotsAndSurvivesReopening() throws {
+        final class DocumentBox { var song = Song() }
+        let box = DocumentBox()
+        func open(_ board: VideoStoryboard) -> StoryboardStudio {
+            StoryboardStudio(board: board, song: Binding(get: { box.song }, set: { box.song = $0 }),
+                             title: "Last Train", lines: [], duration: 8)
+        }
+        let draft: JSONValue = [
+            "title": "Last Train", "concept": "A traveler returns home.",
+            "palette": ["#000000", "#cc8800", "#ffffff"],
+            "cast": [["name": "Ari", "look": "Silver hair, red scarf"]],
+            "scenes": [["name": "Platform", "look": "Amber lamps over wet tile"]]
+        ]
+        let shots: JSONValue = ["shots": [["id": "arrival", "start": 0, "title": "Arrival", "action": "Ari steps down.",
+            "picture": "A traveler stands beneath the station clock.", "cast": ["Ari"], "setting": "Platform"]]]
+        let studio = open(VideoStoryboard(track: "Original", look: VideoLook(style: .typography)))
+        studio.confirmDesigns()
+        XCTAssertTrue(studio.apply(shots, replacing: true).isError)
+        XCTAssertFalse(studio.proposeDesigns(draft).isError)
+        XCTAssertTrue(studio.proposeDesigns(["scenes": []]).isError)
+        XCTAssertTrue(studio.apply(shots, replacing: false).isError)
+        let saved = try JSONEncoder().encode(XCTUnwrap(box.song.storyboards.first))
+        let reopened = open(try JSONDecoder().decode(VideoStoryboard.self, from: saved))
+        XCTAssertTrue(reopened.board.needsDesignReview)
+        XCTAssertTrue(reopened.board.shots.isEmpty)
+        XCTAssertTrue(reopened.board.report.contains("Amber lamps over wet tile"))
+
+        let revised: JSONValue = [
+            "title": "Last Train", "concept": "A traveler returns home.", "palette": ["#000000", "#cc8800", "#ffffff"],
+            "cast": [["name": "Ari", "look": "Silver hair, blue scarf"]],
+            "scenes": [["name": "Platform", "look": "Cool light on wet tile"]]
+        ]
+        XCTAssertFalse(studio.proposeDesigns(revised).isError)
+        reopened.confirmDesigns()
+        XCTAssertTrue(reopened.board.needsDesignReview, "A stale review must show the revised designs before confirming.")
+        reopened.confirmDesigns()
+        let confirmed = open(try XCTUnwrap(box.song.storyboards.first))
+        XCTAssertFalse(confirmed.board.needsDesignReview)
+        XCTAssertTrue(confirmed.board.shots.isEmpty)
+        XCTAssertTrue(confirmed.proposeDesigns(draft).isError)
+        XCTAssertTrue(confirmed.apply(["cast": [], "shots": shots["shots"]!], replacing: true).isError)
+        XCTAssertFalse(confirmed.apply(shots, replacing: true).isError)
+        XCTAssertTrue(confirmed.apply(["shots": [["id": "arrival", "setting": "Beach"]]], replacing: false).isError)
+        let board = try XCTUnwrap(box.song.storyboards.first)
+        let shot = try XCTUnwrap(board.shots.first)
+        XCTAssertEqual(shot.setting, "Platform")
+        for prompt in [board.framePrompt(shot), board.clipGenerationPrompt(shot)] {
+            XCTAssertTrue(prompt.contains("blue scarf"))
+            XCTAssertTrue(prompt.contains("Cool light on wet tile"))
+        }
+    }
+
+    func testDesignProposalCanDescribeAnUninhabitedScene() throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook())
+        var proposal = VideoStoryboard.DesignProposal(title: "Dawn", concept: "Light reaches the valley.",
+            palette: ["#000000", "#887777", "#ffffff"], cast: [], scenes: [.init(name: "Valley", look: "Misty slopes")])
+        try board.reviseDesigns(proposal)
+        XCTAssertTrue(board.cast.isEmpty)
+        proposal.scenes.append(.init(name: " valley ", look: "Another location"))
+        XCTAssertThrowsError(try board.reviseDesigns(proposal))
+        proposal.scenes.removeAll()
+        XCTAssertThrowsError(try board.reviseDesigns(proposal))
+        XCTAssertEqual(board.sceneDesigns?.map(\.name), ["Valley"])
+    }
+
     @MainActor func testReviewAndPlannerEditsPersistWithoutGeneration() throws {
         let planJSON = #"""
             {"title":"Concert","concept":"The singer arrives.","palette":["#111111","#cccccc","#ffffff"],
