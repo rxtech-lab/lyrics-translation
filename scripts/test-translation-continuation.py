@@ -16,7 +16,8 @@ harness = r'''
 import Foundation
 import NaturalLanguage
 struct Rhyme: Codable { var words: String; var sound: String; var relatedLines: [Int] }
-typealias AgentSetting = Int
+struct AgentSetting { let id: String; var provider = "Codex" }
+struct FlowcyError: Error {}
 typealias LyricLine = Line
 @MainActor final class Box<T> { var value: T; init(_ value: T) { self.value = value } }
 @MainActor struct Binding<T> {
@@ -43,6 +44,7 @@ struct TranslationJob {
     var instruction: String
     var lineIDs: [UUID]
     var pendingIDs: [UUID]
+    var useFlowcy: Bool?
     var state = State.running
     var status = "Starting"
     var error: String?
@@ -57,9 +59,9 @@ struct Song {
     var jobs: [TranslationJob] = []
     var direction = "Direction"
     var target = "English"
-    var agents = [0, 1, 2, 3, 4]
+    var agents = (0...4).map { AgentSetting(id: String($0)) }
     mutating func checkpoint(_ title: String) {}
-    mutating func setRhymes(_ rhymes: [Rhyme], at index: Int) {}
+    mutating func setRhymes(_ rhymes: [Rhyme], at index: Int, editableLineIDs: Set<UUID>? = nil) {}
     mutating func replaceAnalysisRhymes(_ rhymes: [Int: [Rhyme]]) {}
 }
 @MainActor final class Pipeline {
@@ -79,12 +81,14 @@ struct Song {
     var interruptSecondLine = true
     var cancelAtLastCheck = false
     var rhythmReply: ((String) -> String?)?
+    var providers: [String] = []
     var calls: [String] = []
     var prompts: [String] = []
     func beginUsage(_ title: String, song: Binding<Song>) {}
     func endUsage() {}
-    func ask(_ setting: Int, _ prompt: String, step: String) async throws -> String {
+    func ask(_ setting: AgentSetting, _ prompt: String, step: String) async throws -> String {
         try Task.checkCancellation()
+        providers.append(setting.provider)
         calls.append(step); prompts.append(prompt)
         if step == "Direction" { return "Direction" }
         if step == "Rhyme plan" { return #"{"groups":[],"conflicts":[]}"# }
@@ -188,6 +192,34 @@ tests = r'''
         assert(binding.wrappedValue.jobs[0].error == nil)
         assert(!pipeline.calls.contains { $0.hasPrefix("Line 2") || $0.hasPrefix("Line 3") })
         assert(pipeline.prompts.contains { $0.contains("Unresolved embedded voice rhyme") })
+        let selected = Binding(box: Box(Song()))
+        let flowcy = Pipeline()
+        flowcy.failRhyme = false
+        let chosen = Set(selected.wrappedValue.lines.prefix(2).map(\.id))
+        flowcy.start(song: selected, lines: chosen, instruction: "Use simple language", useFlowcy: true)
+        await flowcy.wait()
+        assert(flowcy.canRetryTranslation && selected.wrappedValue.jobs[0].state == .failed)
+        assert(selected.wrappedValue.lines.map(\.translated) == ["Checked translation", "Previous", "Previous"])
+        let paused = selected.wrappedValue.jobs[0]
+        flowcy.start(song: selected, instruction: paused.instruction, retryIDs: Set(paused.pendingIDs), jobID: paused.id)
+        await flowcy.wait()
+        assert(flowcy.providers.allSatisfy { $0 == "Flowcy" })
+        assert(flowcy.calls.contains("Line 2 · Rhythm") && flowcy.calls.contains("Line 2 · Rhyme check"))
+        assert(flowcy.prompts.contains { $0.contains("Use simple language") })
+        assert(selected.wrappedValue.lines.map(\.translated) == ["Checked translation", "Checked translation", "Previous"])
+        assert(!flowcy.calls.contains { $0.hasPrefix("Line 3") })
+        assert(selected.wrappedValue.jobs[0].state == .completed)
+        let reordered = Binding(box: Box(Song()))
+        let changed = Pipeline()
+        changed.rhythmReply = { _ in
+            reordered.wrappedValue.lines.reverse()
+            return #"{"syllables":1,"stress":"1","rhymes":[]}"#
+        }
+        changed.start(song: reordered, lines: [reordered.wrappedValue.lines[0].id], useFlowcy: true)
+        await changed.wait()
+        assert(reordered.wrappedValue.jobs[0].state == .failed)
+        assert(reordered.wrappedValue.lines.allSatisfy { $0.translated == "Previous" && $0.syllables == 0 })
+        print("Flowcy selected-line scope, lyric checks, retained instructions and interrupted-job resume passed")
         // Cancellation at the failed check must stop before processing the next line.
         let stoppedBinding = Binding(box: Box(Song()))
         let stopped = Pipeline()

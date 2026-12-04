@@ -672,10 +672,14 @@ struct FlowLayout: Layout {
     var spacing: CGFloat = 0
     var lineSpacing: CGFloat = 6
 
-    private func rows(_ subviews: Subviews, width: CGFloat) -> [(items: [(Int, CGSize)], width: CGFloat, height: CGFloat)] {
+    // Word labels use their intrinsic size for every width proposal and for placement.
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    private func rows(_ sizes: [CGSize], width: CGFloat) -> [(items: [(Int, CGSize)], width: CGFloat, height: CGFloat)] {
         var rows: [(items: [(Int, CGSize)], width: CGFloat, height: CGFloat)] = [([], 0, 0)]
-        for (index, view) in subviews.enumerated() {
-            let size = view.sizeThatFits(.unspecified)
+        for (index, size) in sizes.enumerated() {
             let needed = rows[rows.count - 1].items.isEmpty ? size.width : rows[rows.count - 1].width + spacing + size.width
             if needed > width, !rows[rows.count - 1].items.isEmpty { rows.append(([], 0, 0)) }
             let row = rows.count - 1
@@ -686,15 +690,15 @@ struct FlowLayout: Layout {
         return rows
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = rows(subviews, width: proposal.width ?? .infinity)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        let rows = rows(cache, width: proposal.width ?? .infinity)
         let height = rows.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(0, rows.count - 1))
         return CGSize(width: proposal.width ?? rows.map(\.width).max() ?? 0, height: height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
         var y = bounds.minY
-        for row in rows(subviews, width: bounds.width) {
+        for row in rows(cache, width: bounds.width) {
             var x = switch alignment {
             case .center: bounds.minX + (bounds.width - row.width) / 2
             case .trailing: bounds.maxX - row.width

@@ -29,7 +29,6 @@ struct ShareLyricsSheet: View {
     @State private var includeVideo = true
     @State private var videoHasAudio = false
     @State private var importingVideo = false
-    @State private var manager: OAuthManager?
     @State private var signInSession: SignInSession?
     private struct SignInSession: Identifiable {
         let id = UUID()
@@ -37,7 +36,7 @@ struct ShareLyricsSheet: View {
     }
 
     @State private var signedIn = false
-    private let storage = KeychainTokenStorage(serviceName: "app.rxlab.LyricStudio.auth")
+    private let storage = LyricAccount.storage
     private var server: String {
         Bundle.main.object(forInfoDictionaryKey: "LyricStudioServerURL") as? String ?? ""
     }
@@ -302,31 +301,8 @@ struct ShareLyricsSheet: View {
     }
 
     private func prepareSignIn() {
-        do { signInSession = try SignInSession(manager: authenticationManager()) }
+        do { signInSession = try SignInSession(manager: LyricAccount.manager()) }
         catch { status = error.localizedDescription }
-    }
-
-    private func authenticationManager() throws -> OAuthManager {
-        if let manager { return manager }
-        guard let client = Bundle.main.object(forInfoDictionaryKey: "RxAuthClientID") as? String,
-              !client.isEmpty, !client.contains("$(") else { throw ShareError.configuration }
-        let configuration = RxAuthConfiguration(
-            issuer: "https://auth.rxlab.app", clientID: client,
-            redirectURI: "lyricstudio://oauth-callback", scopes: ["openid", "read:profile", "read:email"],
-            passkeyChallengePath: "/api/oauth/passkey/authenticate/options",
-            passkeyVerificationPath: "/api/oauth/passkey/authenticate/verify",
-            passkeyRegistrationChallengePath: "/api/oauth/passkey/register/options",
-            passkeyRegistrationVerificationPath: "/api/oauth/passkey/register/verify",
-            passkeyUpgradeChallengePath: "/api/oauth/passkey/upgrade/options",
-            passkeyUpgradeVerificationPath: "/api/oauth/passkey/upgrade/verify",
-            passkeyAccountCreationOptionsPath: "/api/oauth/passkey/account-creation/options",
-            passkeyAccountCreationVerifyPath: "/api/oauth/passkey/account-creation/verify",
-            passkeyRelyingPartyIdentifier: "rxlab.app",
-            keychainServiceName: "app.rxlab.LyricStudio.auth"
-        )
-        let auth = OAuthManager(configuration: configuration, tokenStorage: storage)
-        manager = auth
-        return auth
     }
 
     private func checkPublication(unpublish: Bool = false) async {
@@ -335,7 +311,7 @@ struct ShareLyricsSheet: View {
         activity = unpublish ? "Unpublishing…" : "Checking publication…"
         defer { busy = false }
         do {
-            let auth = try authenticationManager()
+            let auth = try LyricAccount.manager()
             try await auth.refreshTokenIfNeeded()
             guard let token = storage.getAccessToken() else { signedIn = false; loaded = false; sharedURL = nil; return }
             guard let url = URL(string: server + "/api/shares?documentId=" + id.uuidString),
@@ -368,7 +344,7 @@ struct ShareLyricsSheet: View {
         busy = true; defer { busy = false }
         do {
             guard let client = Bundle.main.object(forInfoDictionaryKey: "RxAuthClientID") as? String, !client.isEmpty, !client.contains("$("), let endpoint = URL(string: server + "/api/shares"), endpoint.host != nil, !server.contains("$("), !server.isEmpty else { throw ShareError.configuration }
-            let auth = try authenticationManager()
+            let auth = try LyricAccount.manager()
             guard storage.getAccessToken() != nil else { signedIn = false; signInSession = SignInSession(manager: auth); return }
             if storage.isTokenExpired() {
                 do { try await auth.refreshTokenIfNeeded() }

@@ -4,10 +4,12 @@ import Foundation
 struct VideoArtist: Sendable {
     let configuration: ArtworkConfiguration
     let key: String
+    private let cache: URL
 
-    init(_ configuration: ArtworkConfiguration = .load()) {
+    init(_ configuration: ArtworkConfiguration = .load(), cache: URL = Self.cacheDirectory) {
+        self.cache = cache
         self.configuration = configuration
-        key = configuration.provider == .codex ? "" : ArtworkKeychain.read(configuration)
+        key = configuration.usesEndpoint ? ArtworkKeychain.read(configuration) : ""
     }
 
     /// Image requests running at once.
@@ -15,6 +17,7 @@ struct VideoArtist: Sendable {
 
     /// A normalized PNG. `reference` keeps characters and places consistent between pictures.
     func draw(_ prompt: String, transparent: Bool, reference: Data? = nil) async throws -> Data {
+        guard configuration.provider != .flowcy else { throw ArtworkError("Generate Flowcy images from the reviewed storyboard.") }
         let reference = try reference.map { try ArtworkPNG.encode($0, keyGreen: false, requireAlpha: false) }
         let raw: Data
         if configuration.provider == .codex {
@@ -45,18 +48,7 @@ struct VideoArtist: Sendable {
         case 1 where prompts.count == 1:
             return [try await picture(prompts[0], reference: reference)]
         case 4 where (1...4).contains(prompts.count):
-            let positions = ["Top left", "Top right", "Bottom left", "Bottom right"]
-            let descriptions = positions.enumerated().map { index, position in
-                let instruction = index < prompts.count ? prompts[index] : "Leave this entire cell a solid neutral gray."
-                return "\(position) cell:\n\(instruction)"
-            }
-            let prompt = """
-            Draw one landscape storyboard sheet on a 16:9 canvas. Divide the entire canvas into exactly two equal columns and two equal rows.
-            Each cell is a separate full-bleed picture. Place the cuts exactly at the horizontal and vertical midpoints.
-            Keep each composition inside its cell. Use no gutters, dividers, margins, numbers, labels or lettering.
-
-            \(descriptions.joined(separator: "\n\n"))
-            """
+            let prompt = Self.sheetPrompt(prompts)
             let sheet = try await draw(prompt, transparent: false, reference: reference)
             try Task.checkCancellation()
             return try await Task.detached(priority: .userInitiated) {
@@ -67,6 +59,21 @@ struct VideoArtist: Sendable {
         }
     }
 
+    static func sheetPrompt(_ prompts: [String]) -> String {
+        let positions = ["Top left", "Top right", "Bottom left", "Bottom right"]
+        let descriptions = positions.enumerated().map { index, position in
+            let instruction = index < prompts.count ? prompts[index] : "Leave this entire cell a solid neutral gray."
+            return "\(position) cell:\n\(instruction)"
+        }
+        return """
+        Draw one landscape storyboard sheet on a 16:9 canvas. Divide the entire canvas into exactly two equal columns and two equal rows.
+        Each cell is a separate full-bleed picture. Place the cuts exactly at the horizontal and vertical midpoints.
+        Keep each composition inside its cell. Use no gutters, dividers, margins, numbers, labels or lettering.
+
+        \(descriptions.joined(separator: "\n\n"))
+        """
+    }
+
     // MARK: Scene layers
 
     struct Layer: Sendable { var data: Data; var fileExtension: String; var aspect: Double; var edges: String }
@@ -75,17 +82,17 @@ struct VideoArtist: Sendable {
 
     /// Finished layers are cached by their exact request, so a cancelled or failed video continues where it stopped.
     func layer(_ prompt: String, opaque: Bool, figure: Bool = false, reference: Data?) async throws -> Layer {
-        let source = [configuration.provider.rawValue, configuration.baseURL, configuration.model?.id ?? "", opaque ? "opaque" : "cutout", prompt,
+        let source = [configuration.provider.rawValue, configuration.baseURL, configuration.model?.id ?? "", opaque ? "opaque-native-resolution" : "cutout", prompt,
                       reference.map { VideoStoryboard.hash($0) } ?? ""].joined(separator: "\u{1F}")
         let name = VideoStoryboard.hash(source) + (opaque ? ".jpg" : ".png")
-        let file = Self.cacheDirectory.appendingPathComponent(name)
+        let file = cache.appendingPathComponent(name)
         let data: Data
         if let cached = try? Data(contentsOf: file) {
             data = cached
         } else {
             let png = try await draw(prompt, transparent: !opaque, reference: reference)
-            data = opaque ? try await Task.detached { try ArtworkPNG.jpeg(png, maxPixels: 2048, quality: 0.9) }.value : png
-            try FileManager.default.createDirectory(at: Self.cacheDirectory, withIntermediateDirectories: true)
+            data = opaque ? try await Task.detached { try ArtworkPNG.fullResolutionJPEG(png) }.value : png
+            try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
         }
         if opaque { return Layer(data: data, fileExtension: "jpg", aspect: 16 / 9, edges: "") }
@@ -95,18 +102,51 @@ struct VideoArtist: Sendable {
 
     /// Paints every layer of the storyboard, several at a time. Each shot's approved frame is the reference for its layers.
     func paint(_ board: VideoStoryboard, progress: @escaping @MainActor (Int, Int) -> Void) async throws -> (assets: [String: Data], placed: [String: [VideoStoryboard.Placed]]) {
-        struct Job: Sendable { var shot: String; var index: Int; var prompt: String; var opaque: Bool; var figure: Bool; var reference: Data? }
-        let portraits = Dictionary(board.cast.compactMap { item in item.portrait.map { (item.name, $0) } }, uniquingKeysWith: { first, _ in first })
-        let jobs = board.shots.flatMap { shot in
-            shot.layers.enumerated().map { index, layer in
-                // Without an approved frame the cast portrait still keeps people consistent.
-                let reference = shot.frame ?? (layer.role == "subject" ? shot.cast.lazy.compactMap { portraits[$0] }.first : nil)
-                return Job(shot: shot.id, index: index, prompt: board.layerPrompt(layer, in: shot), opaque: layer.role == "background",
-                           figure: layer.role == "subject" && !shot.cast.isEmpty, reference: reference)
+        struct Job: Sendable {
+            let shot: String
+            let index: Int
+            let attempts: Int
+            let render: @Sendable () async throws -> Layer
+        }
+        let imageShots = board.imageShots
+        var finished: [String: [Int: Layer]] = [:]
+        var jobs: [Job] = []
+        if configuration.provider == .flowcy {
+            // A legacy frame has no provenance. It may be a sheet crop or a downscaled preview.
+            var pending: [VideoStoryboard.Shot] = []
+            for shot in imageShots {
+                if shot.frameIsFullResolution == true, shot.frameProvider == "Flowcy",
+                   shot.frameKey == board.frameKey(shot), let frame = shot.frame {
+                    finished[shot.id] = [0: Layer(data: frame, fileExtension: "jpg", aspect: 16.0 / 9.0, edges: "")]
+                } else {
+                    pending.append(shot)
+                }
+            }
+            if !pending.isEmpty {
+                let account = try await FlowcyClient.shared.accountID()
+                let model = try await FlowcyClient.shared.selectedModel(.image, id: board.flowcyImageModelID)
+                let journal = FlowcyMediaJournal(boardID: board.id, root: cache.appending(path: "FlowcyRenderArtwork"))
+                let requests = try await journal.productionRequests(board: board, shots: pending, model: model.id, account: account)
+                for (id, request) in requests {
+                    jobs.append(Job(shot: id, index: 0, attempts: 1) {
+                        let images = try await journal.run(request) { _ in }
+                        return Layer(data: images[0], fileExtension: "jpg", aspect: 16.0 / 9.0, edges: "")
+                    })
+                }
+            }
+        } else {
+            let portraits = Dictionary(board.cast.compactMap { item in item.portrait.map { (item.name, $0) } }, uniquingKeysWith: { first, _ in first })
+            for shot in imageShots {
+                for (index, plan) in shot.layers.enumerated() {
+                    let reference = shot.frame ?? (plan.role == "subject" ? shot.cast.lazy.compactMap { portraits[$0] }.first : nil)
+                    let prompt = board.layerPrompt(plan, in: shot)
+                    jobs.append(Job(shot: shot.id, index: index, attempts: 2) {
+                        try await layer(prompt, opaque: plan.role == "background", figure: plan.role == "subject" && !shot.cast.isEmpty, reference: reference)
+                    })
+                }
             }
         }
-        guard !jobs.isEmpty else { return ([:], [:]) }
-        var finished: [String: [Int: Layer]] = [:], failures: [String] = [], done = 0
+        var failures: [String] = [], done = 0
         await progress(0, jobs.count)
         await withTaskGroup(of: (Job, Result<Layer, any Error>).self) { group in
             var waiting = jobs.makeIterator()
@@ -114,8 +154,8 @@ struct VideoArtist: Sendable {
                 guard !Task.isCancelled, failures.count < 3, let job = waiting.next() else { return }
                 group.addTask {
                     var last: (any Error)?
-                    for _ in 0..<2 {
-                        do { return (job, .success(try await layer(job.prompt, opaque: job.opaque, figure: job.figure, reference: job.reference))) }
+                    for _ in 0..<job.attempts {
+                        do { return (job, .success(try await job.render())) }
                         catch { last = error; if Task.isCancelled { break } }
                     }
                     return (job, .failure(last ?? CancellationError()))
@@ -136,6 +176,13 @@ struct VideoArtist: Sendable {
         }
         var assets: [String: Data] = [:], placed: [String: [VideoStoryboard.Placed]] = [:]
         for (number, shot) in board.shots.enumerated() {
+            guard shot.medium == .image else { continue }
+            if configuration.provider == .flowcy, let frame = finished[shot.id]?[0] {
+                let name = "shot-\(number + 1)-frame.jpg"
+                assets[name] = frame.data
+                placed[shot.id] = [.init(file: name, aspect: frame.aspect, edges: "", isCompleteFrame: true)]
+                continue
+            }
             placed[shot.id] = shot.layers.indices.compactMap { index in
                 guard let layer = finished[shot.id]?[index] else { return nil }
                 let file = "shot-\(String(format: "%02d", number + 1))-\(index + 1)-\(shot.layers[index].role).\(layer.fileExtension)"

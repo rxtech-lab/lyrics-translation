@@ -8,6 +8,7 @@ import SwiftUI
 struct AppSettingsView: View {
     static let tabKey = "appSettingsTab"
     static let clientsTab = "clients"
+    static let flowcyTab = "flowcy"
     @AppStorage(AppSettingsView.tabKey) private var selectedTab = "storage"
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -16,11 +17,18 @@ struct AppSettingsView: View {
             CacheSettingsView()
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
                 .tag("storage")
+            FootageSettingsView()
+                .tabItem { Label("Video", systemImage: "film") }
+                .tag("video")
+            FlowcySettingsView()
+                .tabItem { Label("Flowcy", systemImage: "person.crop.circle") }
+                .tag(Self.flowcyTab)
             ACPClientSettingsView()
                 .tabItem { Label("ACP Clients", systemImage: "cpu") }
                 .tag(Self.clientsTab)
         }
-        .frame(width: 600, height: 560)
+        .frame(minWidth: 600, maxWidth: .infinity)
+        .frame(height: 560)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
@@ -47,7 +55,7 @@ private struct CacheSelection: Identifiable {
 @MainActor private func cacheAvailable(_ cache: LocalCache) -> Bool {
     switch cache {
     case .waveforms: WaveformRecorder.shared.canClearCache
-    case .sceneArtwork, .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
+    case .sceneArtwork, .enhancedFootage, .videoFiles, .compiledVideo, .temporaryFiles: LocalCacheActivity.shared.videoUsers == 0
     case .network: true
     }
 }
@@ -60,6 +68,7 @@ private extension LocalCache {
         case .network: .blue
         case .waveforms: .purple
         case .sceneArtwork: .green
+        case .enhancedFootage: .indigo
         case .videoFiles: .orange
         case .compiledVideo: .pink
         case .temporaryFiles: .teal
@@ -133,7 +142,7 @@ private struct CacheSettingsView: View {
                         .help("Recalculate cache sizes")
                     }
                     StorageBar(sizes: LocalCache.allCases.map { ($0, loaded ? bytes($0) : 0) })
-                    HStack(spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), alignment: .leading)], alignment: .leading, spacing: 5) {
                         ForEach(LocalCache.allCases) { cache in
                             HStack(spacing: 5) {
                                 Circle().fill(cache.tint).frame(width: 7, height: 7)

@@ -89,10 +89,10 @@ import RxAgentSDK
         return result
     }
 
-    static func validAssetName(_ name: String) -> Bool {
+    nonisolated static func validAssetName(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") &&
         name.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "-_.".unicodeScalars.contains($0) } &&
-        ["png", "jpg", "jpeg", "webp"].contains(URL(fileURLWithPath: name).pathExtension.lowercased())
+        ["png", "jpg", "jpeg", "webp", "mp4"].contains(URL(fileURLWithPath: name).pathExtension.lowercased())
     }
 
     static func writeAssets(_ assets: [String: Data], to root: URL) throws {
@@ -110,7 +110,7 @@ import RxAgentSDK
 
     private func importImage(source: String, name: String) -> AgentToolResult {
         do {
-            guard Self.validAssetName(name) else { return .error("Use a filename such as scene-01-background.png (PNG, JPEG or WebP).") }
+            guard Self.validAssetName(name), !name.lowercased().hasSuffix(".mp4") else { return .error("Use a filename such as scene-01-background.png (PNG, JPEG or WebP).") }
             let sourceURL = URL(fileURLWithPath: source, relativeTo: root).standardizedFileURL.resolvingSymlinksInPath()
             let codexHome = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
@@ -153,7 +153,7 @@ import RxAgentSDK
             guard saved[name] == nil, saved.count < 80 else { throw ArtworkError("Use a new layer filename; at most 80 layers are allowed.") }
             var reference: Data?
             if let name = arguments["reference_name"]?.stringValue {
-                guard Self.validAssetName(name), saved[name] != nil else { throw ArtworkError("reference_name must be an existing scene asset filename.") }
+                guard Self.validAssetName(name), !name.lowercased().hasSuffix(".mp4"), saved[name] != nil else { throw ArtworkError("reference_name must be an existing scene asset filename.") }
                 reference = saved[name]
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
@@ -306,8 +306,8 @@ import RxAgentSDK
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
             return "src/\(name) · \(size) bytes\(Self.reserved.contains(name) || locked[name] != nil ? " · read-only" : "")"
         }
-        let images = ((try? assets()) ?? [:]).keys.sorted().map { "public/scenes/\($0) · image" }
-        return .text((rows + images).isEmpty ? "Project is empty." : (rows + images).joined(separator: "\n"))
+        let media = ((try? assets()) ?? [:]).keys.sorted().map { "public/scenes/\($0) · \($0.hasSuffix(".mp4") ? "video" : "image")" }
+        return .text((rows + media).isEmpty ? "Project is empty." : (rows + media).joined(separator: "\n"))
     }
 
     /// Characters per read_file page. Claude Code rejects tool results over ~25k tokens and the agent then

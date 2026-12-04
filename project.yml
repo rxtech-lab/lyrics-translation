@@ -10,6 +10,9 @@ options:
   deploymentTarget:
     macOS: '26.0'
 packages:
+  MLXSwift:
+    url: https://github.com/ml-explore/mlx-swift
+    exactVersion: 0.32.3
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     from: 2.8.0
@@ -30,6 +33,8 @@ targets:
       - path: icon.icon
         buildPhase: resources
     dependencies:
+      - package: MLXSwift
+        product: MLX
       - package: Sparkle
       - target: LyricPreview
         embed: true
@@ -128,3 +133,22 @@ targets:
           NSExtensionAttributes:
             QLSupportedContentTypes: [app.rxlab.lyric-document]
             QLThumbnailMinimumDimension: 0
+  LyricStudioTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: LyricStudio
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: '6.0'
+schemes:
+  LyricStudio:
+    build:
+      targets:
+        LyricStudio: all
+    run:
+      config: Release
+    test:
+      targets: [LyricStudioTests]

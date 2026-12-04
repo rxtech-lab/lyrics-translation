@@ -56,6 +56,7 @@ struct TranslationJob: Codable, Identifiable, Hashable {
     var updated = Date()
     var title: String
     var instruction = ""
+    var useFlowcy: Bool?
     /// Every line in the job, in song order.
     var lineIDs: [UUID]
     /// Lines not translated yet.
@@ -94,9 +95,26 @@ struct LyricVideoScript: Codable, Identifiable {
     var created = Date()
     /// Storyboard this video was made from, when it had one.
     var storyboardID: UUID?
+    /// The storyboard version it was made from; nil is the first version.
+    var storyboardVersionID: UUID?
+    /// First version of a video without a storyboard that was refined.
+    var rootID: UUID?
+    /// What changed from the version before.
+    var note: String?
+    /// Versions of one video share this id.
+    var familyID: UUID { storyboardID ?? rootID ?? id }
 
-    init(track: String, files: [String: String], assets: [String: Data]? = nil, style: String, agent: String, storyboardID: UUID? = nil) {
-        self.track = track; self.files = files; self.assets = assets; self.style = style; self.agent = agent; self.storyboardID = storyboardID
+    init(track: String, files: [String: String], assets: [String: Data]? = nil, style: String, agent: String,
+         storyboardID: UUID? = nil, storyboardVersionID: UUID? = nil) {
+        self.track = track; self.files = files; self.assets = assets; self.style = style; self.agent = agent
+        self.storyboardID = storyboardID; self.storyboardVersionID = storyboardVersionID
+    }
+    /// Saves this as the next version of `previous`.
+    mutating func follow(_ previous: LyricVideoScript, note: String) {
+        storyboardID = previous.storyboardID
+        storyboardVersionID = previous.storyboardVersionID
+        rootID = previous.storyboardID == nil ? previous.familyID : nil
+        self.note = note
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -109,6 +127,9 @@ struct LyricVideoScript: Codable, Identifiable {
         agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? ""
         created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
         storyboardID = try c.decodeIfPresent(UUID.self, forKey: .storyboardID)
+        storyboardVersionID = try c.decodeIfPresent(UUID.self, forKey: .storyboardVersionID)
+        rootID = try c.decodeIfPresent(UUID.self, forKey: .rootID)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
     }
 }
 struct Revision: Codable, Identifiable {
@@ -180,13 +201,29 @@ struct Song: Codable {
     var videoScripts: [LyricVideoScript]?
     var videoHistory: [LyricVideoScript] {
         get { videoScripts ?? lyricVideo.map { [$0] } ?? [] }
-        set { videoScripts = Array(newValue.prefix(12)); lyricVideo = nil }
+        set {
+            // Keep the 12 newest videos with all their versions.
+            let kept = Set(newValue.map(\.familyID).reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }.prefix(12))
+            videoScripts = newValue.filter { kept.contains($0.familyID) }
+            lyricVideo = nil
+        }
+    }
+    /// Each video once, as its versions with the newest first.
+    var videoFamilies: [[LyricVideoScript]] {
+        videoHistory.reduce(into: [[LyricVideoScript]]()) { families, video in
+            if let index = families.firstIndex(where: { $0[0].familyID == video.familyID }) { families[index].append(video) }
+            else { families.append([video]) }
+        }
     }
     /// Music video plans, newest first. Optional so older documents still open.
     var videoStoryboards: [VideoStoryboard]?
     var storyboards: [VideoStoryboard] {
         get { videoStoryboards ?? [] }
         set { videoStoryboards = newValue.isEmpty ? nil : newValue }
+    }
+    mutating func deleteStoryboardVersion(_ version: VideoStoryboard, of id: UUID) {
+        guard let index = storyboards.firstIndex(where: { $0.id == id }) else { return }
+        storyboards[index].history?.removeAll { $0.versionID == version.versionID }
     }
     /// Lyric video director agent. Optional so older documents still open.
     var videoDirector: AgentSetting?
@@ -311,10 +348,10 @@ struct Song: Codable {
             }
         }
     }
-    /// Stores a fresh rhyme analysis for one line and keeps links symmetric: a partner that points here
-    /// shows up on this line even if the model missed it, and this line's partners point back to it.
+    /// Stores a fresh rhyme analysis, including incoming links from fixed partners.
+    /// Only editable partners receive reciprocal links during a scoped translation.
     /// `relatedLines` are 1-based; self-references (an internal rhyme) are dropped.
-    mutating func setRhymes(_ rhymes: [Rhyme], at index: Int) {
+    mutating func setRhymes(_ rhymes: [Rhyme], at index: Int, editableLineIDs: Set<UUID>? = nil) {
         let number = index + 1
         var own = rhymes.map { r in
             var r = r
@@ -333,6 +370,7 @@ struct Song: Codable {
             for partner in r.relatedLines {
                 let p = partner - 1
                 guard p != index, lines.indices.contains(p) else { continue }
+                if let editableLineIDs, !editableLineIDs.contains(lines[p].id) { continue }
                 if let i = lines[p].rhymes.firstIndex(where: { $0.sound == r.sound || $0.relatedLines.contains(number) }) {
                     if !lines[p].rhymes[i].relatedLines.contains(number) { lines[p].rhymes[i].relatedLines.append(number); lines[p].rhymes[i].relatedLines.sort() }
                 } else {
@@ -348,10 +386,13 @@ struct LyricDocument: FileDocument {
     init() {}
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
-        song = try JSONDecoder().decode(Song.self, from: data)
+        song = try MediaArchive.decode(Song.self, from: data)
+        for board in song.storyboards {
+            try? FlowcyMediaJournal(boardID: board.id).pruneSavedResults(in: board)
+        }
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: try JSONEncoder().encode(song))
+        FileWrapper(regularFileWithContents: try MediaArchive.encode(song))
     }
 }
 @main struct LyricStudioApp: App {

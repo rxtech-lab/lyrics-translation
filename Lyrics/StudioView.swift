@@ -10,6 +10,7 @@ struct StudioView: View {
     @State private var pendingDelete: Set<UUID>?
     @State private var pendingClear: Set<UUID>?
     @State private var video = false
+    @State private var recoveringBoards: [UUID: StoryboardStudio] = [:]
     @State private var sharing = false
     @State private var shareLineIDs: Set<UUID>?
     @State private var sheet: String?
@@ -32,7 +33,7 @@ struct StudioView: View {
     @State private var musicError: String?
     @State private var musicScrub: Double?
     func backgroundPlayer(_ music: AppleMusicTrack) -> some View {
-        TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+        TimelineView(.animation(minimumInterval: 0.2, paused: karaoke)) { _ in
             let playback = MusicPlayback.shared
             let loaded = playback.loadedID == music.id
             let duration = max(0, music.duration ?? 0)
@@ -319,10 +320,10 @@ struct StudioView: View {
             TranslationTeamSheet(song: $document.song, startsTranslation: team ?? false) { resume in pipeline.start(song: $document.song, resume: resume) }
         }
         .sheet(item: $lineRequest) { request in
-            LyricLineSelectionSheet(lines: document.song.lines, request: request) { ids, instruction in
+            LyricLineSelectionSheet(lines: document.song.lines, request: request) { ids, instruction, useFlowcy in
                 switch request {
                 case .analyze: pipeline.analyze(song: $document.song, lines: ids)
-                case .translate: pipeline.start(song: $document.song, lines: ids, instruction: instruction)
+                case .translate: pipeline.start(song: $document.song, lines: ids, instruction: instruction, useFlowcy: useFlowcy)
                 }
             }
         }
@@ -346,10 +347,38 @@ struct StudioView: View {
         .sheet(isPresented: $showingJobs) { TranslationJobsSheet(song: $document.song, pipeline: pipeline) }
         .sheet(isPresented: $sharing) { ShareLyricsSheet(song: $document.song, title: title, initialLineIDs: shareLineIDs) }
         .sheet(isPresented: $showingUsage) { UsageSheet(song: $document.song) }
-        .sheet(isPresented: $video) { LyricVideoSheet(song: $document.song, title: title) }
+        .sheet(isPresented: $video) { LyricVideoSheet(song: $document.song, title: title, recoveringBoards: recoveringBoards) }
+        .task { await resumeStoryboardMedia() }
+        .overlay(alignment: .topTrailing) {
+            if !video, let studio = recoveringBoards.values.first(where: { $0.isDrawing }) {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(studio.progressText.values.sorted().first ?? "Resuming storyboard media…")
+                }
+                .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)).padding()
+            }
+        }
         .sheet(isPresented: $karaoke) { KaraokeSheet(song: $document.song, title: title) }
         .onDisappear { pipeline.stop(); ConversationWindow.close(id: conversationID) }
     }
+    @MainActor private func resumeStoryboardMedia() async {
+        // Media recovery needs neither an audio file nor a running storyboard planner.
+        // Opening the video sheet while a request runs adopts this same studio.
+        var running: [StoryboardStudio] = []
+        for board in document.song.storyboards {
+            let journal = FlowcyMediaJournal(boardID: board.id)
+            guard let records = try? journal.records(), records.contains(where: { $0.failure == nil }) else { continue }
+            let studio = StoryboardStudio(board: board, song: $document.song, title: title, lines: [], duration: board.shots.last?.end ?? 0)
+            recoveringBoards[board.id] = studio
+            studio.resumeMedia()
+            running.append(studio)
+        }
+        for studio in running {
+            await studio.waitForMedia()
+            recoveringBoards[studio.id] = nil
+        }
+    }
+
     private func merge(_ ids: Set<UUID>) {
         let numbers = document.song.lines.indices.filter { ids.contains(document.song.lines[$0].id) }.map { $0 + 1 }
         guard numbers.count > 1 else { return }

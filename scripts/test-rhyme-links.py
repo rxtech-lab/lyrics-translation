@@ -10,6 +10,11 @@ stubs = """
 import Foundation
 struct TimedWord: Hashable, Codable {}
 struct AppleMusicTrack: Codable {}
+struct VideoStoryboard: Codable {
+    var id = UUID()
+    var versionID: UUID?
+    var history: [VideoStoryboard]?
+}
 enum JapaneseMeter {
     static func morae(for text: String, trackText: String) -> [String]? { nil }
     static func isJapanese(_ text: String, trackText: String) -> Bool { false }
@@ -17,6 +22,18 @@ enum JapaneseMeter {
 """
 checks = """
 let inside = Rhyme(words: "day / way", sound: "ei", relatedLines: [])
+var scoped = Song()
+scoped.lines = ["one", "two", "three", "four"].map { LyricLine(original: $0) }
+scoped.lines[3].rhymes = [Rhyme(words: "four / one", sound: "a", relatedLines: [1])]
+let fixed = Array(scoped.lines.suffix(2))
+let fresh = Rhyme(words: "one / two / three", sound: "u", relatedLines: [2, 3])
+scoped.setRhymes([fresh], at: 0, editableLineIDs: Set(scoped.lines.prefix(2).map { $0.id }))
+assert(scoped.lines[0].rhymes == [fresh, Rhyme(words: "four / one", sound: "a", relatedLines: [4])])
+assert(scoped.lines[1].rhymes.first?.relatedLines == [1])
+assert(Array(scoped.lines.suffix(2)) == fixed)
+scoped.setRhymes([fresh], at: 0)
+assert(scoped.lines[2].rhymes.first?.relatedLines == [1])
+
 var song = Song()
 song.lines = ["night", "light", "sight", "day / way"].map { LyricLine(original: $0) }
 song.replaceAnalysisRhymes([

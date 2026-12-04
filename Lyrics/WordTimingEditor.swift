@@ -16,6 +16,7 @@ struct WordTimingEditor: View {
     @State private var words: [TimedWord] = []
     @State private var original: [TimedWord] = []
     @State private var songWords: [[TimedWord]] = []
+    @State private var timeline = SongWordTimeline(lines: [], pointsPerSecond: 260)
     /// -1 means no word is selected.
     @State private var selection = 0
     /// Words selected alongside the primary `selection`; dragging any selected word moves them all.
@@ -25,8 +26,7 @@ struct WordTimingEditor: View {
     @State private var visible: ClosedRange<Double> = 0...5
     @State private var pointsPerSecond: Double = 260
     @State private var scrollPosition = ScrollPosition(x: 0)
-    @State private var viewportWidth: Double = 800
-    @State private var scrollX: Double = 0
+    @State private var viewport = TimingViewport()
     /// Playhead time and its on-screen offset, held fixed while the zoom slider is being dragged.
     @State private var zoomAnchor: (time: Double, offset: Double)?
     /// Latest slider value not yet applied; coalesces rapid slider changes into one update per run loop.
@@ -212,16 +212,16 @@ struct WordTimingEditor: View {
         .background { PlayingWordTracker(playback: playback, words: words, indices: $playingWords) }
     }
 
-    var timeline: SongWordTimeline {
+    private func rebuildTimeline() {
         var lines = songWords
         if lines.indices.contains(line) { lines[line] = words }
-        return SongWordTimeline(lines: lines, pointsPerSecond: pointsPerSecond)
+        timeline = SongWordTimeline(lines: lines, pointsPerSecond: pointsPerSecond)
     }
 
     /// Track operations still act on the active line, using the song timeline's row numbers.
     var trackLayout: WordTimingTracks {
-        let timeline = timeline
-        return WordTimingTracks(rows: Dictionary(uniqueKeysWithValues: timeline.entries.filter { $0.line == line }.map {
+        let range = timeline.lineRanges.indices.contains(line) ? timeline.lineRanges[line] : 0..<0
+        return WordTimingTracks(rows: Dictionary(uniqueKeysWithValues: timeline.entries[range].map {
             ($0.word, timeline.tracks.rows[$0.id] ?? 0)
         }), count: timeline.tracks.count)
     }
@@ -300,15 +300,24 @@ struct WordTimingEditor: View {
 
     func lane(height: Double) -> some View {
         let width = max(1, (visible.upperBound - visible.lowerBound) * pointsPerSecond)
-        let timeline = timeline
+        let buffer = viewport.drawingRange
+        let leading = min(width, buffer.lowerBound)
+        let drawingWidth = max(1, min(width, buffer.upperBound) - leading)
+        let first = visible.lowerBound + leading / pointsPerSecond
+        let last = visible.lowerBound + (leading + drawingWidth) / pointsPerSecond
+        let blocks = timeline.entries(in: first...last, dragging: drag.map { (line, $0.index) })
         let tracks = timeline.tracks
         let track = max(height - 30, Double(tracks.count) * 64 + 16)
         let rowHeight = track / Double(tracks.count)
         return ScrollView([.horizontal, .vertical]) {
             ZStack(alignment: .topLeading) {
-                Ruler(range: visible, pointsPerSecond: pointsPerSecond, viewport: max(0, scrollX - 20)...max(0, scrollX + viewportWidth)).frame(width: width, height: 26)
+                Rectangle().fill(.clear).frame(width: width, height: 26)
                     .contentShape(.rect)
                     .onTapGesture(coordinateSpace: .local) { point in playFrom(visible.lowerBound + point.x / pointsPerSecond) }
+                Ruler(start: first, pointsPerSecond: pointsPerSecond)
+                    .frame(width: drawingWidth, height: 26)
+                    .offset(x: leading)
+                    .allowsHitTesting(false)
                 Rectangle().fill(.quaternary.opacity(0.35)).frame(width: width, height: track).offset(y: 30)
                     .onTapGesture(coordinateSpace: .local) { point in playFrom(visible.lowerBound + point.x / pointsPerSecond) }
                     .gesture(marqueeGesture)
@@ -318,9 +327,9 @@ struct WordTimingEditor: View {
                         .allowsHitTesting(false)
                 }
                 if showWaveform, let id = playback.loadedID {
-                    let leading = min(width, max(0, scrollX - 20))
-                    WaveformLane(recorder: recorder, id: id, start: visible.lowerBound + leading / pointsPerSecond, pointsPerSecond: pointsPerSecond)
-                        .frame(width: max(1, min(width - leading, viewportWidth + 20)), height: track)
+                    WaveformLane(recorder: recorder, id: id, start: first, pointsPerSecond: pointsPerSecond,
+                                 size: CGSize(width: drawingWidth, height: track))
+                        .frame(width: drawingWidth, height: track)
                         .offset(x: leading, y: 30)
                         .allowsHitTesting(false)
                 }
@@ -332,7 +341,7 @@ struct WordTimingEditor: View {
                         .offset(x: (low - visible.lowerBound) * pointsPerSecond, y: 30)
                         .allowsHitTesting(false)
                 }
-                ForEach(timeline.entries) { entry in
+                ForEach(blocks) { entry in
                     let row = tracks.rows[entry.id] ?? 0
                     if entry.line == line {
                         block(entry.word, entry.value, start: entry.start, end: entry.end, track: rowHeight, row: row)
@@ -347,6 +356,11 @@ struct WordTimingEditor: View {
                         .offset(x: (snapGuide - visible.lowerBound) * pointsPerSecond - 0.75)
                         .allowsHitTesting(false)
                 }
+                TimingPlayhead(playback: playback, origin: first, pointsPerSecond: pointsPerSecond)
+                    .frame(width: drawingWidth, height: track + 30)
+                    .offset(x: leading)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
             .frame(width: width, height: track + 30, alignment: .topLeading)
             .padding(.horizontal, 20)
@@ -367,8 +381,7 @@ struct WordTimingEditor: View {
         .onScrollGeometryChange(for: CGRect.self) { geometry in
             geometry.visibleRect
         } action: { _, rect in
-            scrollX = rect.minX
-            viewportWidth = rect.width
+            viewport.update(rect)
             // Extend only the right edge; the time origin stays fixed so scrolling never jumps.
             if drag == nil, rect.maxX > width - 200 {
                 visible = 0...(visible.upperBound + max(30, rect.width / pointsPerSecond))
@@ -377,12 +390,6 @@ struct WordTimingEditor: View {
         .scrollDisabled(drag != nil)
         .contentShape(.rect)
         .clipped()
-        .overlay(alignment: .topLeading) {
-            TimingPlayhead(playback: playback, origin: visible.lowerBound,
-                           pointsPerSecond: pointsPerSecond, scrollX: scrollX)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
     }
 
     /// Other lines remain visible and can be opened without moving the timeline.
@@ -452,23 +459,12 @@ struct WordTimingEditor: View {
             .disabled(TimedWord.closingGaps(words) == words)
             .help("Extend each timed word to the next word’s start in this line")
             Spacer()
-            waveformStatus
+            if showWaveform { WaveformStatus(recorder: recorder, id: playback.loadedID) }
             Toggle("Waveform", isOn: $showWaveform).help("Draw the song’s waveform behind the words. It is recorded from the Mac’s audio as the song plays.")
             Toggle("Link touching edges", isOn: $linkEdges).help("Moving one word’s edge also moves the neighbour that touches it")
         }
         .controlSize(.small)
         .padding(.horizontal, 20).padding(.bottom, 10)
-    }
-
-    @ViewBuilder var waveformStatus: some View {
-        if showWaveform {
-            if let problem = recorder.problem {
-                Label("No waveform", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(problem)
-                Button("Try Again") { recorder.retry() }
-            } else if let id = playback.loadedID, recorder.revision >= 0, !recorder.hasWaveform(id) {
-                Text("Play the song to draw its waveform").foregroundStyle(.secondary)
-            }
-        }
     }
 
     func updateWaveform() {
@@ -555,7 +551,7 @@ struct WordTimingEditor: View {
         committed = words
         selection = words.firstIndex { !$0.isTimed } ?? 0
         extraSelection = []
-        if fitting { fit() }
+        if fitting { fit() } else { rebuildTimeline() }
         focused = true
     }
 
@@ -567,6 +563,7 @@ struct WordTimingEditor: View {
         redoStack.removeAll()
         committed = words
         if songWords.indices.contains(line) { songWords[line] = words }
+        rebuildTimeline()
         save(line, words)
     }
 
@@ -591,6 +588,7 @@ struct WordTimingEditor: View {
         selection = words.indices.contains(snapshot.selection) ? snapshot.selection : -1
         extraSelection = []
         if songWords.indices.contains(line) { songWords[line] = words }
+        rebuildTimeline()
         save(line, words)
         if words.indices.contains(selection), let start = words[selection].start { reveal(start) }
         return replaced
@@ -661,7 +659,8 @@ struct WordTimingEditor: View {
         let times = words.flatMap { [$0.start, $0.end].compactMap { $0 } }
         let low = max(0, (times.min() ?? playback.time) - 0.75)
         let high = (times.max() ?? (playback.time + 5)) + 0.75
-        pointsPerSecond = min(1200, max(60, max(1, viewportWidth - 40) / max(0.5, high - low)))
+        pointsPerSecond = min(1200, max(60, max(1, viewport.rect.width - 40) / max(0.5, high - low)))
+        rebuildTimeline()
         let songEnd = timeline.entries.map(\.end).max() ?? high
         visible = 0...max(duration, max(high, songEnd) + 30)
         // Wait for the new content width before positioning the scroll view.
@@ -686,8 +685,8 @@ struct WordTimingEditor: View {
             let anchor = zoomAnchor ?? {
                 let time = playback.time
                 // Content x includes the 20pt leading padding; the time origin is always 0.
-                var offset = 20 + time * pointsPerSecond - scrollX
-                if offset < 0 || offset > viewportWidth { offset = viewportWidth / 2 }
+                var offset = 20 + time * pointsPerSecond - viewport.rect.minX
+                if offset < 0 || offset > viewport.rect.width { offset = viewport.rect.width / 2 }
                 return (time, offset)
             }()
             zoomAnchor = anchor
@@ -695,7 +694,8 @@ struct WordTimingEditor: View {
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 pointsPerSecond = new
-                let needed = anchor.time + viewportWidth / new + 30
+                rebuildTimeline()
+                let needed = anchor.time + viewport.rect.width / new + 30
                 if visible.upperBound < needed { visible = 0...needed }
                 scrollPosition.scrollTo(x: max(0, 20 + anchor.time * new - anchor.offset))
             }
@@ -705,9 +705,9 @@ struct WordTimingEditor: View {
     func reveal(_ time: Double) {
         if time > visible.upperBound - 1 { visible = 0...(time + 30) }
         let x = time * pointsPerSecond
-        if x < scrollX || x > scrollX + viewportWidth - 40 {
+        if x < viewport.rect.minX || x > viewport.rect.maxX - 40 {
             DispatchQueue.main.async {
-                scrollPosition.scrollTo(x: max(0, x - viewportWidth / 2))
+                scrollPosition.scrollTo(x: max(0, x - viewport.rect.width / 2))
             }
         }
     }
@@ -813,24 +813,29 @@ struct WordTimingEditor: View {
                     if guide != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
                     snapGuide = guide
                 }
+                var edited = words
                 if drag.edge == .both {
                     let shift = start - drag.start
                     for (member, span) in drag.group {
-                        words[member].start = span.start + shift
-                        words[member].end = span.end + shift
+                        edited[member].start = span.start + shift
+                        edited[member].end = span.end + shift
                     }
                 } else {
-                    words[drag.index].start = start
-                    words[drag.index].end = end
+                    edited[drag.index].start = start
+                    edited[drag.index].end = end
                 }
                 if linkEdges {
                     let low = drag.group.keys.min()!, high = drag.group.keys.max()!
                     if let previous = drag.neighbours[low - 1], abs(previous.end - drag.start) < 0.02 {
-                        words[low - 1].end = max(previous.start + 0.03, start)
+                        edited[low - 1].end = max(previous.start + 0.03, start)
                     }
                     if let next = drag.neighbours[high + 1], abs(next.start - drag.end) < 0.02 {
-                        words[high + 1].start = min(next.end - 0.03, end)
+                        edited[high + 1].start = min(next.end - 0.03, end)
                     }
+                }
+                if edited != words {
+                    words = edited
+                    rebuildTimeline()
                 }
             }
             .onEnded { _ in
@@ -927,21 +932,37 @@ struct SongWordTimeline {
     }
 
     let entries: [Entry]
+    let lineRanges: [Range<Int>]
     let tracks: WordTimingTracks
+    private let minimumDuration: Double
+
+    func entries(in viewport: ClosedRange<Double>, dragging: (line: Int, word: Int)? = nil) -> [Entry] {
+        entries.filter { entry in
+            // A drag can move its own block outside the viewport. Keep its gesture alive through mouse-up.
+            if let dragging, entry.line == dragging.line, entry.word == dragging.word { return true }
+            return entry.start <= viewport.upperBound && max(entry.end, entry.start + minimumDuration) >= viewport.lowerBound
+        }
+    }
 
     init(lines: [[TimedWord]], pointsPerSecond: Double) {
         var entries: [Entry] = []
+        var lineRanges: [Range<Int>] = []
+        let minimumDuration = 6 / pointsPerSecond
+        self.minimumDuration = minimumDuration
         var nextID = 0
         for (line, words) in lines.enumerated() {
+            let first = entries.count
             for (word, value) in words.enumerated() {
                 defer { nextID += 1 }
                 guard let start = value.start, let end = value.end else { continue }
                 entries.append(Entry(id: nextID, line: line, word: word, value: value, start: start, end: end))
             }
+            lineRanges.append(first..<entries.count)
         }
         self.entries = entries
+        self.lineRanges = lineRanges
         tracks = WordTimingTracks(entries.map {
-            (index: $0.id, start: $0.start, end: max($0.end, $0.start + 6 / pointsPerSecond))
+            (index: $0.id, start: $0.start, end: max($0.end, $0.start + minimumDuration))
         }, overrides: Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
             entry.value.timingTrack.map { (entry.id, $0) }
         }))
@@ -959,26 +980,43 @@ struct WordTimingTracks {
         self.count = count
     }
 
-    init(_ spans: [(index: Int, start: Double, end: Double)], overrides: [Int: Int] = [:]) {
+    typealias Span = (index: Int, start: Double, end: Double)
+
+    init(_ spans: [Span], overrides: [Int: Int] = [:]) {
         var rows: [Int: Int] = [:]
-        var occupied: [Int: [(start: Double, end: Double)]] = [:]
+        var occupied: [Int: [Span]] = [:]
+        var reservations: [Int: [Span]] = [:]
+        for span in spans {
+            if let row = overrides[span.index] { reservations[row, default: []].append(span) }
+        }
         var current = 0
         for span in spans.sorted(by: { $0.index < $1.index }) {
             let preferred = overrides[span.index].map { min(spans.count, max(0, $0)) } ?? current
-            func overlaps(_ start: Double, _ end: Double) -> Bool { span.start < end && start < span.end }
-            func available(_ row: Int) -> Bool {
-                !occupied[row, default: []].contains(where: { overlaps($0.start, $0.end) }) &&
-                    !(overrides[span.index] == nil && spans.contains(where: {
-                        $0.index > span.index && overrides[$0.index] == row && overlaps($0.start, $0.end)
-                    }))
+            // Each row holds disjoint spans sorted by time. Most words append after the last one.
+            func insertionIndex(in row: Int) -> Int? {
+                if overrides[span.index] == nil, reservations[row]?.contains(where: {
+                    $0.index > span.index && span.start < $0.end && $0.start < span.end
+                }) == true { return nil }
+                guard let taken = occupied[row], let last = taken.last else { return 0 }
+                if last.end <= span.start { return taken.count }
+                var low = 0, high = taken.count
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if taken[mid].end <= span.start { low = mid + 1 } else { high = mid }
+                }
+                return taken[low].start >= span.end ? low : nil
             }
             var row = preferred
-            if !available(row) {
-                // A new overlap can return to a free earlier track instead of growing the stack.
+            var slot = insertionIndex(in: row)
+            if slot == nil {
                 row = 0
-                while !available(row) { row += 1 }
+                while true {
+                    slot = insertionIndex(in: row)
+                    if slot != nil { break }
+                    row += 1
+                }
             }
-            occupied[row, default: []].append((span.start, span.end))
+            occupied[row, default: []].insert(span, at: slot!)
             rows[span.index] = row
             current = row
         }
@@ -991,17 +1029,37 @@ struct WordTimingTracks {
     }
 }
 
-/// Repaint only the viewport playhead, without invalidating the song-wide SwiftUI layout each frame.
+/// Keep exact scroll coordinates for commands. SwiftUI only observes the buffered drawing range.
+@Observable private final class TimingViewport {
+    @ObservationIgnored private(set) var rect = CGRect(x: 0, y: 0, width: 800, height: 0)
+    private(set) var drawingRange: ClosedRange<Double> = 0...1536
+
+    func update(_ viewport: CGRect) {
+        rect = viewport
+        // Convert from scroll content coordinates to the timeline inside its 20-point padding.
+        let left = max(0, viewport.minX - 20)
+        let right = max(left, viewport.maxX - 20)
+        guard (drawingRange.lowerBound > 0 && left < drawingRange.lowerBound + 128)
+                || right > drawingRange.upperBound - 128 else { return }
+
+        // Align the waveform columns across updates and leave room to reverse direction.
+        let chunk = 512.0
+        let start = max(0, floor(left / chunk) * chunk - chunk)
+        let end = ceil(right / chunk) * chunk + chunk
+        drawingRange = start...end
+    }
+}
+
+/// Scroll with the native document so a stationary playhead needs no repaint while panning.
 private struct TimingPlayhead: NSViewRepresentable {
     let playback: MusicPlayback
     let origin: Double
     let pointsPerSecond: Double
-    let scrollX: Double
 
     func makeNSView(context: Context) -> PlayheadView { PlayheadView() }
 
     func updateNSView(_ view: PlayheadView, context: Context) {
-        view.position = { 20 + (playback.time - origin) * pointsPerSecond - scrollX }
+        view.position = { (playback.time - origin) * pointsPerSecond }
         view.updatePosition()
     }
 
@@ -1024,6 +1082,8 @@ private struct TimingPlayhead: NSViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
         func stop() { timer?.invalidate(); timer = nil; position = nil }
 
         func updatePosition() {
@@ -1031,8 +1091,10 @@ private struct TimingPlayhead: NSViewRepresentable {
             let next = position()
             let visible = next >= 0 && next <= bounds.width ? next : nil
             guard visible != x else { return }
+            for position in [x, visible].compactMap({ $0 }) {
+                setNeedsDisplay(NSRect(x: floor(position) - 1, y: 0, width: 4, height: bounds.height))
+            }
             x = visible
-            needsDisplay = true
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -1070,19 +1132,17 @@ private struct PlayingWordTracker: View {
 
 /// Time ruler with labelled ticks that adapt to the zoom level.
 private struct Ruler: View {
-    let range: ClosedRange<Double>
+    let start: Double
     let pointsPerSecond: Double
-    let viewport: ClosedRange<Double>
 
     var body: some View {
         Canvas { context, size in
             let step: Double = pointsPerSecond > 600 ? 0.05 : pointsPerSecond > 250 ? 0.1 : 0.25
             let labelEvery: Double = pointsPerSecond > 600 ? 0.25 : pointsPerSecond > 250 ? 0.5 : 1
-            let first = max(range.lowerBound, range.lowerBound + viewport.lowerBound / pointsPerSecond)
-            let last = min(range.upperBound, range.lowerBound + viewport.upperBound / pointsPerSecond)
-            var time = (first / step).rounded(.up) * step
+            let last = start + size.width / pointsPerSecond
+            var time = (start / step).rounded(.up) * step
             while time <= last {
-                let x = (time - range.lowerBound) * pointsPerSecond
+                let x = (time - start) * pointsPerSecond
                 let major = abs((time / labelEvery).rounded() * labelEvery - time) < step / 2
                 context.fill(Path(CGRect(x: x, y: major ? 14 : 20, width: 1, height: major ? 12 : 6)), with: .color(.secondary.opacity(major ? 0.8 : 0.4)))
                 if major {
@@ -1095,6 +1155,24 @@ private struct Ruler: View {
     }
 }
 
+/// Observe recording updates locally so they don't invalidate word controls or the timeline.
+private struct WaveformStatus: View {
+    let recorder: WaveformRecorder
+    let id: String?
+
+    var body: some View {
+        if let problem = recorder.problem {
+            Label("No waveform", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(problem)
+            Button("Try Again") { recorder.retry() }
+        } else if let id {
+            let _ = recorder.revision
+            if !recorder.hasWaveform(id) {
+                Text("Play the song to draw its waveform").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// The recorded waveform for the visible part of the timeline. Only this view redraws as recording adds audio.
 private struct WaveformLane: View {
     let recorder: WaveformRecorder
@@ -1102,24 +1180,22 @@ private struct WaveformLane: View {
     /// Song time at the view's leading edge.
     let start: Double
     let pointsPerSecond: Double
+    let size: CGSize
 
     var body: some View {
-        let revision = recorder.revision
-        Canvas { context, size in
-            _ = revision
-            let step: Double = 2
-            let count = Int(size.width / step)
-            guard count > 0 else { return }
-            let levels = recorder.levels(id, range: start...(start + Double(count) * step / pointsPerSecond), count: count)
-            let middle = size.height / 2, reach = size.height / 2 - 4
-            var path = Path()
-            for (column, level) in levels.enumerated() {
-                guard let level else { continue }
-                // Square root keeps quiet passages visible next to loud ones.
-                let half = max(0.5, Double(level).squareRoot() * reach)
-                path.addRect(CGRect(x: Double(column) * step, y: middle - half, width: step - 0.5, height: half * 2))
-            }
-            context.fill(path, with: .color(.secondary.opacity(0.45)))
+        // Prepare the path when the buffer or recording changes. Scrolling can then
+        // composite the existing shape without reading the peak bins again.
+        let _ = recorder.revision
+        let step: Double = 2
+        let count = Int(size.width / step)
+        let levels = recorder.levels(id, range: start...(start + Double(count) * step / pointsPerSecond), count: count)
+        let middle = size.height / 2, reach = middle - 4
+        var path = Path()
+        for (column, level) in levels.enumerated() {
+            guard let level else { continue }
+            let half = max(0.5, Double(level).squareRoot() * reach)
+            path.addRect(CGRect(x: Double(column) * step, y: middle - half, width: step - 0.5, height: half * 2))
         }
+        return path.fill(.secondary.opacity(0.45))
     }
 }

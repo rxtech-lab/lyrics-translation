@@ -1,0 +1,191 @@
+import AVFoundation
+import CoreImage
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+struct FootagePreparation {
+    var cache = URL.cachesDirectory.appending(path: "LyricStudio/EnhancedFootage")
+    var models = FootageModel.directory
+
+    /// Resolves only scene media. Other static files, including the song, retain their original paths.
+    func prepare(in project: URL, model: FootageModel,
+                 progress: @escaping @Sendable (String) async -> Void) async throws -> [String: String] {
+        guard model != .original else { return [:] }
+        let scenes = project.appending(path: "public/scenes")
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: scenes.path) else { return [:] }
+        let files = try manager.contentsOfDirectory(at: scenes, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var paths: [String: String] = [:]
+        var network: FootageNetwork?
+        for file in files where VideoWorkspace.validAssetName(file.lastPathComponent) {
+            try Task.checkCancellation()
+            let name = file.lastPathComponent
+            let movie = file.pathExtension.lowercased() == "mp4"
+            let size: CGSize
+            let image: CIImage?
+            let asset = AVURLAsset(url: file)
+            let track: AVAssetTrack?
+            if movie {
+                track = try await asset.loadTracks(withMediaType: .video).first
+                guard let track else { throw MotionVideoError.resource("No video track in \(name).") }
+                size = try await track.load(.naturalSize)
+                image = nil
+            } else {
+                image = CIImage(contentsOf: file, options: [.applyOrientationProperty: true])
+                guard let image else { throw MotionVideoError.resource("Cannot read \(name).") }
+                size = image.extent.size
+                track = nil
+            }
+            guard let target = footageTarget(size, video: movie) else { continue }
+            let hash = footageDigest(try Data(contentsOf: file, options: .mappedIfSafe))
+            let ext = movie ? "mp4" : "png"
+            let output = cache.appending(path: "v2-\(model.digest)-\(hash).\(ext)")
+            if !manager.fileExists(atPath: output.path) {
+                if network == nil {
+                    await progress("Preparing \(model.title) model…")
+                    let weights = try await model.weights(in: models)
+                    network = try FootageNetwork(model: model, url: weights)
+                }
+                guard let network else { throw MotionVideoError.resource("Could not load the footage model.") }
+                try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+                let temporary = cache.appending(path: ".\(UUID().uuidString).\(ext)")
+                defer { try? manager.removeItem(at: temporary) }
+                await progress("Enhancing \(name) to \(Int(target.width)) × \(Int(target.height))…")
+                let context = CIContext(options: [.cacheIntermediates: false])
+                if let track {
+                    try await Self.movie(asset: asset, track: track, target: target, network: network,
+                                         context: context, output: temporary) { percent in
+                        await progress("Enhancing \(name) · \(percent)%")
+                    }
+                } else if let image {
+                    let frame = try Self.frame(image, context: context)
+                    let result = try network.render(frame, target: target)
+                    guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil)
+                    else { throw MotionVideoError.rendering("Cannot create an enhanced still.") }
+                    CGImageDestinationAddImage(dest, result, nil)
+                    guard CGImageDestinationFinalize(dest) else { throw MotionVideoError.rendering("Cannot save the enhanced still.") }
+                }
+                try Task.checkCancellation()
+                do { try manager.moveItem(at: temporary, to: output) }
+                catch CocoaError.fileWriteFileExists { /* Another workspace finished the same asset. */ }
+            }
+            // A workspace link keeps its media alive if the system evicts cached files during playback.
+            let directory = project.appending(path: "enhanced")
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let link = directory.appending(path: output.lastPathComponent)
+            if !manager.fileExists(atPath: link.path) {
+                do { try manager.linkItem(at: output, to: link) }
+                catch { try manager.copyItem(at: output, to: link) }
+            }
+            paths["scenes/" + name] = link.path
+        }
+        return paths
+    }
+
+    private static func frame(_ source: CIImage, context: CIContext) throws -> CGImage {
+        guard let frame = context.createCGImage(source, from: source.extent, format: .RGBA8,
+                                                colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else {
+            throw MotionVideoError.rendering("Cannot read the footage frame.")
+        }
+        return frame
+    }
+
+    private static func movie(asset: AVURLAsset, track: AVAssetTrack, target: CGSize, network: FootageNetwork,
+                              context: CIContext, output: URL, progress: (Int) async -> Void) async throws {
+        let reader = try AVAssetReader(asset: asset)
+        let decoder = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        let samples = reader.outputProvider(for: decoder)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let video = audio.isEmpty ? output : output.deletingPathExtension().appendingPathExtension("video.mp4")
+        defer { if video != output { try? FileManager.default.removeItem(at: video) } }
+        let writer = try AVAssetWriter(outputURL: video, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: Int(target.width), AVVideoHeightKey: Int(target.height),
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 40_000_000],
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        ])
+        let size = try await track.load(.naturalSize)
+        var transform = try await track.load(.preferredTransform)
+        transform.tx *= target.width / size.width
+        transform.ty *= target.height / size.height
+        input.transform = transform
+        // AVFoundation guesses display primaries for untagged clips after YUV-to-RGB decoding.
+        // Keep their decoded RGB values in sRGB. Tagged clips retain their declared profile.
+        let descriptions = try await track.load(.formatDescriptions)
+        let tagged = descriptions.first.flatMap {
+            CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries)
+        } != nil
+        let sourceOptions: [CIImageOption: Any] = tagged ? [:] : [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!]
+        let range = try await track.load(.timeRange)
+        let attributes = CVPixelBufferCreationAttributes(pixelFormatType: .init(rawValue: kCVPixelFormatType_32BGRA),
+                                                         size: .init(width: Int(target.width), height: Int(target.height)))
+        let receiver = writer.inputPixelBufferReceiver(for: input, pixelBufferAttributes: attributes)
+        try reader.start()
+        try writer.start()
+        writer.startSession(atSourceTime: .zero)
+        do {
+            var previous = -1
+            while let sample = try await samples.next() {
+                try Task.checkCancellation()
+                let time = sample.presentationTimeStamp
+                let buffer = try autoreleasepool {
+                    try sample.withUnsafeSampleBuffer { raw in
+                        guard let decoded = CMSampleBufferGetImageBuffer(raw) else {
+                            throw MotionVideoError.rendering("Cannot decode a frame of the source clip.")
+                        }
+                        let cg = try frame(CIImage(cvPixelBuffer: decoded, options: sourceOptions), context: context)
+                        let enhanced = try network.render(cg, target: target)
+                        let destination = try receiver.pixelBufferPool?.makeMutablePixelBuffer() ?? CVMutablePixelBuffer(attributes)
+                        destination.withUnsafeBuffer { buffer in
+                            let image = CIImage(cgImage: enhanced)
+                            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+                            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+                            context.render(image, to: buffer, bounds: image.extent, colorSpace: CGColorSpace(name: CGColorSpace.itur_709))
+                        }
+                        return CVReadOnlyPixelBuffer(destination)
+                    }
+                }
+                try await receiver.append(buffer, with: time)
+                let percent = Int(100 * (time - range.start).seconds / max(range.duration.seconds, 0.001))
+                if percent != previous { await progress(percent); previous = percent }
+            }
+            writer.endSession(atSourceTime: range.end)
+            receiver.finish()
+            await writer.finishWriting()
+            guard writer.status == .completed else { throw writer.error ?? MotionVideoError.rendering("Cannot finish the enhanced clip.") }
+        } catch {
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            throw error
+        }
+        if !audio.isEmpty {
+            let mix = AVMutableComposition()
+            let picture = AVURLAsset(url: video)
+            guard let pictureTrack = try await picture.loadTracks(withMediaType: .video).first,
+                  let pictureTarget = mix.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { throw MotionVideoError.rendering("Cannot open the enhanced video track.") }
+            let encoded = try await pictureTrack.load(.timeRange)
+            try pictureTarget.insertTimeRange(encoded, of: pictureTrack, at: encoded.start)
+            pictureTarget.preferredTransform = transform
+            for sound in audio {
+                guard let destination = mix.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                else { throw MotionVideoError.rendering("Cannot copy the footage audio.") }
+                let audioRange = try await sound.load(.timeRange)
+                try destination.insertTimeRange(audioRange, of: sound, at: audioRange.start)
+            }
+            guard let session = AVAssetExportSession(asset: mix, presetName: AVAssetExportPresetPassthrough) else {
+                throw MotionVideoError.rendering("Cannot preserve the footage audio.")
+            }
+            try await session.export(to: output, as: .mp4)
+        }
+    }
+}

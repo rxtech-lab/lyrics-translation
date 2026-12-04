@@ -1,6 +1,8 @@
 """Run the storyboard drawing queue and image pipeline with a deterministic offline provider."""
 from pathlib import Path
+import os
 import subprocess
+from flowcy_media_server import MediaServer
 import tempfile
 
 lyrics = Path(__file__).resolve().parents[1] / "Lyrics"
@@ -25,7 +27,27 @@ enum ArtworkKeychain {
     var drawTask: Task<Void, Never>?
     var drawing: Set<String> = []
     var failures: [String: String] = [:]
+    var error: String?
+    var progressText: [String: String] = [:] {
+        didSet {
+            if let message = progressText["1"] { clipProgress.append(message) }
+        }
+    }
+    var clipProgress: [String] = []
+    var mediaJournal: FlowcyMediaJournal {
+        FlowcyMediaJournal(boardID: board.id, root: URL(fileURLWithPath: ProcessInfo.processInfo.environment["FLOWCY_FIXTURE_DIR"]!), download: { url in
+            precondition(url.absoluteString == "https://storage.example/clip.mp4")
+            return try await URLSession.shared.download(from: FlowcyClient.origin.appending(path: "clip.mp4"))
+        }, upload: { request, picture in
+            precondition(request.url?.absoluteString == "https://storage.example/first-frame" && request.httpMethod == "PUT")
+            precondition(request.value(forHTTPHeaderField: "Authorization") == nil && request.value(forHTTPHeaderField: "Content-Type") == "image/jpeg")
+            var local = request
+            local.url = FlowcyClient.origin.appending(path: "first-frame")
+            return try await URLSession.shared.upload(for: local, from: picture).1
+        })
+    }
     init(_ board: VideoStoryboard) { self.board = board }
+    func syncSavedBoard() -> Bool { true }
     func update(_ change: (inout VideoStoryboard) -> Void) { change(&board) }
 '''
 
@@ -97,16 +119,40 @@ actor CodexArtwork {
 
     @MainActor static func main() async throws {
         // Register in-process defaults so this fixture never uses a configured account.
-        UserDefaults.standard.register(defaults: [ArtworkConfiguration.defaultsKey: try JSONEncoder().encode(ArtworkConfiguration())])
+        try ArtworkConfiguration().save()
+        defer { UserDefaults.standard.removeObject(forKey: ArtworkConfiguration.defaultsKey) }
         var board = VideoStoryboard(track: "translation", look: VideoLook())
         precondition(board.imageGeneration == StoryboardImageGeneration(parallelWorkers: 4, shotsPerImage: 4))
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(board)) as! [String: Any]
         legacy.removeValue(forKey: "imageGeneration")
         let restored = try JSONDecoder().decode(VideoStoryboard.self, from: JSONSerialization.data(withJSONObject: legacy))
         precondition(restored.imageGeneration == StoryboardImageGeneration(parallelWorkers: 4, shotsPerImage: 1))
+        precondition(restored.imageModel == nil && restored.artworkConfiguration.provider == .codex)
+        var pinned = restored
+        let model = ArtworkModel(id: "board-model", name: "Board model", chat: true)
+        pinned.imageModel = StoryboardImageModel(provider: .gateway, model: model)
+        pinned = try JSONDecoder().decode(VideoStoryboard.self, from: JSONEncoder().encode(pinned))
+        precondition(pinned.artworkConfiguration.provider == .gateway && pinned.artworkConfiguration.model == model)
+        precondition(ArtworkConfiguration.load().provider == .codex)
+        var sample = VideoStoryboard.Shot(id: "test", start: 0)
+        precondition(pinned.frameKey(sample) != restored.frameKey(sample))
+        precondition(pinned.mediaRevision(sample) != restored.mediaRevision(sample))
+        sample.userMedium = .video
+        precondition(pinned.clipKey(sample) == restored.clipKey(sample))
         for (workers, perImage, count) in [(4, 4, 18), (3, 4, 13), (2, 1, 7), (1, 4, 5)] {
             board.imageGeneration = StoryboardImageGeneration(parallelWorkers: workers, shotsPerImage: perImage)
-            board.shots = (0..<count).map { .init(id: String($0), start: Double($0), picture: "[fixture-\($0)]") }
+            board.title = "Fixture"
+            board.concept = "Follow the character"
+            board.palette = ["#000000", "#777777", "#ffffff"]
+            board.shots = (0..<count).map { i in
+                var shot = VideoStoryboard.Shot(id: String(i), start: Double(i * 2), end: Double(i * 2 + 2), title: "Shot", action: "Walk",
+                    picture: "The camera sees a walking character [fixture-\(i)]")
+                shot.camera = i.isMultiple(of: 2) ? "push-in" : "drift"
+                shot.effects = ["rain"]
+                shot.layers = ["background", "subject", "foreground"].map { .init(role: $0, prompt: "Draw the distinct \($0) for shot \(i)") }
+                return shot
+            }
+            precondition(board.problems.isEmpty, board.problems.joined(separator: "\n"))
             let saved = try JSONDecoder().decode(VideoStoryboard.self, from: JSONEncoder().encode(board))
             precondition(saved.imageGeneration == board.imageGeneration)
             let studio = Studio(saved)
@@ -120,9 +166,13 @@ actor CodexArtwork {
             precondition(studio.failures.isEmpty && studio.drawing.isEmpty && !studio.waitingPictures)
             for (index, shot) in studio.board.shots.enumerated() {
                 precondition(shot.frameKey == studio.board.frameKey(shot))
-                checkFrame(shot.frame!, id: index, slot: index % perImage, sheet: perImage == 4)
+                let batch = expectedBatches[index / perImage]
+                checkFrame(shot.frame!, id: index, slot: index % perImage, sheet: batch.count > 1)
             }
         }
+        let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["FLOWCY_FIXTURE_DIR"]!)
+        try CodexArtwork.image(ids: [0, 2], sheet: true).write(to: folder.appending(path: "sheet.png"))
+        try await checkFlowcyRecovery(board)
         print("PASS: configured concurrency, provider request counts, quadrant pixels and order, partial sheets, individual shots, saved and legacy plans")
     }
 }
@@ -132,7 +182,23 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     source = root / "checks.swift"
     source.write_text(harness + drawing + checks)
-    files = ["ImageGeneration.swift", "VideoArtist.swift", "VideoStoryboard.swift", "VideoKit.swift", "VideoLook.swift"]
+    files = ["ImageGeneration.swift", "VideoArtist.swift", "FlowcyMedia.swift", "VideoStoryboard.swift", "StoryboardVersions.swift", "VideoKit.swift", "VideoLook.swift"]
     subprocess.run(["swiftc", "-swift-version", "6", "-module-cache-path", "/tmp/lyric-storyboard-test-cache",
-                    *(str(lyrics / name) for name in files), str(source), "-o", str(root / "checks")], check=True)
-    subprocess.run([str(root / "checks")], check=True, timeout=20)
+                    *(str(lyrics / name) for name in files), str(source), str(Path(__file__).with_name("flowcy-media-fixture.swift")), "-o", str(root / "checks")], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=12",
+                    "-t", "2", "-c:v", "libx264", str(root / "clip.mp4")], check=True)
+    for shot, color in [(0, "red"), (1, "green"), (2, "blue")]:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=2560x1440",
+                        "-frames:v", "1", str(root / f"shot-{shot}.png")], check=True)
+    server = MediaServer(root)
+    try:
+        env = dict(os.environ, FLOWCY_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}", FLOWCY_FIXTURE_DIR=str(root))
+        subprocess.run([str(root / "checks")], check=True, timeout=30, env=env)
+        assert (len(server.sheets), len(server.posts), server.polls, server.downloads) == (1, 2, 4, 1)
+        assert len(server.stills[0]) == 1 and len(server.stills[1]) == 1 and len(server.stills[2]) == 2
+        # The lost answer is replayed with the picture that was already uploaded.
+        assert len(server.uploads) == 1 and server.uploads[0].startswith(b"\xff\xd8")
+        assert server.stills[2][0] == server.stills[2][1]
+        assert len({server.sheets[0], server.stills[0][0][0], server.stills[2][0][0]}) == 3
+    finally:
+        server.stop()

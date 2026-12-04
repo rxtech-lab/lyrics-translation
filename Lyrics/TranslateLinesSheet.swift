@@ -29,12 +29,17 @@ struct LyricLineSelectionSheet: View {
     let lines: [LyricLine]
     let request: LyricLineRequest
     private let eligibleIDs: Set<UUID>
-    var onSubmit: (Set<UUID>, String) -> Void
+    var onSubmit: (Set<UUID>, String, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var picked: Set<UUID>
     @State private var instruction = ""
+    @State private var loadingFlowcy = false
+    @State private var flowcyError: String?
+    private let flowcy = FlowcyClient.shared
+    @AppStorage("flowcy.useForSelectedLyrics") private var useFlowcy = false
+    @AppStorage("flowcy.model.translation") private var flowcyModel = ""
 
-    init(lines: [LyricLine], request: LyricLineRequest, onSubmit: @escaping (Set<UUID>, String) -> Void) {
+    init(lines: [LyricLine], request: LyricLineRequest, onSubmit: @escaping (Set<UUID>, String, Bool) -> Void) {
         self.lines = lines
         self.request = request
         self.onSubmit = onSubmit
@@ -46,10 +51,35 @@ struct LyricLineSelectionSheet: View {
 
     private var hasTranslations: Bool { lines.contains { picked.contains($0.id) && !$0.translated.isEmpty } }
 
+    private var needsFlowcySetup: Bool {
+        !request.isAnalysis && useFlowcy && (loadingFlowcy || flowcyModel.isEmpty || !flowcy.hasSession
+            || flowcyError != nil || (flowcy.catalogLoaded && flowcy.cachedModel(.translation) == nil))
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if !request.isAnalysis { translationInstructions }
+                if !request.isAnalysis {
+                    Section("Translation") {
+                        Picker("Provider", selection: $useFlowcy) {
+                            Text("Translation Team").tag(false)
+                            Text("Flowcy").tag(true)
+                        }
+                        if useFlowcy {
+                            LabeledContent("Model", value: flowcyModel.isEmpty ? "Choose in Settings" : flowcyModel)
+                            if let flowcyError {
+                                Text(flowcyError).foregroundStyle(.secondary)
+                                Button("Retry Connection") { Task { await checkFlowcy() } }
+                            } else if !flowcy.hasSession {
+                                Text("Connect your Flowcy account in Settings.").foregroundStyle(.secondary)
+                            } else if !flowcyModel.isEmpty && flowcy.catalogLoaded && flowcy.cachedModel(.translation) == nil {
+                                Text("Choose a replacement translation model in Settings.").foregroundStyle(.orange)
+                            }
+                            OpenFlowcySettingsButton()
+                        }
+                    }
+                    translationInstructions
+                }
                 Section {
                     ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
                         Toggle(isOn: Binding(get: { picked.contains(line.id) },
@@ -91,15 +121,25 @@ struct LyricLineSelectionSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let verb = request.isAnalysis ? "Analyze" : "Translate"
                     Button(picked.count == 1 ? "\(verb) Line" : "\(verb) \(picked.count) Lines") {
-                        onSubmit(picked, instruction)
+                        onSubmit(picked, instruction, useFlowcy)
                         dismiss()
                     }
-                    .disabled(picked.isEmpty)
+                    .disabled(picked.isEmpty || needsFlowcySetup)
                     .keyboardShortcut(.defaultAction)
                 }
             }
         }
+        .task(id: useFlowcy) { if !request.isAnalysis && useFlowcy { await checkFlowcy() } }
         .frame(minWidth: 620, idealWidth: 720, maxWidth: .infinity, minHeight: 600, idealHeight: 720, maxHeight: .infinity)
+    }
+
+    private func checkFlowcy() async {
+        flowcyError = nil
+        guard flowcy.hasSession else { return }
+        loadingFlowcy = true
+        defer { loadingFlowcy = false }
+        do { try await flowcy.refreshCatalog() }
+        catch { if !Task.isCancelled { flowcyError = error.localizedDescription } }
     }
 
     private var translationInstructions: some View {

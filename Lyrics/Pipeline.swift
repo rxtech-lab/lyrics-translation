@@ -162,13 +162,19 @@ enum LenientJSON {
 enum PipelineError: LocalizedError {
     case invalid(String)
     case rhymeConflict(String)
+    case sourceChanged
     var errorDescription: String? {
         switch self {
         case .invalid(let text), .rhymeConflict(let text): return text
+        case .sourceChanged: return "The original lyrics changed. Resume the translation to use the current lines."
         }
     }
 }
 @MainActor @Observable final class Pipeline {
+    private let flowcy: FlowcyClient
+
+    init(flowcy: FlowcyClient = .shared) { self.flowcy = flowcy }
+
     var running = false
     var status = ""
     var transcript = ""
@@ -251,6 +257,16 @@ enum PipelineError: LocalizedError {
         try Task.checkCancellation()
         let clientName = setting.clientDisplayName
         toolActivity = []; generatedTokens = nil; agentActivity = "Connecting to \(clientName)…"
+        if setting.provider == "Flowcy" {
+            guard tools.isEmpty && !imageGeneration else {
+                throw FlowcyError("Choose a storyboard agent to use editing tools.")
+            }
+            transcript += "\n\n— \(setting.id) —\n"
+            return try await flowcy.chat(modelID: nil, instructions: context, prompt: prompt) { delta in
+                self.agentActivity = "Flowcy is responding…"
+                self.transcript += delta
+            }
+        }
         var messageTokens = 0
         var countedMessages: Set<String> = []
         var consecutiveToolErrors = 0
@@ -390,12 +406,14 @@ enum PipelineError: LocalizedError {
     /// - Parameter lines: translate only these lines (one or a batch); `nil` means every line.
     /// - Parameter instruction: extra user or agent direction for this run, e.g. a recommended wording.
     /// - Parameter jobID: continue this job in the job list instead of recording a new one.
-    func start(song: Binding<Song>, only: UUID? = nil, lines: Set<UUID>? = nil, instruction: String = "", resume: Bool = false, retryIDs: Set<UUID>? = nil, jobID: UUID? = nil) {
+    func start(song: Binding<Song>, only: UUID? = nil, lines: Set<UUID>? = nil, instruction: String = "", useFlowcy: Bool = false, resume: Bool = false, retryIDs: Set<UUID>? = nil, jobID: UUID? = nil) {
         guard !running else { return }
         let scope: Set<UUID>? = only.map { [$0] } ?? lines
         let resume = resume && scope == nil
         let instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        let recoveryFeedback = jobID.flatMap { id in song.wrappedValue.jobs.first { $0.id == id }?.error }
+        let savedJob = jobID.flatMap { id in song.wrappedValue.jobs.first { $0.id == id } }
+        let recoveryFeedback = savedJob?.error
+        let useFlowcy = savedJob?.useFlowcy ?? useFlowcy
         activeInstruction = instruction
         pendingTranslationIDs = Set(song.wrappedValue.lines.filter {
             !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -403,6 +421,7 @@ enum PipelineError: LocalizedError {
             (retryIDs == nil || retryIDs!.contains($0.id))
         }.map(\.id))
         guard !pendingTranslationIDs.isEmpty else { canRetryTranslation = false; status = "No lines to translate"; return }
+        let editableRhymeLines = savedJob.map { Set($0.lineIDs) } ?? scope ?? retryIDs ?? (resume ? pendingTranslationIDs : nil)
         let remaining = song.wrappedValue.lines.filter { $0.translated.isEmpty }.count
         if resume && remaining == 0 { status = "Every line is already translated"; return }
         running = true; error = nil; transcript = ""; canRetryTranslation = false
@@ -418,9 +437,17 @@ enum PipelineError: LocalizedError {
             self.jobID = jobID
             updateJob { $0.state = .running; $0.pendingIDs = ordered; $0.status = "Resuming"; $0.error = nil }
         } else {
-            let job = TranslationJob(title: instruction.isEmpty ? title : title + " · with instructions", instruction: instruction, lineIDs: ordered)
+            var job = TranslationJob(title: instruction.isEmpty ? title : title + " · with instructions", instruction: instruction, lineIDs: ordered)
+            job.useFlowcy = useFlowcy
             song.wrappedValue.jobs.insert(job, at: 0)
             self.jobID = job.id
+        }
+        let source = song.wrappedValue.lines
+        func checkSource() throws {
+            try Task.checkCancellation()
+            guard song.wrappedValue.lines.elementsEqual(source, by: { $0.id == $1.id && $0.original == $1.original }) else {
+                throw PipelineError.sourceChanged
+            }
         }
         let userInstruction = instruction.isEmpty ? "" : " Retranslation instructions from the user (highest priority for the editable lines; may include recommended wording to adopt or adapt): \(instruction)."
         task = Task {
@@ -443,7 +470,8 @@ enum PipelineError: LocalizedError {
             for retry in 0...3 {
             do {
                 try Task.checkCancellation()
-                let settings = song.wrappedValue.agents
+                try checkSource()
+                let settings = song.wrappedValue.agents.map { useFlowcy ? AgentSetting(id: $0.id, provider: "Flowcy") : $0 }
                 let context = song.wrappedValue.lines.enumerated().map { "\($0.offset + 1): \($0.element.label)\($0.element.original) → \($0.element.translated)" }.joined(separator: "\n")
                 let existingDirection = song.wrappedValue.direction.trimmingCharacters(in: .whitespacesAndNewlines)
                 let direction: String
@@ -452,6 +480,7 @@ enum PipelineError: LocalizedError {
                 } else {
                     status = "Determining emotion and direction"
                     direction = try await ask(settings[0], "Determine emotions, narrative voice and singable adaptation guidelines for \(song.wrappedValue.target). Existing direction: \(song.wrappedValue.direction). Lyrics:\n\(context)", step: "Direction")
+                    try checkSource()
                     song.wrappedValue.direction = direction
                 }
                 status = "Planning rhyme scheme"
@@ -485,6 +514,7 @@ enum PipelineError: LocalizedError {
                 Direction and explicit user requirements: \(direction)\(userInstruction)
                 Include internal rhymes and explicit line numbers. Lyrics: \(context)
                 """, step: "Rhyme plan")
+                try checkSource()
                 let decoded = try LenientJSON.decode(TranslationRhymePlan.self, from: response, agent: "Rhyme planner")
                 plan = decoded.scoped(to: editable)
                 try plan.validate(lineCount: song.wrappedValue.lines.count)
@@ -500,8 +530,9 @@ enum PipelineError: LocalizedError {
                     status = "Line \(index + 1): rhythm and rhyme"
                     let result = try await sourceAnalysis(for: index, original: line.original, trackText: originalSongText,
                                                           context: base, setting: settings[1])
+                    try checkSource()
                     result.analysis.applyMeter(to: &song.wrappedValue.lines[index])
-                    song.wrappedValue.setRhymes(result.analysis.rhymes, at: index)
+                    song.wrappedValue.setRhymes(result.analysis.rhymes, at: index, editableLineIDs: editableRhymeLines)
                     let requiredGroups = plan.groups.filter { $0.lines.contains(index + 1) }.map(\.id)
                     let currentTranslations = song.wrappedValue.lines.enumerated().map {
                         "\($0.offset + 1): \($0.element.translated)"
@@ -542,7 +573,7 @@ enum PipelineError: LocalizedError {
                             revised = try await ask(settings[4], constraints + " Repair these rhyme failures: \(rhymeFeedback). Candidate: \(revised). Return only the corrected lyric line.", step: "Line \(index + 1) · Rhyme repair")
                         }
                     }
-                    try Task.checkCancellation()
+                    try checkSource()
                     guard accepted else {
                         let message = "Line \(index + 1) needs rhyme review after two repairs. Previous translation preserved. \(rhymeFeedback)"
                         rhymeFailures[line.id] = message
@@ -579,6 +610,20 @@ enum PipelineError: LocalizedError {
                     self.error = error.localizedDescription
                     canRetryTranslation = false
                     status = "Translation blocked · rhyme constraints need changes"
+                    finishJob(.failed)
+                    return
+                }
+                if case PipelineError.sourceChanged = error {
+                    self.error = error.localizedDescription
+                    canRetryTranslation = !pendingTranslationIDs.isEmpty
+                    status = "Translation paused · original lyrics changed"
+                    finishJob(.failed)
+                    return
+                }
+                if error is FlowcyError || useFlowcy || song.wrappedValue.agents.contains(where: { $0.provider == "Flowcy" }) {
+                    self.error = error.localizedDescription
+                    canRetryTranslation = !pendingTranslationIDs.isEmpty
+                    status = "Translation paused · resume to retry"
                     finishJob(.failed)
                     return
                 }

@@ -92,7 +92,7 @@ struct TranslationTeamSheet: View {
         if let binding {
             Form {
                 Section { Text(AgentRole(id).summary).foregroundStyle(.secondary) }
-                AgentModelPicker(setting: binding)
+                AgentModelPicker(setting: binding, allowsFlowcy: true)
                 Section {
                     Button("Use This Client and Model for All Agents", systemImage: "square.on.square") { confirmApplyAll = binding.wrappedValue }
                 }

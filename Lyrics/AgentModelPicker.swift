@@ -45,6 +45,8 @@ struct ManageACPClientsButton: View {
 
 struct AgentModelPicker: View {
     @Binding var setting: AgentSetting
+    var allowsFlowcy = false
+    @AppStorage("flowcy.model.translation") private var flowcyModel = ""
     @State private var models: [AgentModelOption] = []
     @State private var loading = false
     @State private var message: String?
@@ -59,6 +61,7 @@ struct AgentModelPicker: View {
             Picker("Client", selection: $setting.clientSelectionID) {
                 Text("Codex").tag("Codex")
                 Text("Claude Code").tag("Claude Code")
+                if allowsFlowcy { Text("Flowcy").tag("Flowcy") }
                 if !registry.installed.isEmpty || setting.provider == "ACP" {
                     Section("ACP Clients") {
                         if setting.provider == "ACP", !registry.installed.contains(where: { $0.id == setting.acpClientID }) {
@@ -70,24 +73,29 @@ struct AgentModelPicker: View {
                     }
                 }
             }
-            ManageACPClientsButton()
-            Picker("Model", selection: $setting.model) {
-                Text("Provider default").tag("")
-                if !setting.model.isEmpty && !models.contains(where: { $0.id == setting.model }) {
-                    Text("\(setting.model) (saved selection)").tag(setting.model)
+            if setting.provider == "Flowcy" {
+                LabeledContent("Translation model", value: flowcyModel.isEmpty ? "Choose in Settings" : flowcyModel)
+                OpenFlowcySettingsButton()
+            } else {
+                ManageACPClientsButton()
+                Picker("Model", selection: $setting.model) {
+                    Text("Provider default").tag("")
+                    if !setting.model.isEmpty && !models.contains(where: { $0.id == setting.model }) {
+                        Text("\(setting.model) (saved selection)").tag(setting.model)
+                    }
+                    ForEach(models) { model in Text(model.displayName).tag(model.id) }
+                }.disabled(loading)
+                if let description = models.first(where: { $0.id == setting.model })?.modelDescription {
+                    Text(description).font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(models) { model in Text(model.displayName).tag(model.id) }
-            }.disabled(loading)
-            if let description = models.first(where: { $0.id == setting.model })?.modelDescription {
-                Text(description).font(.caption).foregroundStyle(.secondary)
-            }
-            if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
-            HStack {
-                Button("Reload Models", systemImage: "arrow.clockwise") { refresh += 1 }.disabled(loading)
-                if loading { ProgressView().controlSize(.small) }
+                if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    Button("Reload Models", systemImage: "arrow.clockwise") { refresh += 1 }.disabled(loading)
+                    if loading { ProgressView().controlSize(.small) }
+                }
             }
         }
-        .task(id: identity) { await loadModels(setting) }
+        .task(id: identity) { if setting.provider != "Flowcy" { await loadModels(setting) } }
     }
 
     private func loadModels(_ snapshot: AgentSetting) async {

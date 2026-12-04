@@ -10,6 +10,8 @@ extension AgentSetting {
 
     func client(imageGeneration: Bool = false) throws -> any AgentClient {
         switch provider {
+        case "Flowcy":
+            throw PipelineError.invalid("Flowcy supports text-only translation steps. Choose a storyboard agent for tool-based planning.")
         case "Claude Code":
             return ClaudeCodeClient()
         case "ACP":
