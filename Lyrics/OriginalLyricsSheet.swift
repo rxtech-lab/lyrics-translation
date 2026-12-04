@@ -139,7 +139,7 @@ struct OriginalLyricsSheet: View {
 
     private var agentSettings: some View {
         Form {
-            AgentModelPicker(setting: $song.formatting)
+            AgentModelPicker(setting: $song.formatting, allowsFlowcy: true)
             Section {
                 Text("The formatting agent only restructures your lyrics. It keeps every sung word in order, never translates, and your current lines are saved to Versions before they are replaced.")
                     .font(.callout).foregroundStyle(.secondary)

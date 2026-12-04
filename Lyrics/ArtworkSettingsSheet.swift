@@ -47,6 +47,10 @@ struct ArtworkSettingsSheet: View {
                     if config.provider == .codex {
                         Text("Uses the Codex CLI signed in on this Mac. Claude Code and other directors can call it through the same Generate Image tool.")
                         Text("Run codex login in Terminal if you have not signed in.").font(.caption).foregroundStyle(.secondary)
+                    } else if config.provider == .flowcy {
+                        LabeledContent("Image model", value: FlowcyCapability.image.savedModelID.isEmpty ? "Choose in Flowcy Settings" : FlowcyCapability.image.savedModelID)
+                        Text("Flowcy draws each scene from its text description. Portrait and frame reference images cannot be sent. Edit the description to keep characters consistent.")
+                        SettingsLink { Text("Open Settings…") }
                     } else {
                         if config.provider == .endpoint { TextField("API base URL", text: $config.endpoint) }
                         else { LabeledContent("Endpoint", value: config.baseURL) }
@@ -72,7 +76,7 @@ struct ArtworkSettingsSheet: View {
             .navigationTitle("Artwork Settings")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
-                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(saving || loading || config.provider != .codex && config.model == nil) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(saving || loading || config.usesEndpoint && config.model == nil) }
             }
             .overlay { if saving { ProgressView("Saving artwork settings…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
             .alert("Artwork Settings", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -80,13 +84,13 @@ struct ArtworkSettingsSheet: View {
             } message: { Text(error ?? "") }
         }
         .frame(width: 640, height: 560)
-        .onAppear { key = ArtworkKeychain.read(config) }
+        .onAppear { key = config.usesEndpoint ? ArtworkKeychain.read(config) : "" }
         .onChange(of: config.provider) { changedEndpoint() }
         .onChange(of: config.endpoint) { changedEndpoint() }
     }
 
     private func changedEndpoint() {
-        models = []; catalogLoaded = false; config.model = nil; key = ArtworkKeychain.read(config)
+        models = []; catalogLoaded = false; config.model = nil; key = config.usesEndpoint ? ArtworkKeychain.read(config) : ""
     }
     private func loadModels() {
         let snapshot = config, credential = key
@@ -106,7 +110,7 @@ struct ArtworkSettingsSheet: View {
         Task { @MainActor in
             defer { saving = false }
             do {
-                if config.provider != .codex { try ArtworkKeychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: config) }
+                if config.usesEndpoint { try ArtworkKeychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: config) }
                 try config.save(); onSave(); dismiss()
             } catch { self.error = error.localizedDescription }
         }

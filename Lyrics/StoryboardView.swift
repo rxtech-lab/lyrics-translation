@@ -1,3 +1,4 @@
+import AVKit
 import AgentChatUI
 import RxAgentSDK
 import SwiftUI
@@ -5,10 +6,21 @@ import SwiftUI
 /// The plan beside its chat: every shot as a picture, and the director to change them with.
 struct StoryboardView: View {
     @Bindable var studio: StoryboardStudio
-    let create: () -> Void
+    let openStoryboardSettings: () -> Void
     @State private var selected: String?
+    @State private var openSettingsAfterShot = false
     @State private var showingFailure = false
     @State private var configuringArtwork = false
+    @AppStorage(ArtworkConfiguration.defaultsKey) private var artworkData: Data?
+
+    private var usesFlowcyImages: Bool {
+        let defaultProvider = artworkData.flatMap { try? JSONDecoder().decode(ArtworkConfiguration.self, from: $0) }?.provider
+        return studio.board.look.style.usesArtwork && (studio.board.imageModel?.provider ?? defaultProvider) == .flowcy
+    }
+
+    private var needsCatalog: Bool {
+        studio.board.clipCount > 0 || (usesFlowcyImages && !studio.board.shots.isEmpty)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -27,23 +39,39 @@ struct StoryboardView: View {
             .frame(width: 370)
         }
         .overlay(alignment: .bottomLeading) { status.padding(20) }
-        .onChange(of: studio.isPlanning) { _, planning in if !planning { studio.save(); studio.drawPictures() } }
-        .onChange(of: studio.isReady) { _, ready in if ready, studio.createsWhenReady { studio.createsWhenReady = false; create() } }
+        .onChange(of: studio.isPlanning) { _, planning in if !planning { studio.save() } }
+        .task(id: needsCatalog) {
+            if needsCatalog, FlowcyClient.shared.hasSession { try? await FlowcyClient.shared.refreshCatalog() }
+        }
         .sensoryFeedback(.success, trigger: studio.isReady) { _, ready in ready }
         .sensoryFeedback(.selection, trigger: selected)
-        .sheet(item: Binding(get: { selected.map(ShotID.init) }, set: { selected = $0?.id })) { item in
-            ShotSheet(studio: studio, id: item.id)
+        .sheet(item: Binding(get: { selected.map(ShotID.init) }, set: { selected = $0?.id }), onDismiss: {
+            if openSettingsAfterShot {
+                openSettingsAfterShot = false
+                openStoryboardSettings()
+            }
+        }) { item in
+            ShotSheet(studio: studio, usesFlowcyImages: usesFlowcyImages, id: item.id) {
+                openSettingsAfterShot = true
+                selected = nil
+            }
         }
-        .sheet(isPresented: $configuringArtwork) { ArtworkSettingsSheet { studio.retryPictures() } }
-        .alert("Couldn’t draw \(studio.failures.count) pictures", isPresented: $showingFailure) {
-            Button("Try Again") { studio.retryPictures() }
-            Button("Artwork Settings…") { configuringArtwork = true }
+        .sheet(isPresented: $configuringArtwork) { ArtworkSettingsSheet {} }
+        .sheet(isPresented: $studio.reviewingFootage) { FootageReviewSheet(studio: studio) }
+        .alert("Media generation needs attention", isPresented: $showingFailure) {
+            Button("Generate Again") { studio.retryPictures() }
+            if needsCatalog { OpenFlowcySettingsButton() }
+            if !usesFlowcyImages && !studio.board.shots.isEmpty && studio.board.look.style.usesArtwork {
+                Button("Artwork Settings…") { configuringArtwork = true }
+            }
             Button("OK", role: .cancel) {}
         } message: { Text(studio.failures.values.first ?? "") }
         .alert("Storyboard", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(studio.error ?? "") }
     }
+
+    static func time(_ seconds: Double) -> String { "\(Int(seconds) / 60):\(String(format: "%02d", Int(seconds) % 60))" }
 
     private struct ShotID: Identifiable { let id: String }
 
@@ -87,13 +115,14 @@ struct StoryboardView: View {
     }
 
     private var plan: some View {
-        ScrollView {
+        let problems = studio.board.problems
+        return ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(studio.board.title).font(.largeTitle.bold())
                         Spacer()
-                        Text("\(studio.board.shots.count) shots · \(ShotPicture.time(studio.duration))").font(.title3).foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(studio.board.imageShots.count) images · \(studio.board.clipCount) clips · \(StoryboardView.time(studio.duration))").font(.title3).foregroundStyle(.secondary).monospacedDigit()
                         HStack(spacing: -5) {
                             ForEach(studio.board.palette, id: \.self) { hex in
                                 Circle().fill(Color(karaokeHex: hex)).frame(width: 22, height: 22).overlay { Circle().strokeBorder(.white.opacity(0.7)) }
@@ -101,7 +130,11 @@ struct StoryboardView: View {
                         }
                         .accessibilityLabel("Palette")
                     }
+                    if needsCatalog { OpenFlowcySettingsButton() }
                     Text(studio.board.concept).font(.title3).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                if let problem = problems.first {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
                 }
                 if !studio.board.cast.isEmpty {
                     ScrollView(.horizontal) {
@@ -118,7 +151,9 @@ struct StoryboardView: View {
                     .scrollIndicators(.never)
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 340), spacing: 18, alignment: .top)], alignment: .leading, spacing: 22) {
-                    ForEach(studio.board.shots) { shot in card(shot) }
+                    ForEach(studio.board.shots) { shot in
+                        card(shot, problem: problems.first { $0.hasPrefix(shot.id + ":") })
+                    }
                 }
             }
             .padding(24)
@@ -126,44 +161,63 @@ struct StoryboardView: View {
         }
     }
 
-    private func card(_ shot: VideoStoryboard.Shot) -> some View {
-        Button { selected = shot.id } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                ShotPicture(studio: studio, shot: shot)
-                    .overlay(alignment: .bottomLeading) {
-                        Text("\(ShotPicture.time(shot.start))–\(ShotPicture.time(shot.end))").font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(.white)
-                            .padding(.horizontal, 7).padding(.vertical, 3).background(.black.opacity(0.55), in: Capsule()).padding(8)
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                Text(shot.title).font(.headline).lineLimit(1)
-                Text(shot.action).font(.callout).foregroundStyle(.secondary).lineLimit(3).multilineTextAlignment(.leading)
+    private func card(_ shot: VideoStoryboard.Shot, problem: String?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { selected = shot.id } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    ShotPicture(studio: studio, shot: shot)
+                        .overlay(alignment: .bottomLeading) {
+                            Text("\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))")
+                                .font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(.white)
+                                .padding(.horizontal, 7).padding(.vertical, 3).background(.black.opacity(0.55), in: Capsule()).padding(8)
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if let mark = studio.board.currentTake(of: shot)?.mark {
+                                Label(mark.label, systemImage: mark.icon).font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 4).background(.orange, in: Capsule()).padding(8)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    Text(shot.title).font(.headline).lineLimit(1)
+                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            SceneMediumMenu(studio: studio, shot: shot)
+            Text(shot.medium == .video ? studio.board.clipPrompt(shot) : shot.picture)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(3)
+            if shot.medium == .video || studio.board.look.style.usesArtwork {
+                ShotLyrics(studio: studio, shot: shot, compact: true)
+            }
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+            }
+            SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: false, usesFlowcyImages: usesFlowcyImages)
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder private var status: some View {
-        if studio.createsWhenReady {
+        if studio.isDrawing {
             pill {
                 ProgressView().controlSize(.small)
-                Text(studio.isPlanning ? "Planning, then creating the video" : "\(studio.drawnCount) of \(studio.pictureCount) pictures ready, then creating the video")
-                Button("Stop") { studio.createsWhenReady = false }
-            }
-        } else if studio.isDrawing {
-            pill {
-                ProgressView().controlSize(.small)
-                Text("\(studio.drawnCount) of \(studio.pictureCount) pictures ready").monospacedDigit()
+                Text("Generating media…")
                 Button("Stop") { studio.stopDrawing() }
             }
         } else if !studio.failures.isEmpty {
             pill {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Button("\(studio.failures.count) pictures failed") { showingFailure = true }
+                Button("\(studio.failures.count) generation issues") { showingFailure = true }
             }
-        } else if studio.waitingPictures, !studio.isPlanning, studio.agent != nil {
-            pill { Button("Draw \(studio.pictureCount - studio.drawnCount) Pictures", systemImage: "paintbrush") { studio.retryPictures() } }
+        } else if studio.waitingPictures, !studio.isPlanning {
+            pill {
+                Button("Generate", systemImage: "wand.and.stars") { studio.retryPictures() }
+                    .disabled(!studio.board.problems.isEmpty)
+            }
+        } else if !studio.board.markedShots.isEmpty, !studio.isPlanning {
+            let count = studio.board.markedShots.count
+            pill {
+                Button("\(count) \(count == 1 ? "shot" : "shots") marked", systemImage: "film.stack") { studio.reviewingFootage = true }
+            }
         }
     }
 
@@ -173,17 +227,123 @@ struct StoryboardView: View {
     }
 }
 
+private struct SceneMediumMenu: View {
+    let studio: StoryboardStudio
+    let shot: VideoStoryboard.Shot
+
+    var body: some View {
+        Menu {
+            ForEach(StoryboardMedium.allCases, id: \.self) { medium in
+                Button(medium.label) { studio.chooseMedium(medium, for: shot.id) }
+            }
+            if shot.mediumLocked {
+                Divider()
+                Button("Unlock for AI Suggestions") { studio.unlockMedium(for: shot.id) }
+            }
+        } label: {
+            Label(shot.medium.label, systemImage: shot.mediumLocked ? "lock.fill" : shot.medium == .image ? "photo" : "film")
+        }
+        .fixedSize()
+        .help(shot.mediumLocked ? "Your choice is locked until you unlock it." : "Choose a medium and keep it for future planner edits.")
+    }
+}
+
+private struct SceneMediaFeedback: View {
+    let studio: StoryboardStudio
+    let shot: VideoStoryboard.Shot
+    let allowsSplit: Bool
+    let usesFlowcyImages: Bool
+    var openStoryboardSettings: (() -> Void)? = nil
+    @AppStorage("flowcy.model.image") private var imageModelID = ""
+    @AppStorage("flowcy.model.video") private var modelID = ""
+
+    var body: some View {
+        if let failure = studio.failures[shot.id] {
+            Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        }
+        if (shot.medium == .video || usesFlowcyImages), !studio.isCurrent(shot) {
+            if let problem = selectionProblem {
+                warning(problem.message)
+                if allowsSplit {
+                    if problem.settings == .storyboard, let openStoryboardSettings {
+                        Button("Storyboard Settings…", systemImage: "slider.horizontal.3", action: openStoryboardSettings)
+                    } else {
+                        OpenFlowcySettingsButton()
+                    }
+                }
+            } else if shot.medium == .video, let problem = durationProblem {
+                warning(problem)
+                if allowsSplit, shot.end - shot.start >= 3 {
+                    Button("Split Scene", systemImage: "scissors") { studio.split(shot) }
+                }
+            }
+            if usesFlowcyImages, !studio.board.hasCurrentFrame(shot), !shot.cast.isEmpty, allowsSplit {
+                Text("Flowcy draws pictures from the image description and cast details. It accepts text prompts only.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private enum Settings: String { case storyboard = "Storyboard Settings", flowcy = "Flowcy Settings" }
+    private typealias ModelProblem = (message: String, settings: Settings)
+
+    private var selectionProblem: ModelProblem? {
+        guard FlowcyClient.shared.hasSession else { return ("Connect your Flowcy account before generating.", .flowcy) }
+        // A video scene needs its picture first.
+        let drawsFrame = usesFlowcyImages && (shot.medium == .image || !studio.board.hasCurrentFrame(shot))
+        return (drawsFrame ? modelProblem(.image) : nil) ?? (shot.medium == .video ? modelProblem(.video) : nil)
+    }
+
+    private func modelProblem(_ capability: FlowcyCapability) -> ModelProblem? {
+        let client = FlowcyClient.shared
+        let selected = capability == .image ? studio.board.flowcyImageModelID ?? imageModelID : modelID
+        let settings: Settings = capability == .image && studio.board.flowcyImageModelID != nil ? .storyboard : .flowcy
+        if selected.isEmpty { return ("Choose a \(capability.rawValue) model in \(settings.rawValue).", settings) }
+        if client.catalogLoaded, !client.models(for: capability).contains(where: { $0.id == selected }) {
+            return ("The saved \(capability.rawValue) model is unavailable. Choose a replacement in \(settings.rawValue).", settings)
+        }
+        return nil
+    }
+    private var durationProblem: String? {
+        do {
+            _ = try FlowcyVideoOptions.duration(modelID: modelID, sceneLength: shot.end - shot.start)
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    private func warning(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+    }
+}
+
 /// A shot's picture, or its palette when the style has no artwork.
 private struct ShotPicture: View {
     let studio: StoryboardStudio
     let shot: VideoStoryboard.Shot
 
-    static func time(_ seconds: Double) -> String { "\(Int(seconds) / 60):\(String(format: "%02d", Int(seconds) % 60))" }
-
     var body: some View {
+        let drawing = studio.drawing.contains(shot.id)
         Color.clear.aspectRatio(16 / 9, contentMode: .fit).overlay {
-            if studio.board.look.style.usesArtwork {
-                StoryboardPicture(data: shot.frame, key: shot.frameKey, drawing: studio.drawing.contains(shot.id), failed: studio.failures[shot.id] != nil)
+            if shot.medium == .video {
+                ZStack {
+                    if let clip = shot.clip, let id = shot.clipTakeID, studio.isCurrent(shot) || shot.frame == nil {
+                        ClipPoster(id: id, data: clip).opacity(studio.isCurrent(shot) ? 1 : 0.45)
+                        if !studio.isCurrent(shot), !drawing {
+                            Text("Clip needs updating").font(.callout.weight(.medium)).padding(8).background(.regularMaterial, in: Capsule())
+                        }
+                    } else if let frame = shot.frame {
+                        // The picture the clip will start from.
+                        StoryboardPicture(data: frame, key: shot.frameKey).opacity(studio.board.hasCurrentFrame(shot) ? 1 : 0.45)
+                        if shot.clip != nil, !drawing {
+                            Text("Clip needs updating").font(.callout.weight(.medium)).padding(8).background(.regularMaterial, in: Capsule())
+                        }
+                    } else {
+                        Rectangle().fill(.quaternary)
+                        if !drawing { Label("Video scene", systemImage: "film").foregroundStyle(.secondary) }
+                    }
+                }
+            } else if studio.board.look.style.usesArtwork {
+                StoryboardPicture(data: shot.frame, key: shot.frameKey, failed: !drawing && studio.failures[shot.id] != nil)
                     .opacity(shot.frame == nil || studio.isCurrent(shot) ? 1 : 0.45)
             } else {
                 let colors = studio.board.palette.map { Color(karaokeHex: $0) }
@@ -192,14 +352,49 @@ private struct ShotPicture: View {
                     if colors.isEmpty { Color.secondary } else {
                         LinearGradient(colors: [colors[index % colors.count], colors[(index + 1) % colors.count]], startPoint: .topLeading, endPoint: .bottomTrailing)
                     }
-                    Text(words).font(.system(size: 22, weight: .heavy)).foregroundStyle(.white).shadow(radius: 4)
-                        .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.6).padding(14)
+                    ShotLyrics(studio: studio, shot: shot, compact: true)
+                        .font(.system(size: 22, weight: .heavy)).foregroundStyle(.white).shadow(radius: 4)
+                        .multilineTextAlignment(.center).minimumScaleFactor(0.6).padding(14)
                 }
+            }
+        }
+        .blur(radius: drawing ? 3 : 0, opaque: true)
+        .overlay {
+            if drawing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(.white).accessibilityHidden(true)
+                    Text(studio.progressText[shot.id] ?? "Generating media…")
+                        .font(.callout.weight(.semibold)).monospacedDigit()
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.black.opacity(0.72), in: Capsule())
+                .allowsHitTesting(false)
             }
         }
         .clipped()
     }
-    private var words: String { studio.lyrics(in: shot).first?.text ?? "" }
+}
+
+private struct ShotLyrics: View {
+    let studio: StoryboardStudio
+    let shot: VideoStoryboard.Shot
+    let compact: Bool
+
+    var body: some View {
+        if studio.board.track != VideoLyricMode.none.rawValue {
+            let lines = studio.lyrics(in: shot)
+            let visible = compact ? lines.prefix(1) : lines[...]
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(visible.enumerated()), id: \.offset) { _, line in
+                    if !line.text.isEmpty { Text(line.text).lineLimit(compact ? 2 : nil) }
+                    if !line.subtitle.isEmpty {
+                        Text(line.subtitle).font(.callout).lineLimit(compact ? 2 : nil)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Decodes a stored picture once, so scrolling and progress updates stay smooth.
@@ -228,8 +423,14 @@ struct StoryboardPicture: View {
 /// One shot up close, with a field that asks the director to change just this shot.
 private struct ShotSheet: View {
     let studio: StoryboardStudio
+    let usesFlowcyImages: Bool
     @State var id: String
+    let openStoryboardSettings: () -> Void
     @State private var change = ""
+    private struct Editing: Identifiable { let medium: StoryboardMedium; var id: StoryboardMedium { medium } }
+    @State private var editing: Editing?
+    @State private var promptDraft = ""
+    @State private var showingFootage = false
     @Environment(\.dismiss) private var dismiss
 
     private var index: Int? { studio.board.shots.firstIndex { $0.id == id } }
@@ -248,18 +449,38 @@ private struct ShotSheet: View {
                     Button("Next Shot", systemImage: "chevron.right") { move(1) }.disabled(index.map { $0 + 1 >= studio.board.shots.count } ?? true)
                         .keyboardShortcut(.rightArrow, modifiers: .command)
                 }
-                if studio.board.look.style.usesArtwork {
+                if !studio.board.takes(for: id).isEmpty {
                     ToolbarItem(placement: .primaryAction) {
-                        Button("Redraw", systemImage: "arrow.clockwise") { studio.redraw(id) }
-                            .labelStyle(.titleAndIcon).disabled(studio.drawing.contains(id) || studio.isPlanning)
+                        Button("Footage (\(studio.board.takes(for: id).count))", systemImage: "film.stack") { showingFootage = true }
+                            .labelStyle(.titleAndIcon)
+                    }
+                }
+                if let index, studio.board.shots[index].medium == .video || studio.board.look.style.usesArtwork {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Generate Scene", systemImage: "wand.and.stars") { studio.redraw(id) }
+                            .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning)
+                            .help(studio.board.shots[index].medium == .video && studio.board.drawsFrames ? "Generates the clip from the storyboard picture, and draws the picture first when it is missing." : "")
+                    }
+                    if studio.board.shots[index].medium == .video, studio.board.drawsFrames {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button("Redraw Picture", systemImage: "photo") { studio.redrawPicture(id) }
+                                .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning)
+                                .help("Draws only the picture the clip starts from, so you can check it first.")
+                        }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .navigationTitle(index.map { studio.board.shots[$0].title } ?? "")
+            .sheet(isPresented: $showingFootage) { ShotFootageSheet(studio: studio, shotID: id) }
         }
         .frame(width: 820, height: 760)
         .sensoryFeedback(.selection, trigger: id)
+    }
+
+    private func edit(_ shot: VideoStoryboard.Shot, _ medium: StoryboardMedium) {
+        promptDraft = medium == .video ? studio.board.clipPrompt(shot) : shot.picture
+        editing = Editing(medium: medium)
     }
 
     private func move(_ step: Int) {
@@ -271,17 +492,53 @@ private struct ShotSheet: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    ShotPicture(studio: studio, shot: shot).clipShape(RoundedRectangle(cornerRadius: 14))
-                    Text(shot.action).font(.title3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    let lyrics = studio.lyrics(in: shot)
-                    if !lyrics.isEmpty {
-                        Text(lyrics.map(\.text).joined(separator: "\n")).italic().foregroundStyle(.secondary).textSelection(.enabled)
+                    if shot.medium == .video, !studio.drawing.contains(shot.id), let clip = shot.clip, studio.isCurrent(shot) || shot.frame == nil {
+                        SavedClipPreview(data: clip).id(shot.clipRequestID?.uuidString ?? shot.id).aspectRatio(16 / 9, contentMode: .fit)
+                    } else {
+                        ShotPicture(studio: studio, shot: shot).clipShape(RoundedRectangle(cornerRadius: 14))
                     }
-                    FlowTags(items: [
-                        ("clock", "\(ShotPicture.time(shot.start))–\(ShotPicture.time(shot.end))"),
-                        ("video", Self.name(shot.camera)), ("rectangle.2.swap", Self.name(shot.transition)),
-                    ] + shot.effects.map { ("sparkles", Self.name($0)) } + shot.layers.map { ("square.3.layers.3d", "\(Self.name($0.role)) · \(Self.name($0.motion))") })
-                    if let failure = studio.failures[shot.id] { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    HStack {
+                        SceneMediumMenu(studio: studio, shot: shot)
+                        Text("\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))").monospacedDigit().foregroundStyle(.secondary)
+                        Spacer()
+                        if shot.medium == .image || studio.board.drawsFrames { Button("Edit Picture…") { edit(shot, .image) } }
+                        if shot.medium == .video { Button("Edit Movement…") { edit(shot, .video) } }
+                    }
+                    .sheet(item: $editing) { item in
+                        NavigationStack {
+                            TextEditor(text: $promptDraft).padding(16)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .navigationTitle(item.medium == .video ? "Movement" : "Picture Description")
+                                .toolbar {
+                                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = nil } }
+                                    ToolbarItem(placement: .confirmationAction) {
+                                        Button("Save") {
+                                            studio.setPrompt(promptDraft, for: shot.id, medium: item.medium)
+                                            editing = nil
+                                        }
+                                        .disabled(promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    }
+                                }
+                        }
+                        .frame(width: 520, height: 380)
+                    }
+                    if shot.medium == .video { Text(studio.board.clipPrompt(shot)).textSelection(.enabled) }
+                    if shot.medium == .image || studio.board.drawsFrames {
+                        Text(shot.picture).foregroundStyle(shot.medium == .video ? .secondary : .primary).textSelection(.enabled)
+                    }
+                    SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: true, usesFlowcyImages: usesFlowcyImages, openStoryboardSettings: openStoryboardSettings)
+                    ForEach(studio.board.problems.filter { $0.hasPrefix(shot.id + ":") }, id: \.self) { problem in
+                        Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    }
+                    if shot.medium == .image || studio.board.clipPrompt(shot) != shot.action {
+                        Text(shot.action).font(.title3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    if studio.board.track != VideoLyricMode.none.rawValue, let note = studio.alignmentNote(for: shot) {
+                        Label(note, systemImage: "waveform").font(.callout).foregroundStyle(.secondary)
+                    }
+                    ShotLyrics(studio: studio, shot: shot, compact: false)
+                        .italic().foregroundStyle(.secondary).textSelection(.enabled)
+                    FlowTags(items: tags(for: shot))
                 }
                 .padding(24)
             }
@@ -294,6 +551,16 @@ private struct ShotSheet: View {
             }
             .padding(.horizontal, 24).padding(.vertical, 14)
         }
+    }
+
+    private func tags(for shot: VideoStoryboard.Shot) -> [(String, String)] {
+        var result = [("rectangle.2.swap", Self.name(shot.transition))]
+        result += shot.effects.map { ("sparkles", Self.name($0)) }
+        if shot.medium == .image {
+            result.append(("video", Self.name(shot.camera)))
+            result += shot.layers.map { ("square.3.layers.3d", "\(Self.name($0.role)) · \(Self.name($0.motion))") }
+        }
+        return result
     }
 
     private func send(_ shot: VideoStoryboard.Shot) {
@@ -309,6 +576,40 @@ private struct ShotSheet: View {
     }
 }
 
+struct SavedClipPreview: View {
+    let data: Data
+    @State private var player: AVPlayer?
+    @State private var file: URL?
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let player { VideoPlayer(player: player) }
+            else if let error { Text(error).foregroundStyle(.secondary) }
+            else { ProgressView() }
+        }
+        .task {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            do {
+                try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
+                try Task.checkCancellation()
+                let preview = AVPlayer(url: url)
+                preview.isMuted = true
+                player = preview
+                file = url
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                self.error = error.localizedDescription
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+            if let file { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+}
+
 private struct FlowTags: View {
     let items: [(icon: String, text: String)]
     var body: some View {
@@ -317,6 +618,141 @@ private struct FlowTags: View {
                 Label(items[index].text, systemImage: items[index].icon).font(.callout).lineLimit(1)
                     .padding(.horizontal, 10).padding(.vertical, 6).background(.quaternary.opacity(0.6), in: Capsule())
             }
+        }
+    }
+}
+
+/// The model and lyric tracks saved with a single storyboard.
+struct StoryboardSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: VideoLyricMode
+    @State private var provider: ArtworkConfiguration.Provider?
+    @State private var model: ArtworkModel?
+    @State private var defaults = ArtworkConfiguration.load()
+    @State private var models: [ArtworkModel] = []
+    @State private var loading = false
+    @State private var configuringArtwork = false
+    @State private var error: String?
+    @State private var refresh = 0
+    private let usesArtwork: Bool
+    private let onSave: (VideoLyricMode, StoryboardImageModel?) -> Void
+
+    init(mode: VideoLyricMode, imageModel: StoryboardImageModel?, usesArtwork: Bool,
+         onSave: @escaping (VideoLyricMode, StoryboardImageModel?) -> Void) {
+        _mode = State(initialValue: mode)
+        _provider = State(initialValue: imageModel?.provider)
+        _model = State(initialValue: imageModel?.model)
+        self.usesArtwork = usesArtwork
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Lyrics", selection: $mode) {
+                        ForEach(VideoLyricMode.allCases) { Text($0.label).tag($0) }
+                    }
+                }
+                if usesArtwork {
+                    Section("Storyboard Images") {
+                        Picker("Image provider", selection: Binding(get: { provider }, set: selectProvider)) {
+                            Text("Use Artwork Settings").tag(nil as ArtworkConfiguration.Provider?)
+                            ForEach(ArtworkConfiguration.Provider.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                        }
+                        if provider == nil {
+                            LabeledContent("Image model", value: defaultModelName)
+                        } else if provider == .codex {
+                            LabeledContent("Image model", value: "Codex image generation")
+                        } else {
+                            Picker("Image model", selection: Binding(get: { model?.id ?? "" }, set: { id in
+                                model = models.first { $0.id == id }
+                            })) {
+                                Text("Choose a model").tag("")
+                                if let model, !models.contains(where: { $0.id == model.id }) {
+                                    Text("\(model.name) (saved)").tag(model.id)
+                                }
+                                ForEach(models) { Text($0.name).tag($0.id) }
+                            }
+                            Button("Refresh Models", systemImage: "arrow.clockwise") { refresh += 1 }
+                            if provider == .flowcy { OpenFlowcySettingsButton() }
+                        }
+                        Button("Artwork Settings…") { configuringArtwork = true }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Storyboard Settings")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(mode, provider.map { StoryboardImageModel(provider: $0, model: model) })
+                        dismiss()
+                    }
+                    .disabled(usesArtwork && provider != nil && provider != .codex && model == nil)
+                }
+            }
+            .overlay {
+                if loading {
+                    ProgressView("Loading image models…").padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            .alert("Image Models", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK") {}
+            } message: { Text(error ?? "") }
+            .sheet(isPresented: $configuringArtwork) {
+                ArtworkSettingsSheet {
+                    defaults = .load()
+                    refresh += 1
+                }
+            }
+        }
+        .frame(width: 520, height: 440)
+        .task(id: "\(provider?.rawValue ?? "")-\(refresh)") { await loadModels() }
+    }
+
+    private var defaultModelName: String {
+        switch defaults.provider {
+        case .codex: "Codex image generation"
+        case .flowcy: FlowcyCapability.image.savedModelID.isEmpty ? "Choose in Flowcy Settings" : FlowcyCapability.image.savedModelID
+        case .gateway, .endpoint: defaults.model?.name ?? "Choose in Artwork Settings"
+        }
+    }
+
+    private func selectProvider(_ next: ArtworkConfiguration.Provider?) {
+        provider = next
+        models = []
+        if next == .flowcy, !FlowcyCapability.image.savedModelID.isEmpty {
+            let id = FlowcyCapability.image.savedModelID
+            model = ArtworkModel(id: id, name: id, chat: false)
+        } else {
+            model = next == defaults.provider && defaults.usesEndpoint ? defaults.model : nil
+        }
+    }
+
+    private func loadModels() async {
+        guard usesArtwork, let provider, provider != .codex else { loading = false; return }
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
+        do {
+            let found: [ArtworkModel]
+            if provider == .flowcy {
+                let client = FlowcyClient.shared
+                guard client.hasSession else { return }
+                try await client.refreshCatalog()
+                found = client.models(for: .image).map { ArtworkModel(id: $0.id, name: $0.name, chat: false) }
+            } else {
+                var config = defaults
+                config.provider = provider
+                found = try await ArtworkAPI(configuration: config, key: ArtworkKeychain.read(config)).models()
+            }
+            try Task.checkCancellation()
+            models = found
+            if let match = found.first(where: { $0.id == model?.id }) { model = match }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
 }

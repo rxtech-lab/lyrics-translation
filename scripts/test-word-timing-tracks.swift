@@ -61,7 +61,17 @@ import Foundation
         precondition(song.entries.map(\.word) == [0, 0, 1])
         precondition(song.tracks.rows == [0: 0, 2: 1, 3: 1])
         precondition(song.entries.last?.end == 81)
-        precondition(SongWordTimeline(lines: [[], [TimedWord(text: "untimed")]], pointsPerSecond: 60).entries.isEmpty)
+        precondition(song.lineRanges == [0..<1, 1..<3])
+        precondition(song.entries(in: 2.5...2.6).map(\.id) == [0, 2])
+        precondition(song.entries(in: 79...81).map(\.id) == [3])
+        precondition(song.entries(in: 10...11, dragging: (1, 0)).map(\.id) == [2])
+
+        let empty = SongWordTimeline(lines: [[], [TimedWord(text: "untimed")]], pointsPerSecond: 60)
+        precondition(empty.entries.isEmpty && empty.lineRanges == [0..<0, 0..<0])
+        // A zero-duration block has a six-point hit area even if its timestamp is just offscreen.
+        let short = SongWordTimeline(lines: [[TimedWord(text: "short", start: 1, end: 1)]], pointsPerSecond: 60)
+        precondition(short.entries(in: 1.05...2).map(\.id) == [0])
+        precondition(short.entries(in: 1.11...2).isEmpty)
 
         let legacy = Data(#"{"text":"York","space":false,"start":0.6,"end":1.6}"#.utf8)
         var saved = try JSONDecoder().decode(TimedWord.self, from: legacy)

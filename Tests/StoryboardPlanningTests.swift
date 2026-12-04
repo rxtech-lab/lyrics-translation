@@ -1,0 +1,121 @@
+import Foundation
+import SwiftUI
+import XCTest
+import RxAgentSDK
+@testable import LyricStudio
+
+final class StoryboardPlanningTests: XCTestCase {
+    @MainActor func testLyricSelectionInStoryboardAndVideo() throws {
+        var song = Song()
+        var line = LyricLine(original: "Home", translated: "Maison")
+        line.originalTiming = [TimedWord(text: "Home", start: 1, end: 3)]
+        song.lines = [line]
+        let both = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        XCTAssertEqual(both.text, "Home")
+        XCTAssertEqual(both.subtitle, "Maison")
+        for (mode, expected) in [(VideoLyricMode.original, "Home"), (.translation, "Maison")] {
+            let row = try XCTUnwrap(LyricVideoSheet.timedLines(song: song, mode: mode, duration: 4).first)
+            XCTAssertEqual(row["text"] as? String, expected)
+            XCTAssertEqual(row["subtitle"] as? String, "")
+            XCTAssertEqual(row["start"] as? Double, 1)
+            let words = try XCTUnwrap(row["words"] as? [[String: Any]])
+            XCTAssertEqual(words.first?["text"] as? String, expected)
+        }
+        song.lines[0].translationTiming = [TimedWord(text: "Maison", start: 1.5, end: 3.5)]
+        let translated = try XCTUnwrap(LyricVideoSheet.storyboardLines(song: song, mode: .both, duration: 4).first)
+        XCTAssertEqual(translated.text, "Maison")
+        XCTAssertEqual(translated.subtitle, "Home")
+        XCTAssertEqual(translated.start, 1.5)
+        XCTAssertTrue(try LyricVideoSheet.timedLines(song: song, mode: .none, duration: 4).isEmpty)
+        XCTAssertTrue(try LyricVideoSheet.storyboardLines(song: Song(), mode: .none, duration: 4).isEmpty)
+    }
+
+    private func edit(_ json: String) throws -> VideoStoryboard.Edit {
+        try JSONDecoder().decode(VideoStoryboard.Edit.self, from: Data(json.utf8))
+    }
+
+    @MainActor func testReviewAndPlannerEditsPersistWithoutGeneration() throws {
+        let planJSON = #"""
+            {"title":"Concert","concept":"The singer arrives.","palette":["#111111","#cccccc","#ffffff"],
+             "shots":[
+             {"id":"intro","start":0,"title":"Backstage","action":"The singer waits.","picture":"An amber light falls on the singer backstage.","camera":"push-in","medium":"image"},
+             {"id":"chorus","start":4,"title":"Chorus","action":"The curtain lifts.","picture":"A portrait of the singer under a violet spotlight.","camera":"pan-right","medium":"video","movement":"The singer walks to the microphone."}]}
+            """#
+        let plan = try edit(planJSON)
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        board = try board.applying(plan, replacingShots: true, duration: 10)
+        XCTAssertTrue(board.imageShots.count == 2 && board.clipCount == 0)
+        board.planningMode = .suggestVideo
+        board = try board.applying(plan, replacingShots: true, duration: 10)
+        XCTAssertTrue(board.imageShots.count == 1 && board.clipCount == 1)
+        let originalFrame = Data([1, 2, 3])
+        board.shots[1].frame = originalFrame
+        let movement = board.shots[1].movement
+        let timingJSON = #"{"shots":[{"id":"chorus","start":5,"medium":"video","camera":"wrong","layers":[]}]}"#
+        let timing = try edit(timingJSON)
+        final class DocumentBox { var song = Song() }
+        let box = DocumentBox()
+        let studio = StoryboardStudio(board: board, song: Binding(get: { box.song }, set: { box.song = $0 }), title: "Concert", lines: [], duration: 10)
+        studio.chooseMedium(.image, for: "chorus")
+        let incremental = studio.apply(try JSONDecoder().decode(JSONValue.self, from: Data(timingJSON.utf8)), replacing: false)
+        XCTAssertFalse(incremental.isError, incremental.content)
+        XCTAssertEqual(studio.board.shots[1].start, 5)
+        XCTAssertEqual(studio.board.shots[1].medium, .image)
+        XCTAssertEqual(studio.board.shots[1].camera, "pan-right")
+        let rewritten = studio.apply(try JSONDecoder().decode(JSONValue.self, from: Data(planJSON.utf8)), replacing: true)
+        XCTAssertFalse(rewritten.isError, rewritten.content)
+        board = try XCTUnwrap(box.song.storyboards.first)
+        XCTAssertTrue(board.shots[1].start == 4 && board.shots[1].medium == .image && board.shots[1].mediumLocked)
+        XCTAssertTrue(board.imageShots.count == 2 && board.clipCount == 0 && board.problems.isEmpty)
+        XCTAssertTrue(rewritten.content.contains(board.report))
+        XCTAssertFalse(studio.isDrawing)
+        XCTAssertTrue(try FlowcyMediaJournal(boardID: board.id).records().isEmpty)
+        let report = String(board.report.split(separator: "\n")[1])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(report.utf8)) as? [String: Any])
+        let shot = try XCTUnwrap((json["shots"] as? [[String: Any]])?.last)
+        XCTAssertTrue(shot["id"] as? String == "chorus" && shot["medium"] as? String == "image" && shot["mediumLocked"] as? Bool == true)
+        let saved = try JSONEncoder().encode(board)
+        board = try JSONDecoder().decode(VideoStoryboard.self, from: saved)
+        XCTAssertTrue(board.shots[1].mediumLocked && board.shots[1].frame == originalFrame)
+        board.shots[1].userMedium = .video
+        XCTAssertTrue(board.shots[1].movement == movement && board.clipCount == 1 && board.problems.isEmpty)
+        let revision = board.mediaRevision(board.shots[1])
+        board.shots[1].start += 1
+        XCTAssertTrue(board.mediaRevision(board.shots[1]) != revision)
+        board.shots[1].camera = "unused"
+        XCTAssertTrue(!board.problems.contains { $0.contains("camera") })
+        board.shots[1].userMedium = .image
+        XCTAssertTrue(board.problems.contains { $0.contains("camera") })
+
+        // Full rewrites for video often omit layers. A conflicting proposal must retain
+        // the actual still staging so the compatible edit can still be saved.
+        var artwork = try JSONDecoder().decode(VideoStoryboard.self, from: saved)
+        artwork.look = VideoLook(style: .realistic)
+        for i in artwork.shots.indices {
+            artwork.shots[i].effects = ["dust"]
+            artwork.shots[i].layers = ["background", "subject", "foreground"].map {
+                .init(role: $0, prompt: "A carefully drawn \($0) in scene \(i)")
+            }
+        }
+        XCTAssertTrue(artwork.problems.isEmpty)
+        artwork = try artwork.applying(timing, replacingShots: false, duration: 10)
+        XCTAssertTrue(artwork.shots[1].layers.count == 3 && artwork.shots[1].start == 5)
+        artwork.shots[1].userMedium = nil
+        artwork = try artwork.applying(timing, replacingShots: false, duration: 10)
+        XCTAssertTrue(artwork.shots[1].medium == .video && artwork.shots[1].layers.isEmpty && artwork.problems.isEmpty)
+        artwork.shots[1].userMedium = .image
+        XCTAssertTrue(artwork.problems.contains { $0.contains("background layer") })
+
+        var legacy = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+        legacy.removeValue(forKey: "planningMode")
+        var legacyShots = legacy["shots"] as! [[String: Any]]
+        for i in legacyShots.indices {
+            for field in ["proposedMedium", "userMedium", "movementPrompt"] {
+                legacyShots[i].removeValue(forKey: field)
+            }
+        }
+        legacy["shots"] = legacyShots
+        let old = try JSONDecoder().decode(VideoStoryboard.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertTrue(old.planningMode == .imagesOnly && old.imageShots.count == 2 && old.shots[1].frame == originalFrame)
+    }
+}

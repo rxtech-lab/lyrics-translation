@@ -128,3 +128,22 @@ targets:
           NSExtensionAttributes:
             QLSupportedContentTypes: [app.rxlab.lyric-document]
             QLThumbnailMinimumDimension: 0
+  LyricStudioTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: LyricStudio
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: '6.0'
+schemes:
+  LyricStudio:
+    build:
+      targets:
+        LyricStudio: all
+    run:
+      config: Release
+    test:
+      targets: [LyricStudioTests]

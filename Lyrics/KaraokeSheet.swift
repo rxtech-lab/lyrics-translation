@@ -22,21 +22,16 @@ struct KaraokeSheet: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            Group {
-                if let music = song.appleMusic {
+            ZStack {
+                if !path.isEmpty {
+                    // NavigationStack retains the root while editing. Suspend its player and song layout.
+                    Color.clear
+                } else if let music = song.appleMusic {
                     VStack(spacing: 0) {
                         SongHeader(music: music, progress: song.timedCount(track), onAutoDetect: { detecting = true }) { path.append(.timing) }
                         Divider()
-                        Group {
-                            if path.isEmpty {
-                                KaraokeStage(song: song, track: track, display: display, readingStyle: readingStyle, playback: playback,
-                                             isActive: !detecting) { path.append(.timing) }
-                            } else {
-                                // NavigationStack retains its root. Remove the hidden lyric tree
-                                // so timing edits don't measure hundreds of offscreen word views.
-                                Color.clear
-                            }
-                        }
+                        KaraokeStage(song: song, track: track, display: display, readingStyle: readingStyle, playback: playback,
+                                     isActive: !detecting) { path.append(.timing) }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             // Clipping only affects drawing; moving lyric rows must not intercept
                             // clicks on the song header or playback controls outside the stage.
@@ -693,7 +688,7 @@ private struct KaraokeTimingView: View {
     var offset: Double { song.timingOffset ?? 0 }
     var finished: Bool { cursor.line >= song.lines.count }
 
-    var body: some View {
+    var timingControls: some View {
         VStack(spacing: 0) {
             if song.lines.allSatisfy({ $0.text(track).isEmpty }) {
                 ContentUnavailableView("No \(track.rawValue.lowercased()) lyrics", systemImage: "text.badge.xmark", description: Text(track == .translation ? "Translate the lyrics first, or time the original instead." : "Add the original lyrics first."))
@@ -745,6 +740,17 @@ private struct KaraokeTimingView: View {
             .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
             Divider()
             TransportBar(playback: playback, duration: song.appleMusic?.duration ?? 0, report: report)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if editingLine == nil {
+                timingControls
+            } else {
+                // Keep the draft and navigation destination alive without laying out the covered word list.
+                Color.clear
+            }
         }
         .focusable().focused($focused).focusEffectDisabled()
         .onKeyPress(.space, phases: [.down, .repeat, .up]) { press in

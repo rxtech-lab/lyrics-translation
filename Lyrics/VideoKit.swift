@@ -6,7 +6,7 @@ enum VideoKit {
     static let cameras = ["push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "crane-up", "orbit", "dolly-zoom", "follow", "roll", "snap-zoom", "handheld", "drift"]
     static let transitions = ["cut", "dissolve", "flash", "whip-left", "whip-right", "slide-up", "zoom-through", "spin", "iris", "wipe", "light-leak", "glitch"]
     static let effects = ["petals", "leaves", "snow", "rain", "embers", "dust", "sparkles", "bubbles", "confetti", "stars", "hearts", "shapes", "bokeh",
-                          "rays", "spotlights", "flare", "light-leak", "fog", "film", "speed-lines", "rings", "neon-frame", "echo", "panels", "glitch", "wash", "vignette", "letterbox"]
+                          "rays", "spotlights", "flare", "light-leak", "fog", "film", "speed-lines", "rings", "neon-frame", "echo", "panels", "glitch", "wash", "vignette", "letterbox", "lyric-shake"]
     static let motions = ["still", "breathe", "sway", "float", "bounce", "spin", "grow", "drift-left", "drift-right", "rise", "fall",
                           "enter-left", "enter-right", "enter-bottom", "pass-left", "pass-right"]
     static let lyricAreas = ["bottom", "top", "left", "right", "center"]
@@ -14,14 +14,14 @@ enum VideoKit {
     static let source = #"""
     // Motion kit: stages every storyboard shot. `<Stage t={t}/>` draws the picture; lyrics go on top of it.
     import React from 'react';
-    import {AbsoluteFill, Easing, Img, random, staticFile} from 'remotion';
+    import {AbsoluteFill, Easing, Freeze, Img, OffthreadVideo, random, staticFile, useCurrentFrame, useVideoConfig} from 'remotion';
     import song from './song.json';
     import {storyboard} from './storyboard';
 
     export type Layer = {src: string; role: 'background' | 'midground' | 'subject' | 'foreground'; motion: string; x: number; y: number; height: number;
       aspect: number; edges: string}; // edges: sides where the artwork itself is cropped, e.g. "b" or "lb"
     export type Shot = {id: string; start: number; end: number; title: string; camera: string; transition: string; energy: number;
-      effects: readonly string[]; lyrics: string; layers: readonly Layer[]};
+      effects: readonly string[]; lyrics: string; layers: readonly Layer[]; clip?: string};
     /** p: progress through the shot (0–1). pulse: 0–1, jumps on each sung word and decays. */
     export type Cue = {t: number; p: number; shot: Shot; pulse: number};
 
@@ -38,17 +38,19 @@ enum VideoKit {
       return Number.isFinite(n) ? `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${Math.round(clamp01(a) * 1000) / 1000})` : `rgba(255, 255, 255, ${clamp01(a)})`;
     };
 
+    const wordPulse = (elapsed: number) => elapsed > 0 && elapsed < 1
+      ? clamp01(1.35 * (1 - Math.exp(-elapsed * 30)) * Math.exp(-elapsed * 4.5)) : 0;
+
     /** Rises on each sung word and decays, so light and particles move with the vocal. */
     export const pulseAt = (t: number) => {
       let value = 0;
       for (const line of song.lines as any[]) {
         if (t < line.start || t > line.end + 1) continue;
         for (const w of line.words) {
-          const x = t - w.start;
-          if (x > 0 && x < 1) value = Math.max(value, (1 - Math.exp(-x * 30)) * Math.exp(-x * 4.5));
+          value = Math.max(value, wordPulse(t - w.start));
         }
       }
-      return clamp01(value * 1.35);
+      return value;
     };
     export const shotAt = (t: number): Shot => {
       let found = shots[0];
@@ -97,12 +99,12 @@ enum VideoKit {
     // Depth: how much of the camera's travel and zoom each plane takes.
     const DEPTH = {background: {move: 0.36, zoom: 0.55}, midground: {move: 0.68, zoom: 0.8}, subject: {move: 1, zoom: 1}, foreground: {move: 1.85, zoom: 1.7}};
 
-    const planeTransform = (layer: Layer, shot: Shot, p: number, t: number, pulse: number) => {
+    const planeTransform = (layer: Layer, shot: Shot, p: number, t: number) => {
       const pose = cameraAt(shot, p, t), d = DEPTH[layer.role] ?? DEPTH.subject;
       const back = layer.role === 'background';
       const follow = back && shot.camera === 'follow' ? 2.6 : 1;
       const zoom = (1 + (pose.z - 1) * d.zoom) * (back ? pose.back : layer.role === 'subject' ? pose.front : 1);
-      return {x: pose.x * d.move * follow, y: pose.y * d.move, scale: zoom * (back ? 1 + 0.008 * pulse : 1), r: pose.r * (back ? 1 : 0.8), tilt: pose.tilt * (back ? 0.35 : 1)};
+      return {x: pose.x * d.move * follow, y: pose.y * d.move, scale: zoom, r: pose.r * (back ? 1 : 0.8), tilt: pose.tilt * (back ? 0.35 : 1)};
     };
 
     /** What the camera zooms towards: the upper body of the main subject, or the centre of the frame. */
@@ -117,7 +119,7 @@ enum VideoKit {
     const coverScale = (layer: Layer, shot: Shot) => {
       let need = 1.06;
       for (let i = 0; i <= 8; i++) {
-        const q = -0.12 + i * 0.155, at = planeTransform(layer, shot, q, mix(shot.start, shot.end, q), 0);
+        const q = -0.12 + i * 0.155, at = planeTransform(layer, shot, q, mix(shot.start, shot.end, q));
         const a = Math.abs(at.r) * Math.PI / 180;
         const w = Math.cos(a) + Math.sin(a) * 9 / 16 + 2 * (Math.abs(at.x) + 12) / 1920, h = Math.cos(a) + Math.sin(a) * 16 / 9 + 2 * (Math.abs(at.y) + 10) / 1080;
         need = Math.max(need, Math.max(w, h) + Math.abs(at.tilt) * 0.012);
@@ -145,19 +147,19 @@ enum VideoKit {
         case 'pass-left': x = mix(1500, -1500, p); break;
         case 'pass-right': x = mix(-1500, 1500, p); break;
       }
-      if (layer.role === 'subject' && layer.motion !== 'still') { sy *= 1 + 0.007 * Math.sin(s * 1.7); y -= 5 * pulse; }
+      if (layer.role === 'subject' && layer.motion !== 'still') sy *= 1 + 0.007 * Math.sin(s * 1.7);
       return {x, y, r, sx, sy};
     };
 
-    const Plate: React.FC<{layer: Layer; shot: Shot; p: number; t: number; pulse: number}> = ({layer, shot, p, t, pulse}) => {
-      const at = planeTransform(layer, shot, p, t, pulse), f = focusOf(shot);
+    const Plate: React.FC<{layer: Layer; shot: Shot; p: number; t: number}> = ({layer, shot, p, t}) => {
+      const at = planeTransform(layer, shot, p, t), f = focusOf(shot);
       return <Img src={staticFile('scenes/' + layer.src)} style={{position: 'absolute', left: 0, top: 0, width: 1920, height: 1080, objectFit: 'cover',
         transform: `translate(${f.x - 960}px, ${f.y - 540}px) scale(${Math.max(1, at.scale)}) translate(${960 - f.x}px, ${540 - f.y}px) perspective(1900px) translate(${at.x}px, ${at.y}px) rotateY(${at.tilt}deg) rotate(${at.r}deg) scale(${coverScale(layer, shot)})`}}/>;
     };
 
     const Cutout: React.FC<{layer: Layer; shot: Shot; p: number; t: number; pulse: number; seed: number; shift?: number; style?: React.CSSProperties}> =
       ({layer, shot, p, t, pulse, seed, shift = 0, style}) => {
-      const at = planeTransform(layer, shot, p, t, pulse), own = layerMotion(layer, shot, p, t, pulse, seed);
+      const at = planeTransform(layer, shot, p, t), own = layerMotion(layer, shot, p, t, pulse, seed);
       const spare = 150;
       // A figure cut off by its own image edge must run past the same edge of the frame: first by growing, then by moving.
       let h = layer.height * 1080, cx = layer.x * 1920, cy = layer.y * 1080;
@@ -179,8 +181,8 @@ enum VideoKit {
     };
 
     /** Moving colour field for shots without a painted plate. */
-    const Backdrop: React.FC<Cue & {index: number}> = ({t, pulse, index}) => <AbsoluteFill style={{backgroundColor: color(index), overflow: 'hidden'}}>
-      {[0, 1, 2, 3].map(i => { const d = 1500 + 260 * i + 120 * pulse; return <div key={i} style={{position: 'absolute', left: 960 + 760 * Math.sin(t * (0.31 + i * 0.07) + i * 2.1 + index) - d / 2, top: 540 + 420 * Math.cos(t * (0.27 + i * 0.06) + i * 1.3) - d / 2, width: d, height: d,
+    const Backdrop: React.FC<{t: number; index: number}> = ({t, index}) => <AbsoluteFill style={{backgroundColor: color(index), overflow: 'hidden'}}>
+      {[0, 1, 2, 3].map(i => { const d = 1500 + 260 * i; return <div key={i} style={{position: 'absolute', left: 960 + 760 * Math.sin(t * (0.31 + i * 0.07) + i * 2.1 + index) - d / 2, top: 540 + 420 * Math.cos(t * (0.27 + i * 0.06) + i * 1.3) - d / 2, width: d, height: d,
         background: `radial-gradient(circle closest-side, ${alpha(color(index + i + 1), 0.85)} 0%, ${alpha(color(index + i + 1), 0.3)} 55%, ${alpha(color(index + i + 1), 0)} 100%)`}}/>; })}
     </AbsoluteFill>;
 
@@ -331,7 +333,7 @@ enum VideoKit {
         const focus = subject ? subject.x * 1920 : 960, tall = subject ? Math.max(200, subject.y * 1080 - subject.height * 1080 * [0.12, 0.3, 0.02][i]) : 540;
         return <AbsoluteFill key={i} style={{overflow: 'hidden', transform: `translate(0px, ${y}px)`, clipPath: `polygon(${x + (i ? 70 : -10)}px 0px, ${x + 640 + (i < 2 ? 56 : 10)}px 0px, ${x + 640 - (i < 2 ? 70 : -10)}px 1080px, ${x - (i ? 56 : 10)}px 1080px)`}}>
           <AbsoluteFill style={{backgroundColor: color(i + 1)}}/>
-          <AbsoluteFill style={{opacity: 0.55, transform: `scale(${zoom * 0.8})`}}><Plate layer={plate} shot={shot} p={p} t={t} pulse={pulse}/></AbsoluteFill>
+          <AbsoluteFill style={{opacity: 0.55, transform: `scale(${zoom * 0.8})`}}><Plate layer={plate} shot={shot} p={p} t={t}/></AbsoluteFill>
           {subject ? <AbsoluteFill style={{transformOrigin: `${focus}px ${tall}px`, transform: `translate(${x + 320 - focus}px, ${540 - tall}px) scale(${zoom})`}}><Cutout layer={{...subject, motion: 'bounce'}} shot={shot} p={p} t={t} pulse={pulse} seed={i}/></AbsoluteFill> : null}
         </AbsoluteFill>;
       })}</>;
@@ -371,12 +373,34 @@ enum VideoKit {
     // ---- Shots and cuts ----
 
     export type Overlays = Record<string, (cue: Cue) => React.ReactNode>;
+    // During a transition hold the boundary frame outside the shot. Both players
+    // decode the same song-relative source frame, even while scrubbing backwards.
+    const Clip: React.FC<{shot: Shot; file: string}> = ({shot, file}) => {
+      const frame = useCurrentFrame(), {fps} = useVideoConfig();
+      const first = Math.ceil(shot.start * fps), end = Math.ceil(shot.end * fps);
+      const sourceFrame = Math.max(0, Math.min(frame - first, end - first - 1));
+      return <Freeze frame={sourceFrame}><OffthreadVideo src={staticFile('scenes/' + file)} muted
+        style={{width: '100%', height: '100%', objectFit: 'cover'}}/></Freeze>;
+    };
     const ShotView: React.FC<{shot: Shot; t: number; pulse: number; overlays?: Overlays}> = ({shot, t, pulse, overlays}) => {
       const p = (t - shot.start) / Math.max(0.1, shot.end - shot.start), cue: Cue = {t, p, shot, pulse};
+      const frameStyle: React.CSSProperties = {overflow: 'hidden', backgroundColor: '#000'};
+      if (shot.effects.includes('lyric-shake')) {
+        // Picture-only videos carry word starts separately so the stage can sync without displaying lyrics.
+        const starts = (song as {pictureWordStarts?: number[]}).pictureWordStarts;
+        const strength = starts ? starts.reduce((v, start) => Math.max(v, wordPulse(t - start)), 0) : pulse;
+        if (strength > 0) {
+          const x = 8 * strength * Math.sin(45 * t), y = 5 * strength * Math.cos(39 * t);
+          frameStyle.transform = `translate(${x}px, ${y}px) scale(${1 + 0.02 * strength})`;
+        }
+      }
+      if (shot.clip) return <AbsoluteFill style={frameStyle}>
+        <Clip shot={shot} file={shot.clip}/>{overlays?.[shot.id]?.(cue)}
+      </AbsoluteFill>;
       const plate = shot.layers.find(l => l.role === 'background'), subjects = shot.layers.filter(l => l.role === 'subject');
       const draw = (role: string) => shot.layers.map((l, i) => l.role === role ? <Cutout key={i} layer={l} shot={shot} p={p} t={t} pulse={pulse} seed={i}/> : null);
-      return <AbsoluteFill style={{overflow: 'hidden', backgroundColor: '#000'}}>
-        {plate ? <Plate layer={plate} shot={shot} p={p} t={t} pulse={pulse}/> : <Backdrop {...cue} index={shots.indexOf(shot)}/>}
+      return <AbsoluteFill style={frameStyle}>
+        {plate ? <Plate layer={plate} shot={shot} p={p} t={t}/> : <Backdrop t={t} index={shots.indexOf(shot)}/>}
         {draw('midground')}
         {shot.effects.map(kind => <Behind key={kind} kind={kind} {...cue}/>)}
         {shot.effects.includes('echo') ? subjects.map((l, i) => [2, 1].map(k => <Cutout key={i + '-' + k} layer={l} shot={shot} p={p} t={t - 0.09 * k} pulse={pulse} seed={i}

@@ -34,8 +34,9 @@ struct ArtworkModel: Identifiable, Codable, Sendable, Equatable {
 }
 
 struct ArtworkConfiguration: Codable, Sendable {
-    enum Provider: String, CaseIterable, Codable, Sendable { case codex = "Codex", gateway = "Vercel AI Gateway", endpoint = "OpenAI-compatible" }
+    enum Provider: String, CaseIterable, Codable, Sendable { case codex = "Codex", flowcy = "Flowcy", gateway = "Vercel AI Gateway", endpoint = "OpenAI-compatible" }
     var provider: Provider = .codex
+    var usesEndpoint: Bool { provider == .gateway || provider == .endpoint }
     var endpoint = "https://api.openai.com/v1"
     var model: ArtworkModel?
     var baseURL: String { provider == .gateway ? "https://ai-gateway.vercel.sh/v1" : endpoint }
@@ -301,6 +302,29 @@ extension ArtworkPNG {
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixels] as CFDictionary) else { throw ArtworkError("Could not decode the artwork.") }
         return try jpeg(image, quality: quality)
+    }
+
+    /// The start of a clip: the 16:9 part of the picture that the storyboard shows, large enough for a 720p clip.
+    static func firstFrame(_ data: Data) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary) else { throw ArtworkError("Could not decode the storyboard picture.") }
+        let width = min(image.width, image.height * 16 / 9), height = min(image.height, image.width * 9 / 16)
+        guard let frame = image.cropping(to: CGRect(x: (image.width - width) / 2, y: (image.height - height) / 2, width: width, height: height)) else {
+            throw ArtworkError("Could not crop the storyboard picture.")
+        }
+        return try jpeg(frame, quality: 0.92)
+    }
+
+    /// Preserve every pixel of a production still when storing it as a JPEG.
+    static func fullResolutionJPEG(_ data: Data) throws -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ArtworkError("Could not decode the production image.")
+        }
+        return try jpeg(image, quality: 0.94)
     }
 
     /// Cuts the normalized PNG before scaling each preview. On odd dimensions the last row or column keeps the extra pixel.

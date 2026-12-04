@@ -8,6 +8,7 @@ import SwiftUI
 struct AppSettingsView: View {
     static let tabKey = "appSettingsTab"
     static let clientsTab = "clients"
+    static let flowcyTab = "flowcy"
     @AppStorage(AppSettingsView.tabKey) private var selectedTab = "storage"
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -16,11 +17,15 @@ struct AppSettingsView: View {
             CacheSettingsView()
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
                 .tag("storage")
+            FlowcySettingsView()
+                .tabItem { Label("Flowcy", systemImage: "person.crop.circle") }
+                .tag(Self.flowcyTab)
             ACPClientSettingsView()
                 .tabItem { Label("ACP Clients", systemImage: "cpu") }
                 .tag(Self.clientsTab)
         }
-        .frame(width: 600, height: 560)
+        .frame(minWidth: 600, maxWidth: .infinity)
+        .frame(height: 560)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()

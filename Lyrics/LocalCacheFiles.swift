@@ -74,7 +74,7 @@ struct LocalCacheFiles: Sendable {
                 return url.lastPathComponent.hasPrefix("LyricArtwork-")
                     || (url.pathExtension == "png" && ["Lyrics-", "Usage-"].contains { url.lastPathComponent.hasPrefix($0) })
             case .waveforms: return url.pathExtension == "waveform"
-            case .sceneArtwork: return ["jpg", "png"].contains(url.pathExtension)
+            case .sceneArtwork: return ["jpg", "png"].contains(url.pathExtension) || url.lastPathComponent == "FlowcyRenderArtwork"
             case .compiledVideo: return url.pathExtension == "json"
             case .network: return false
             }
