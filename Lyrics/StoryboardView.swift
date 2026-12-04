@@ -11,6 +11,7 @@ struct StoryboardView: View {
     @State private var openSettingsAfterShot = false
     @State private var showingFailure = false
     @State private var configuringArtwork = false
+    @State private var showingDesigns = false
     @AppStorage(ArtworkConfiguration.defaultsKey) private var artworkData: Data?
 
     private var usesFlowcyImages: Bool {
@@ -25,7 +26,9 @@ struct StoryboardView: View {
     var body: some View {
         HStack(spacing: 0) {
             Group {
-                if studio.board.shots.isEmpty { waiting } else { plan }
+                if studio.board.needsDesignReview, studio.board.sceneDesigns != nil {
+                    StoryboardDesignReview(studio: studio)
+                } else if studio.board.shots.isEmpty { waiting } else { plan }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
@@ -57,6 +60,14 @@ struct StoryboardView: View {
             }
         }
         .sheet(isPresented: $configuringArtwork) { ArtworkSettingsSheet {} }
+        .sheet(isPresented: $showingDesigns) {
+            NavigationStack {
+                StoryboardDesignReview(studio: studio)
+                    .navigationTitle("Confirmed Designs")
+                    .toolbar { Button("Done") { showingDesigns = false } }
+            }
+            .frame(minWidth: 560, idealWidth: 680, minHeight: 480, idealHeight: 640, maxHeight: .infinity)
+        }
         .sheet(isPresented: $studio.reviewingFootage) { FootageReviewSheet(studio: studio) }
         .alert("Media generation needs attention", isPresented: $showingFailure) {
             Button("Generate Again") { studio.retryPictures() }
@@ -82,6 +93,7 @@ struct StoryboardView: View {
             guard case .toolCall(var call) = block else { return block }
             switch MCPToolName.bare(call.name) {
             case "read_storyboard": call.name = "Read the storyboard"
+            case "propose_designs": call.name = "Character and scene designs"
             case "write_storyboard": call.name = call.isError ? "Revising the plan" : "Storyboard"
             case "edit_storyboard": call.name = call.isError ? "Revising the change" : "Shot changes"
             case "set_look": call.name = "Look"
@@ -101,11 +113,11 @@ struct StoryboardView: View {
                             .phaseAnimator([0.35, 1.0]) { $0.opacity($1) } animation: { _ in .easeInOut(duration: 1).delay(Double(index) * 0.2) }
                     }
                 }
-                Text("Planning the story…").font(.title3.weight(.medium)).foregroundStyle(.secondary)
+                Text(studio.board.needsDesignReview ? "Designing characters and scenes…" : "Planning the shots…").font(.title3.weight(.medium)).foregroundStyle(.secondary)
             }
         } else {
             ContentUnavailableView {
-                Label("No storyboard yet", systemImage: "rectangle.on.rectangle.angled")
+                Label(studio.board.needsDesignReview ? "No designs yet" : "No shots yet", systemImage: "rectangle.on.rectangle.angled")
             } description: {
                 if let failure = studio.planFailure { Text(failure).lineLimit(4) }
             } actions: {
@@ -136,7 +148,9 @@ struct StoryboardView: View {
                 if let problem = problems.first {
                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
                 }
-                if !studio.board.cast.isEmpty {
+                if studio.board.sceneDesigns != nil {
+                    Button("View Confirmed Designs…", systemImage: "paintpalette") { showingDesigns = true }
+                } else if !studio.board.cast.isEmpty {
                     ScrollView(.horizontal) {
                         HStack(spacing: 18) {
                             ForEach(studio.board.cast) { character in
@@ -200,7 +214,7 @@ struct StoryboardView: View {
         if studio.isDrawing {
             pill {
                 ProgressView().controlSize(.small)
-                Text("Generating media…")
+                Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? "Generating media…")
                 Button("Stop") { studio.stopDrawing() }
             }
         } else if !studio.failures.isEmpty {
@@ -224,6 +238,71 @@ struct StoryboardView: View {
     private func pill(@ViewBuilder _ content: () -> some View) -> some View {
         HStack(spacing: 10, content: content).padding(.horizontal, 16).padding(.vertical, 10)
             .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
+    }
+}
+
+private struct StoryboardDesignReview: View {
+    let studio: StoryboardStudio
+    @State private var confirming = false
+
+    var body: some View {
+        let board = studio.board
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text(board.title).font(.largeTitle.bold())
+                Text(board.concept).foregroundStyle(.secondary).textSelection(.enabled)
+                HStack {
+                    ForEach(Array(board.palette.enumerated()), id: \.offset) { _, hex in
+                        Circle().fill(Color(karaokeHex: hex)).frame(width: 22, height: 22).accessibilityLabel(hex)
+                    }
+                }
+                Text("Character Designs").font(.title2.bold())
+                if board.cast.isEmpty { Text("This concept has no recurring characters.").foregroundStyle(.secondary) }
+                ForEach(board.cast) { person in
+                    designRow(person.name, look: person.look, target: .character(person.name),
+                              reference: person.portraitKey == board.portraitKey(person) ? person.portrait : nil)
+                }
+                Text("Scene Designs").font(.title2.bold())
+                ForEach(board.sceneDesigns ?? []) { scene in
+                    designRow(scene.name, look: scene.look, target: .scene(scene.name),
+                              reference: scene.referenceKey == board.sceneDesignKey(scene) ? scene.reference : nil)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(24)
+        }
+        .safeAreaInset(edge: .bottom) {
+            if board.needsDesignReview {
+                HStack {
+                    Text("Request changes in the director chat or confirm to plan the shots.").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Confirm Designs…") { confirming = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(studio.isPlanning || studio.isDrawing || studio.agent == nil)
+                        .confirmationDialog("Use these character and scene designs for the storyboard?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Confirm and Plan Shots") { studio.confirmDesigns() }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                }
+                .padding().background(.bar)
+            }
+        }
+    }
+
+    private func designRow(_ name: String, look: String, target: StoryboardStudio.DesignReference, reference: Data?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(name).font(.headline)
+            if let reference {
+                StoryboardPicture(data: reference, key: name)
+                    .aspectRatio(16 / 9, contentMode: .fit).frame(maxWidth: 460)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            Text(look).textSelection(.enabled)
+            if reference == nil, studio.board.needsDesignReview {
+                Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
+                    .disabled(studio.isPlanning || studio.isDrawing)
+            }
+        }
     }
 }
 

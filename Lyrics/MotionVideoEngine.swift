@@ -9,6 +9,7 @@ import MotionRender
 import MotionRuntime
 import MotionSwiftUI
 import Observation
+import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -96,9 +97,9 @@ final class MotionVideoEngine {
         return project.compositions
     }
 
-    func makePreviewSession(project: MotionVideoPreparedProject, uhd: Bool = false) async throws -> MotionVideoPreviewSession {
+    func makePreviewSession(project: MotionVideoPreparedProject) async throws -> MotionVideoPreviewSession {
         let composition = try project.composition()
-        let session = MotionVideoPreviewSession(scale: uhd ? 3840 / Double(composition.width) : 0.5)
+        let session = MotionVideoPreviewSession()
         await session.player.load(.bundle(project.bundle), compositionID: composition.id)
         try Task.checkCancellation()
         if case .failed(let message) = session.player.status {
@@ -398,14 +399,17 @@ final class MotionVideoPreviewSession {
     private var rate = 1.0
     private var ratePlayback: Task<Void, Never>?
     private var disposed = false
+    private static let log = Logger(subsystem: "app.rxlab.LyricStudio", category: "VideoPreview")
+    @ObservationIgnored private var diagnostics: Task<Void, Never>?
 
-    init(scale: Double = 0.5) {
-        player = MotionPlayer(configuration: .init(scale: scale, backend: .gpu, cacheBytes: (scale > 1 ? 256 : 96) << 20))
+    init() {
+        player = MotionPlayer(configuration: .init(scale: 1, backend: .gpu, cacheBytes: 96 << 20))
         player.loops = false
     }
 
     func play() async throws {
         guard let composition, !disposed, !playing else { return }
+        defer { if playing { logPlayback() } }
         if rate == 1 {
             player.play()
             return
@@ -456,9 +460,26 @@ final class MotionVideoPreviewSession {
     }
 
     private func stop() {
+        diagnostics?.cancel()
+        diagnostics = nil
         ratePlayback?.cancel()
         ratePlayback = nil
         player.pause()
+    }
+
+    private func logPlayback() {
+        diagnostics?.cancel()
+        guard let composition else { return }
+        Self.log.info("Playback started: \(composition.width)x\(composition.height), target \(composition.fps) fps, speed \(self.rate)x")
+        diagnostics = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self, self.playing else { return }
+                guard let frame = self.player.displayedFrame else { continue }
+                let live = self.player.liveFPS.map { String(format: "%.1f", $0) } ?? "unavailable"
+                Self.log.debug("Preview: live \(live, privacy: .public) fps, render \(frame.renderMs, format: .fixed(precision: 1)) ms, shown frame \(frame.frame), playhead \(self.frame)")
+            }
+        }
     }
 
     fileprivate func observeRenderingErrors() {

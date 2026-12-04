@@ -47,7 +47,10 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
  <div className={`lyrics${enabled?'':' analysis-off'}`}>{lines.map((l,i)=>{
   const rhymes=l.rhymes||[];
   const usesMorae=l.moraCount != null;
-  const stress=usesMorae ? '' : (l.stress||'').replace(/[^01]/g,'');
+  const recorded=l.stress ?? '';
+  const stress=usesMorae
+   ? (recorded.length===l.moraCount && /^[01]+$/.test(recorded) ? recorded : '')
+   : recorded.replace(/[^01]/g,'');
   const count=l.moraCount ?? (l.syllables || stress.length);
   const unit=usesMorae ? (count===1?'mora':'morae') : (count===1?'syllable':'syllables');
   const analyzed=enabled&&(count>0||rhymes.length>0),words=highlights.get(i);
@@ -76,12 +79,12 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
     }}>Unpin</button>
     {count>0&&<section className="analysis-card meter-card">
      <div className="analysis-card-head"><span><MeterIcon/>Estimated meter</span><span className="analysis-count"><strong>{count}</strong> {unit}</span></div>
-     {usesMorae || stress ? <>
-      <div className="meter-bars" role="img" aria-label={usesMorae ? `${count} ${unit}` : `Stress pattern ${stress}`}>
-       {Array.from({length:usesMorae ? count : stress.length}, (_,b)=><div key={b} className="meter-beat"><i className={stress[b]==='1'?'is-stressed':''}/><span>{b+1}</span></div>)}
+     {stress ? <>
+      <div className="meter-bars" role="img" aria-label={`${usesMorae?'Estimated mora beats':'Stress pattern'} ${stress}`}>
+       {Array.from(stress,(beat,b)=><div key={b} className="meter-beat"><i className={beat==='1'?'is-stressed':''}/><span>{b+1}</span></div>)}
       </div>
-      {!usesMorae && <div className="meter-legend"><span><i className="is-stressed"/>Stressed</span><span><i/>Unstressed</span></div>}
-     </>:<p className="analysis-empty">No stress pattern yet.</p>}
+      <div className="meter-legend"><span><i className="is-stressed"/>{usesMorae?'Strong beat':'Stressed'}</span><span><i/>{usesMorae?'Weak beat':'Unstressed'}</span></div>
+     </>:<p className="analysis-empty">{usesMorae?'No beat estimate yet.':'No stress pattern yet.'}</p>}
     </section>}
     {rhymes.length>0&&<section className="analysis-card rhyme-card">
      <div className="analysis-card-head"><span><LinkIcon/>Original rhymes</span><span className="analysis-count">{rhymes.length}</span></div>

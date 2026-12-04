@@ -60,9 +60,13 @@ struct FlowcyMediaRequest: Codable, Sendable {
     static func image(board: VideoStoryboard, shots: [VideoStoryboard.Shot], model: String, account: String, sheet: Bool) throws -> Self {
         let prompts = shots.map(board.framePrompt)
         let prompt = sheet ? VideoArtist.sheetPrompt(prompts) : prompts[0]
+        return try image(boardID: board.id, scenes: shots.map { .init(id: $0.id, revision: board.mediaRevision($0, .image)) },
+                         prompt: prompt, model: model, account: account, sheet: sheet)
+    }
+
+    static func image(boardID: UUID, scenes: [Scene], prompt: String, model: String, account: String, sheet: Bool) throws -> Self {
         let body = try JSONSerialization.data(withJSONObject: ["model": model, "prompt": prompt, "aspect_ratio": "16:9", "format": "png", "n": 1], options: .sortedKeys)
-        return Self(boardID: board.id, account: account, kind: .image, scenes: shots.map { .init(id: $0.id, revision: board.mediaRevision($0, .image)) },
-                    body: body, sheet: sheet, minimumDuration: nil)
+        return Self(boardID: boardID, account: account, kind: .image, scenes: scenes, body: body, sheet: sheet, minimumDuration: nil)
     }
 
     /// `startsFromFrame` animates the shot's storyboard picture instead of inventing one from the text.
@@ -72,7 +76,7 @@ struct FlowcyMediaRequest: Codable, Sendable {
         let frame = startsFromFrame ? try shot.frame.map(ArtworkPNG.firstFrame) : nil
         // Veo 3 text-to-video accepts allow_all; Veo 2 and clips that start from a picture support the adult setting.
         let people = frame == nil && model.lowercased().contains("veo-3") ? "allow_all" : "allow_adult"
-        let prompt = board.clipPrompt(shot) + (frame == nil ? "" : "\nBegin exactly with the provided image. Keep its characters, setting, light, colours and visual style.")
+        let prompt = board.clipGenerationPrompt(shot) + (frame == nil ? "" : "\nBegin exactly with the provided image. Keep its characters, setting, light, colours and visual style.")
         let body = try JSONSerialization.data(withJSONObject: ["model": model, "prompt": prompt, "aspect_ratio": "16:9",
             "resolution": "720p", "duration_seconds": duration, "person_generation": people, "number_of_videos": 1], options: .sortedKeys)
         return Self(boardID: board.id, account: account, kind: .video, scenes: [.init(id: shot.id, revision: board.mediaRevision(shot, .video))],

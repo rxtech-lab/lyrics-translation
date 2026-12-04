@@ -25,6 +25,7 @@ struct LyricLine: Codable, Identifiable, Hashable {
     var syllables = 0
     /// Japanese source meter, including agent estimates for lines with an ambiguous reading.
     var moraCount: Int?
+    /// Binary prominence pattern, per mora for Japanese analysis and per syllable otherwise.
     var stress = ""
     var rhymes: [Rhyme] = []
     var review = ""
@@ -40,12 +41,13 @@ struct LyricLine: Codable, Identifiable, Hashable {
     var label: String { (section.map { "[\($0)] " } ?? "") + (speaker.map { "\($0): " } ?? "") }
 
     /// Resolve from the current original so older documents can discard stale syllable estimates.
-    func japaneseMeter(trackText: String) -> (count: Int?, morae: [String])? {
-        if let morae = JapaneseMeter.morae(for: original, trackText: trackText) {
-            return (morae.count, morae)
-        }
-        guard JapaneseMeter.isJapanese(original, trackText: trackText) else { return nil }
-        return (moraCount, [])
+    func japaneseMeter(trackText: String) -> (count: Int?, morae: [String], beats: String?)? {
+        let morae = JapaneseMeter.morae(for: original, trackText: trackText)
+        guard morae != nil || JapaneseMeter.isJapanese(original, trackText: trackText) else { return nil }
+        let count = morae?.count ?? moraCount
+        let hasBeats = count == moraCount && count == stress.count && syllables == 0 &&
+            !stress.isEmpty && stress.allSatisfy { $0 == "0" || $0 == "1" }
+        return (count, morae ?? [], hasBeats ? stress : nil)
     }
 }
 /// One translation run over a set of lines, kept so it can be resumed.

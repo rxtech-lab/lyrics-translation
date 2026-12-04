@@ -186,13 +186,16 @@ struct LyricVideoSheet: View {
                 if session != nil || studio != nil {
                     Button("Back", systemImage: "chevron.left") { back() }.labelStyle(.iconOnly)
                 }
-                Text(session == nil && studio != nil ? "Storyboard" : "Lyric Video").font(.headline)
+                Text(session == nil && studio?.board.needsDesignReview == true ? "Character and Scene Design" :
+                     session == nil && studio != nil ? "Storyboard" : "Lyric Video").font(.headline)
                 Spacer(minLength: 16)
                 if session == nil, let studio {
                     storyboardMenus(studio)
-                    Button("Preview Video", systemImage: "play.rectangle") { create(studio.board) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!studio.isReady || !studio.board.problems.isEmpty)
+                    if !studio.board.shots.isEmpty {
+                        Button("Preview Video", systemImage: "play.rectangle") { create(studio.board) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!studio.isReady || !studio.board.problems.isEmpty)
+                    }
                 } else if let label = versionsLabel {
                     Button(label, systemImage: "clock.arrow.circlepath") { showingVersions = true }
                 } else if session == nil, !song.videoHistory.isEmpty || !song.storyboards.isEmpty {
@@ -385,7 +388,7 @@ struct LyricVideoSheet: View {
                         Button("Style Karaoke…", systemImage: "textformat.size") { stylingKaraoke = true }
                             .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     } else {
-                        Button("Plan Storyboard", systemImage: "rectangle.on.rectangle.angled") { plan() }
+                        Button("Design Characters and Scenes", systemImage: "paintpalette") { plan() }
                             .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     }
                 }
@@ -995,8 +998,8 @@ struct LyricVideoSheet: View {
         return SongData(json: json, duration: duration, firstLyric: first, appleMusic: audioFile == nil, fps: fps)
     }
 
-    private func prepareFootage(in folder: URL, model: FootageModel) async throws -> MotionVideoPreparedProject {
-        let enhanced = try await FootagePreparation().prepare(in: folder, model: model) { @MainActor message in
+    private func prepareFootage(in folder: URL, model: FootageModel, forPreview: Bool) async throws -> MotionVideoPreparedProject {
+        let enhanced = try await FootagePreparation().prepare(in: folder, model: model, forPreview: forPreview) { @MainActor message in
             if !cancelling { status = message }
         }
         return try await engine.prepare(projectURL: folder, entryPoint: "src/index.tsx", enhancedAssets: enhanced)
@@ -1010,8 +1013,7 @@ struct LyricVideoSheet: View {
         do {
             try writeProject(files: try Self.projectFiles(candidate), assets: candidate.assets ?? [:], data: data, to: folder)
             try Task.checkCancellation()
-            let model = footageModel
-            let prepared = try await prepareFootage(in: folder, model: model)
+            let prepared = try await prepareFootage(in: folder, model: footageModel, forPreview: true)
             if validate {
                 let compositions = try await engine.compositions(in: prepared)
                 guard compositions.contains(where: { $0.id == "Main" }) else {
@@ -1028,7 +1030,7 @@ struct LyricVideoSheet: View {
                 MusicPlayback.shared.pause()
                 MusicPlayback.shared.seek(to: 0)
             }
-            let preview = try await engine.makePreviewSession(project: prepared, uhd: model != .original && candidate.assets?.isEmpty == false)
+            let preview = try await engine.makePreviewSession(project: prepared)
             preview.onEvent = { event in if case .error(let message) = event, !busy { runtimeError = message } }
             project = prepared; session = preview; script = candidate
             appleMusicPreview = data.appleMusic
@@ -1137,7 +1139,7 @@ struct LyricVideoSheet: View {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LyricVideoExport-" + UUID().uuidString)
             defer { engine.close(projectURL: folder); try? FileManager.default.removeItem(at: folder) }
             try writeProject(files: try Self.projectFiles(script), assets: script.assets ?? [:], data: data, to: folder)
-            let prepared = try await prepareFootage(in: folder, model: footageModel)
+            let prepared = try await prepareFootage(in: folder, model: footageModel, forPreview: false)
             let settings = MotionVideoRenderSettings(width: resolution.width, height: resolution.height, fps: Double(fps),
                                                   concurrency: workerCount)
             try await engine.renderMovie(project: prepared, to: url, settings: settings) { progress in

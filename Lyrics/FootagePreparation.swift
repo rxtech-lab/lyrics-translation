@@ -9,7 +9,7 @@ struct FootagePreparation {
     var models = FootageModel.directory
 
     /// Resolves only scene media. Other static files, including the song, retain their original paths.
-    func prepare(in project: URL, model: FootageModel,
+    func prepare(in project: URL, model: FootageModel, forPreview: Bool = false,
                  progress: @escaping @Sendable (String) async -> Void) async throws -> [String: String] {
         guard model != .original else { return [:] }
         let scenes = project.appending(path: "public/scenes")
@@ -71,17 +71,42 @@ struct FootagePreparation {
                 do { try manager.moveItem(at: temporary, to: output) }
                 catch CocoaError.fileWriteFileExists { /* Another workspace finished the same asset. */ }
             }
+            var media = output
+            if forPreview, !movie {
+                media = cache.appending(path: "preview-1080-v1-" + output.lastPathComponent)
+                if !manager.fileExists(atPath: media.path) {
+                    await progress("Preparing preview of \(name)…")
+                    try autoreleasepool { try Self.writePreviewStill(from: output, to: media, target: target) }
+                }
+            }
             // A workspace link keeps its media alive if the system evicts cached files during playback.
             let directory = project.appending(path: "enhanced")
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-            let link = directory.appending(path: output.lastPathComponent)
+            let link = directory.appending(path: media.lastPathComponent)
             if !manager.fileExists(atPath: link.path) {
-                do { try manager.linkItem(at: output, to: link) }
-                catch { try manager.copyItem(at: output, to: link) }
+                do { try manager.linkItem(at: media, to: link) }
+                catch { try manager.copyItem(at: media, to: link) }
             }
             paths["scenes/" + name] = link.path
         }
         return paths
+    }
+
+    private static func writePreviewStill(from enhanced: URL, to output: URL, target: CGSize) throws {
+        // Enhanced footage fits a 4K envelope in either orientation. Keep that aspect ratio at 1080p.
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: Int(max(target.width, target.height) / 2)]
+        let temporary = output.deletingLastPathComponent().appending(path: ".\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let source = CGImageSourceCreateWithURL(enhanced as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let destination = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { throw MotionVideoError.rendering("Cannot create the preview still.") }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw MotionVideoError.rendering("Cannot save the preview still.") }
+        try Task.checkCancellation()
+        do { try FileManager.default.moveItem(at: temporary, to: output) }
+        catch CocoaError.fileWriteFileExists { /* Another preview finished the same still. */ }
     }
 
     private static func frame(_ source: CIImage, context: CIContext) throws -> CGImage {

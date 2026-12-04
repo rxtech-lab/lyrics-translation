@@ -79,6 +79,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var clipKey: String?
         var clipRequestID: UUID?
         var cast: [String] = []
+        var setting: String?
         var camera = "push-in"
         var transition = "cut"
         var effects: [String] = []
@@ -108,6 +109,14 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var id: String { name }
     }
 
+    struct SceneDesign: Codable, Hashable, Identifiable {
+        var name: String
+        var look: String
+        var reference: Data?
+        var referenceKey: String?
+        var id: String { name }
+    }
+
     var id = UUID()
     var created = Date()
     /// Which lyrics the video shows; matches LyricVideoScript.track.
@@ -121,7 +130,11 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     var concept = ""
     var palette: [String] = []
     var cast: [Character] = []
+    var sceneDesigns: [SceneDesign]?
+    var designsConfirmed: Bool?
     var shots: [Shot] = []
+
+    var needsDesignReview: Bool { designsConfirmed != true && shots.isEmpty }
     /// Every picture and clip generated for this storyboard, shared by all its versions.
     var footage: [Take]?
     /// Requests whose media already arrived, per shot.
@@ -168,6 +181,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             var title: String?, action: String?, picture: String?
             var medium: StoryboardMedium?, movement: String?
             var cast: [String]?
+            var setting: String?
             var camera: String?, transition: String?
             var effects: [String]?
             var energy: Double?
@@ -182,6 +196,44 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var remove: [String]?
     }
 
+    struct DesignProposal: Decodable {
+        var title: String
+        var concept: String
+        var palette: [String]
+        var cast: [Edit.Character]
+        var scenes: [Edit.Character]
+    }
+
+    mutating func reviseDesigns(_ proposal: DesignProposal) throws {
+        guard needsDesignReview else { throw PipelineError.invalid("The storyboard is already in shot planning.") }
+        guard !proposal.scenes.isEmpty,
+              !proposal.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !proposal.concept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (3...6).contains(proposal.palette.count),
+              proposal.palette.allSatisfy({ $0.wholeMatch(of: /#[0-9a-fA-F]{6}/) != nil }) else {
+            throw PipelineError.invalid("Include a title, concept, 3–6 hex colours and at least one scene design.")
+        }
+        for group in [proposal.cast, proposal.scenes] {
+            let names = group.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            guard Set(names).count == names.count, !names.contains(""),
+                  group.allSatisfy({ !$0.look.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                throw PipelineError.invalid("Give each design a distinct name and a visual description.")
+            }
+        }
+        title = proposal.title
+        concept = proposal.concept
+        palette = proposal.palette
+        cast = proposal.cast.map { item in
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cast.first { $0.name == name && $0.look == item.look } ?? Character(name: name, look: item.look)
+        }
+        sceneDesigns = proposal.scenes.map { item in
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return sceneDesigns?.first { $0.name == name && $0.look == item.look } ?? SceneDesign(name: name, look: item.look)
+        }
+        designsConfirmed = false
+    }
+
     static let maxLayers = 90
     /// Effects that tint or frame the picture without moving.
     static let grades = ["wash", "vignette", "letterbox", "film"]
@@ -189,10 +241,18 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     /// Applies an edit, derives shot ends from the next start, and rejects plans the motion kit cannot stage.
     func applying(_ edit: Edit, replacingShots: Bool, duration: Double) throws -> VideoStoryboard {
         var next = self
+        if designsConfirmed == true, shots.isEmpty,
+           edit.palette.map({ $0 != palette }) == true || edit.concept.map({ $0 != concept }) == true || edit.title.map({ $0 != title }) == true {
+            throw PipelineError.invalid("Keep the confirmed title, concept and palette from read_storyboard when planning the first shots.")
+        }
         if let value = edit.title { next.title = value }
         if let value = edit.concept { next.concept = value }
         if let value = edit.palette { next.palette = value }
         if let value = edit.cast {
+            if designsConfirmed == true,
+               (value.count != cast.count || !zip(value, cast).allSatisfy({ $0.name == $1.name && $0.look == $1.look })) {
+                throw PipelineError.invalid("Use the confirmed cast from read_storyboard. Omit cast to keep it.")
+            }
             next.cast = value.map { item in
                 var character = cast.first { $0.name == item.name } ?? Character(name: item.name, look: item.look)
                 character.look = item.look
@@ -220,6 +280,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
                 shot.picture = value
             }
             if let value = item.cast { shot.cast = value }
+            if let value = item.setting { shot.setting = value }
             if let value = item.camera, !preserveImageStaging { shot.camera = value }
             if let value = item.transition { shot.transition = value }
             if let value = item.effects, !preserveImageStaging { shot.effects = value }
@@ -269,6 +330,9 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             for effect in shot.effects { check(effect, VideoKit.effects, "effect", shot.id) }
             if shot.effects.count > 4 { result.append("\(shot.id): use at most 4 effects.") }
             for name in shot.cast where !names.contains(name) { result.append("\(shot.id): \"\(name)\" is not in the cast.") }
+            if designsConfirmed == true, sceneDesigns?.contains(where: { $0.name == shot.setting }) != true {
+                result.append("\(shot.id): choose a setting by its confirmed scene design name.")
+            }
             if shot.medium == .video {
                 if shot.picture.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result.append("\(shot.id): describe the still frame for this scene.") }
                 continue
@@ -306,18 +370,17 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
 
     /// Compact form for the agent.
     var report: String {
-        guard !shots.isEmpty else { return "Look: \(look.label). The storyboard is empty. Planning mode: \(planningMode.label)." }
         struct Out: Encodable {
-            struct Shot: Encodable { var id: String, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
-            var title: String, concept: String, palette: [String], cast: [[String: String]], shots: [Shot]
+            struct Shot: Encodable { var id: String, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], setting: String?, camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
+            var title: String, concept: String, palette: [String], cast: [[String: String]], scenes: [[String: String]]?, shots: [Shot]
         }
-        let out = Out(title: title, concept: concept, palette: palette, cast: cast.map { ["name": $0.name, "look": $0.look] }, shots: shots.map {
-            .init(id: $0.id, medium: $0.medium, mediumLocked: $0.mediumLocked, movement: $0.movement, start: $0.start, end: $0.end, title: $0.title, action: $0.action, picture: $0.picture, cast: $0.cast, camera: $0.camera,
+        let out = Out(title: title, concept: concept, palette: palette, cast: cast.map { ["name": $0.name, "look": $0.look] }, scenes: sceneDesigns?.map { ["name": $0.name, "look": $0.look] }, shots: shots.map {
+            .init(id: $0.id, medium: $0.medium, mediumLocked: $0.mediumLocked, movement: $0.movement, start: $0.start, end: $0.end, title: $0.title, action: $0.action, picture: $0.picture, cast: $0.cast, setting: $0.setting, camera: $0.camera,
                   transition: $0.transition, effects: $0.effects, energy: $0.energy, lyrics: $0.lyrics, layers: $0.layers)
         })
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let json = (try? encoder.encode(out)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        return "Look: \(look.label) · \(planningMode.label)\n\(json)"
+        return "Look: \(look.label) · \(planningMode.label) · \(needsDesignReview ? "Awaiting design confirmation" : "Shot planning")\n\(json)"
     }
 
     // MARK: Pictures
@@ -334,12 +397,19 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     func portraitPrompt(_ character: Character) -> String {
         "\(treatment)\nCharacter reference: one full-body view and one face close-up of the same person, side by side on a plain neutral background.\n\(character.name): \(character.look)\n\(Self.noText)"
     }
+    func sceneDesignPrompt(_ scene: SceneDesign) -> String {
+        "\(treatment)\nEnvironment reference, wide establishing view of the empty set.\n\(scene.name): \(scene.look)\n\(Self.noText)"
+    }
+    private func settingDescription(_ shot: Shot) -> String {
+        guard let scene = sceneDesigns?.first(where: { $0.name == shot.setting }) else { return "" }
+        return "Setting — \(scene.name): \(scene.look)\n"
+    }
     func framePrompt(_ shot: Shot) -> String {
         let people = people(shot)
         return """
         \(treatment)
         One finished 16:9 music video frame.
-        \(shot.picture)
+        \(settingDescription(shot))\(shot.picture)
         \(people.isEmpty ? "" : "Characters, matching the reference image exactly when one is attached:\n\(people)\n")Keep the \(shot.lyrics == "center" ? "centre" : "\(shot.lyrics) part") of the frame calm and uncluttered.
         \(Self.noText)
         """
@@ -351,7 +421,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             return """
             \(treatment)
             The empty environment of this music video shot, 16:9. These are painted separately and must be completely absent, with the space behind them filled in naturally: every person; \(shot.layers.filter { $0.role != "background" }.map { String($0.prompt.prefix(90)) }.joined(separator: "; ")). When a reference frame is attached, match its place, camera angle, light and colour.
-            \(layer.prompt)
+            \(settingDescription(shot))\(layer.prompt)
             \(Self.noText)
             """
         default:
@@ -369,6 +439,11 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         shot.movement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? shot.action : shot.movement
     }
 
+    func clipGenerationPrompt(_ shot: Shot) -> String {
+        guard designsConfirmed == true else { return clipPrompt(shot) }
+        return [settingDescription(shot), people(shot), clipPrompt(shot)].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
     /// Every scene of an illustrated video has a picture. A video scene's clip starts from it.
     var drawsFrames: Bool { look.style.usesArtwork }
     func hasCurrentFrame(_ shot: Shot) -> Bool { shot.frame != nil && shot.frameKey == frameKey(shot) }
@@ -382,7 +457,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     /// Used when committing a media response, so an edit during generation cannot replace newer work.
     func mediaRevision(_ shot: Shot, _ kind: StoryboardMedium? = nil) -> String {
         let medium = kind ?? shot.medium
-        let prompt = medium == .image ? framePrompt(shot) : clipPrompt(shot)
+        let prompt = medium == .image ? framePrompt(shot) : clipGenerationPrompt(shot)
         var fields = [medium.rawValue, String(shot.start), String(shot.end), "16:9", look.rawValue, prompt]
         if medium == .image, let imageModel { fields += [imageModel.provider.rawValue, imageModel.model?.id ?? ""] }
         return Self.hash((try? JSONEncoder().encode(fields)) ?? Data())
@@ -395,6 +470,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     }
 
     func portraitKey(_ character: Character) -> String { imageKey(portraitPrompt(character)) }
+    func sceneDesignKey(_ scene: SceneDesign) -> String { imageKey(sceneDesignPrompt(scene)) }
     func frameKey(_ shot: Shot) -> String { imageKey(framePrompt(shot)) }
     static func hash(_ text: String) -> String { hash(Data(text.utf8)) }
     static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
