@@ -423,15 +423,19 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         return result
     }
 
+    /// The 1-based number the app shows for a shot, which the user and director both use to refer to it.
+    func sceneNumber(of id: String) -> Int? { shots.firstIndex { $0.id == id }.map { $0 + 1 } }
+
     /// Compact form for the agent.
     var report: String {
         struct Out: Encodable {
-            struct Shot: Encodable { var id: String, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], setting: String?, camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
+            struct Shot: Encodable { var id: String, scene: Int, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], setting: String?, camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
             var title: String, concept: String, palette: [String], cast: [[String: String]], scenes: [[String: String]]?, shots: [Shot]
         }
-        let out = Out(title: title, concept: concept, palette: palette, cast: cast.map { ["name": $0.name, "look": $0.look] }, scenes: sceneDesigns?.map { ["name": $0.name, "look": $0.look] }, shots: shots.map {
-            .init(id: $0.id, medium: $0.medium, mediumLocked: $0.mediumLocked, movement: $0.movement, start: $0.start, end: $0.end, title: $0.title, action: $0.action, picture: $0.picture, cast: $0.cast, setting: $0.setting, camera: $0.camera,
-                  transition: $0.transition, effects: $0.effects, energy: $0.energy, lyrics: $0.lyrics, layers: $0.layers)
+        let out = Out(title: title, concept: concept, palette: palette, cast: cast.map { ["name": $0.name, "look": $0.look] }, scenes: sceneDesigns?.map { ["name": $0.name, "look": $0.look] }, shots: shots.enumerated().map { number, shot in
+            .init(id: shot.id, scene: number + 1, medium: shot.medium, mediumLocked: shot.mediumLocked, movement: shot.movement, start: shot.start, end: shot.end, title: shot.title, action: shot.action,
+                  picture: shot.picture, cast: shot.cast, setting: shot.setting, camera: shot.camera,
+                  transition: shot.transition, effects: shot.effects, energy: shot.energy, lyrics: shot.lyrics, layers: shot.layers)
         })
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let json = (try? encoder.encode(out)).map { String(decoding: $0, as: UTF8.self) } ?? ""
