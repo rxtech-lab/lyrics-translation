@@ -88,7 +88,10 @@ struct StoryboardView: View {
         }
         .sheet(isPresented: $studio.reviewingFootage) { FootageReviewSheet(studio: studio) }
         .alert("Media generation needs attention", isPresented: $showingFailure) {
-            Button("Generate Again") { studio.retryPictures() }
+            if !studio.failedClipIDs.isEmpty { regenerateFailedClipsButton }
+            if studio.failedClipIDs.count < studio.failures.count {
+                Button("Generate Again") { studio.drawPictures() }
+            }
             if needsCatalog { OpenFlowcySettingsButton() }
             if !usesFlowcyImages && !studio.board.shots.isEmpty && studio.board.look.style.usesArtwork {
                 Button("Artwork Settings…") { configuringArtwork = true }
@@ -227,11 +230,15 @@ struct StoryboardView: View {
         } else if !studio.failures.isEmpty {
             pill {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Button("\(studio.failures.count) generation issues") { showingFailure = true }
+                let count = studio.failures.count
+                Button("\(count) generation \(count == 1 ? "issue" : "issues")") { showingFailure = true }
+                if !studio.failedClipIDs.isEmpty {
+                    regenerateFailedClipsButton
+                }
             }
         } else if studio.waitingPictures, !studio.isPlanning {
             pill {
-                Button("Generate", systemImage: "wand.and.stars") { studio.retryPictures() }
+                Button("Generate", systemImage: "wand.and.stars") { studio.drawPictures() }
                     .disabled(!studio.board.problems.isEmpty)
             }
         } else if !studio.board.markedShots.isEmpty, !studio.isPlanning {
@@ -240,6 +247,14 @@ struct StoryboardView: View {
                 Button("\(count) \(count == 1 ? "shot" : "shots") marked", systemImage: "film.stack") { studio.reviewingFootage = true }
             }
         }
+    }
+
+    private var regenerateFailedClipsButton: some View {
+        Button(studio.failedClipIDs.count == 1 ? "Regenerate Failed Clip" : "Regenerate Failed Clips") {
+            studio.regenerateFailedClips()
+        }
+        .disabled(studio.isDrawing || studio.isPlanning)
+        .help("Retries the failed video scenes one at a time.")
     }
 
     private func pill(@ViewBuilder _ content: () -> some View) -> some View {
@@ -511,6 +526,12 @@ private struct SceneMediaFeedback: View {
     var body: some View {
         if let failure = studio.failures[shot.id] {
             Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            if shot.medium == .video, !allowsSplit {
+                Button("Regenerate Clip", systemImage: "arrow.clockwise") {
+                    studio.regenerateFailedClips(only: shot.id)
+                }
+                .disabled(studio.isDrawing || studio.isPlanning)
+            }
         }
         if (shot.medium == .video || usesFlowcyImages), !studio.isCurrent(shot) {
             if let problem = selectionProblem {
@@ -556,8 +577,9 @@ private struct SceneMediaFeedback: View {
         return nil
     }
     private var durationProblem: String? {
+        guard let model = FlowcyClient.shared.cachedModel(.video) else { return nil }
         do {
-            _ = try FlowcyVideoOptions.duration(modelID: modelID, sceneLength: shot.end - shot.start)
+            _ = try FlowcyVideoOptions.duration(modelID: model.id, provider: model.provider, sceneLength: shot.end - shot.start)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -708,7 +730,11 @@ private struct ShotSheet: View {
                 }
                 if let index, studio.board.shots[index].medium == .video || studio.board.look.style.usesArtwork {
                     ToolbarItem(placement: .primaryAction) {
-                        Button("Generate Scene", systemImage: "wand.and.stars") { studio.redraw(id) }
+                        let failedClip = studio.board.shots[index].medium == .video && studio.failures[id] != nil
+                        Button(failedClip ? "Regenerate Clip" : "Generate Scene", systemImage: failedClip ? "arrow.clockwise" : "wand.and.stars") {
+                            if failedClip { studio.regenerateFailedClips(only: id) }
+                            else { studio.redraw(id) }
+                        }
                             .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning)
                             .help(studio.board.shots[index].medium == .video && studio.board.drawsFrames ? "Generates the clip from the storyboard picture, and draws the picture first when it is missing." : "")
                     }

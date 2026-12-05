@@ -40,7 +40,7 @@ enum FlowcyCapability: String, CaseIterable {
         switch self {
         case .translation: ["chat", "work"].contains(model.capability)
         case .image: model.capability == "image"
-        case .video: model.capability == "video" && model.provider == "google"
+        case .video: model.capability == "video" && ["google", "gateway"].contains(model.provider)
         }
     }
 }

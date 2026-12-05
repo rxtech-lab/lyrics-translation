@@ -184,7 +184,7 @@ extension Song {
                               progress: (String) -> Void) async throws -> (String, Data) {
         let account = try await FlowcyClient.shared.accountID()
         let model = try await FlowcyClient.shared.selectedModel(.video)
-        let next = try FlowcyMediaRequest.video(board: board, shot: shot, model: model.id, account: account, startsFromFrame: shot.frame != nil)
+        let next = try FlowcyMediaRequest.video(board: board, shot: shot, model: model.id, provider: model.provider, account: account, startsFromFrame: shot.frame != nil)
         let journal = FlowcyMediaJournal(boardID: video.id, root: VideoArtist.cacheDirectory.appending(path: "FlowcyRenderArtwork/PreviewClips"))
         let request: FlowcyMediaRequest
         if let saved = try journal.records().first(where: {

@@ -2,13 +2,18 @@ import AVFoundation
 import Foundation
 
 enum FlowcyVideoOptions {
+    static func usesGoogleOptions(modelID: String, provider: String) -> Bool {
+        provider == "google" || (provider == "gateway" && modelID.hasPrefix("google/veo-"))
+    }
+
     /// The app requests 720p clips, from a first frame when the scene has a picture. Neither limits the duration further.
-    static func duration(modelID: String, sceneLength: Double, aspectRatio: String = "16:9") throws -> Int {
+    static func duration(modelID: String, provider: String, sceneLength: Double, aspectRatio: String = "16:9") throws -> Int {
         guard ["16:9", "9:16"].contains(aspectRatio) else {
             throw ArtworkError("Use a landscape or portrait frame, or switch this scene to Image.")
         }
         let durations: [Int]
         switch modelID.lowercased() {
+        case _ where !usesGoogleOptions(modelID: modelID, provider: provider): durations = Array(3...15)
         case "gemini-omni-1.2-flash": durations = Array(3...15)
         case "gemini-omni-1.1-flash": durations = Array(3...10)
         case let id where id.contains("veo-2"): durations = [5, 6, 8]
@@ -70,15 +75,17 @@ struct FlowcyMediaRequest: Codable, Sendable {
     }
 
     /// `startsFromFrame` animates the shot's storyboard picture instead of inventing one from the text.
-    static func video(board: VideoStoryboard, shot: VideoStoryboard.Shot, model: String, account: String, startsFromFrame: Bool = false) throws -> Self {
+    static func video(board: VideoStoryboard, shot: VideoStoryboard.Shot, model: String, provider: String, account: String, startsFromFrame: Bool = false) throws -> Self {
         let length = shot.end - shot.start
-        let duration = try FlowcyVideoOptions.duration(modelID: model, sceneLength: length)
+        let duration = try FlowcyVideoOptions.duration(modelID: model, provider: provider, sceneLength: length)
         let frame = startsFromFrame ? try shot.frame.map(ArtworkPNG.firstFrame) : nil
-        // Veo 3 text-to-video accepts allow_all; Veo 2 and clips that start from a picture support the adult setting.
-        let people = frame == nil && model.lowercased().contains("veo-3") ? "allow_all" : "allow_adult"
         let prompt = board.clipGenerationPrompt(shot) + (frame == nil ? "" : "\nBegin exactly with the provided image. Keep its characters, setting, light, colours and visual style.")
-        let body = try JSONSerialization.data(withJSONObject: ["model": model, "prompt": prompt, "aspect_ratio": "16:9",
-            "resolution": "720p", "duration_seconds": duration, "person_generation": people, "number_of_videos": 1], options: .sortedKeys)
+        var options: [String: Any] = ["model": model, "prompt": prompt, "aspect_ratio": "16:9",
+            "resolution": "720p", "duration_seconds": duration, "number_of_videos": 1]
+        if FlowcyVideoOptions.usesGoogleOptions(modelID: model, provider: provider) {
+            options["person_generation"] = frame == nil && model.lowercased().contains("veo-3") ? "allow_all" : "allow_adult"
+        }
+        let body = try JSONSerialization.data(withJSONObject: options, options: .sortedKeys)
         return Self(boardID: board.id, account: account, kind: .video, scenes: [.init(id: shot.id, revision: board.mediaRevision(shot, .video))],
                     body: body, sheet: false, minimumDuration: length, frame: frame, frameTakeID: frame == nil ? nil : shot.frameTakeID)
     }
@@ -148,9 +155,9 @@ struct FlowcyMediaJournal: Sendable {
     struct Upload: Decodable { let upload_url: URL; let object_key: String; let headers: [String: String] }
 
     /// Sends a picture straight to storage. Only the request for the address carries the account's token.
-    @MainActor private func store(_ picture: Data, account: String) async throws -> String {
+    @MainActor private func store(_ picture: Data, account: String, client: FlowcyClient) async throws -> String {
         let options = try JSONSerialization.data(withJSONObject: ["filename": "first-frame.jpg", "content_type": "image/jpeg", "size_bytes": picture.count])
-        let response = try await FlowcyClient.shared.data(path: "/api/v1/uploads", body: options, accountID: account)
+        let response = try await client.data(path: "/api/v1/uploads", body: options, accountID: account)
         let target = try JSONDecoder().decode(Upload.self, from: response)
         guard target.upload_url.scheme == "https" else { throw ArtworkError("Flowcy returned an invalid upload address. Resume this request.") }
         var request = URLRequest(url: target.upload_url)
@@ -178,10 +185,9 @@ struct FlowcyMediaJournal: Sendable {
         let images: [Picture]
     }
 
-    @MainActor func run(_ original: FlowcyMediaRequest, onPercent: (Int) -> Void = { _ in }, progress: (String) -> Void) async throws -> [Data] {
+    @MainActor func run(_ original: FlowcyMediaRequest, client: FlowcyClient = .shared, onPercent: (Int) -> Void = { _ in }, progress: (String) -> Void) async throws -> [Data] {
         var item = original
         let file = result(item)
-        let client = FlowcyClient.shared
         guard try await client.accountID() == item.account else {
             throw ArtworkError("Reconnect the Flowcy account that started this request in Settings.")
         }
@@ -199,7 +205,7 @@ struct FlowcyMediaJournal: Sendable {
                     if item.jobID == nil {
                         if let frame = item.frame, item.uploadedFrame == nil {
                             progress("Uploading picture…")
-                            item.uploadedFrame = try await store(frame, account: item.account)
+                            item.uploadedFrame = try await store(frame, account: item.account, client: client)
                             try save(item)
                         }
                         progress("Submitting clip…")

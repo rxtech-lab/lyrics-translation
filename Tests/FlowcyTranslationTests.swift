@@ -25,8 +25,14 @@ private final class FlowcyFixture: URLProtocol, @unchecked Sendable {
             body = """
             {"models":[{"id":"text","provider":"gateway","displayName":"Text","capability":"work"},
                        {"id":"image","provider":"google","displayName":"Art","capability":"image"},
-                       {"id":"video","provider":"google","displayName":"Clips","capability":"video"}]}
+                       {"id":"video","provider":"google","displayName":"Clips","capability":"video"},
+                       {"id":"bytedance/seedance-2.5-flash","provider":"gateway","displayName":"Seedance 2.5 Flash","capability":"video"}]}
             """
+        case "/api/v1/ai/videos":
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")!
+            body = #"{"job_id":"\#(key)","poll_url":"/api/v1/jobs/\#(key)"}"#
+        case let path where path.hasPrefix("/api/v1/jobs/"):
+            body = #"{"id":"\#(url.lastPathComponent)","status":"failed","error":{"message":"Video generation failed."}}"#
         case "/api/v1/agent/chat":
             precondition(request.httpMethod == "POST")
             precondition(request.value(forHTTPHeaderField: "Accept") == "application/x-ndjson")
@@ -92,6 +98,63 @@ private final class FlowcyFixture: URLProtocol, @unchecked Sendable {
 }
 
 final class FlowcyTranslationTests: XCTestCase {
+    @MainActor func testRegeneratingFailedClipsAfterReopeningStoryboard() async throws {
+        let storage = InMemoryTokenStorage()
+        try storage.saveAccessToken("fixture")
+        try storage.saveExpiresAt(.distantFuture)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FlowcyFixture.self]
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("video", forKey: FlowcyCapability.video.key)
+        let client = FlowcyClient(session: URLSession(configuration: config), storage: storage, defaults: defaults)
+
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        board.title = "Concert"
+        board.concept = "A curtain rises"
+        board.palette = ["#000000", "#777777", "#FFFFFF"]
+        for (index, id) in ["first", "second", "finished", "unrequested"].enumerated() {
+            let start = Double(index * 4)
+            board.shots.append(.init(id: id, start: start, end: start + 4, title: id, action: "Pan", picture: "Stage", userMedium: .video))
+        }
+        let savedClip = Data([1, 2, 3])
+        board.receive(savedClip, medium: .video, at: 2, requestID: UUID())
+        let journal = FlowcyMediaJournal(boardID: board.id)
+        defer { try? FileManager.default.removeItem(at: journal.directory) }
+        for shot in board.shots.prefix(2) {
+            var record = try FlowcyMediaRequest.video(board: board, shot: shot, model: "video", provider: "google", account: "account-a")
+            record.failure = "Video generation failed."
+            try journal.save(record)
+        }
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: .constant(song), title: board.title, lines: [], duration: 16, flowcy: client)
+        studio.resumeMedia()
+        await studio.waitForMedia()
+        XCTAssertEqual(studio.failedClipIDs, ["first", "second"])
+        XCTAssertEqual(try journal.records().count, 2)
+
+        studio.regenerateFailedClips(only: "first")
+        studio.regenerateFailedClips(only: "first") // A second click during submission.
+        await studio.waitForMedia()
+        let firstRetry = try XCTUnwrap(journal.records().first)
+        XCTAssertEqual(firstRetry.scenes.first?.id, "first")
+        XCTAssertEqual(firstRetry.jobID, firstRetry.id.uuidString)
+        XCTAssertNotNil(firstRetry.failure)
+        XCTAssertEqual(try journal.records().count, 3)
+
+        studio.regenerateFailedClips()
+        await studio.waitForMedia()
+        let records = try journal.records()
+        XCTAssertEqual(records.count, 5)
+        XCTAssertEqual(Set(records.prefix(2).compactMap { $0.scenes.first?.id }), ["first", "second"])
+        XCTAssertEqual(Set(records.compactMap(\.jobID)).count, 3)
+        XCTAssertEqual(studio.failedClipIDs, ["first", "second"])
+        XCTAssertEqual(studio.board.shots[2].clip, savedClip)
+        XCTAssertNil(studio.board.shots[3].clip)
+    }
+
     @MainActor func testTextOnlyFlowcyContractAndRecovery() async throws {
         #if DEBUG
         XCTAssertEqual(FlowcyClient.server.absoluteString, "http://localhost:3000")
@@ -106,9 +169,18 @@ final class FlowcyTranslationTests: XCTestCase {
         let client = FlowcyClient(session: URLSession(configuration: config), storage: storage)
         try await client.refreshCatalog()
         precondition(client.accountName == "Test Singer (a@example.test)")
-        for (capability, ids): (FlowcyCapability, [String]) in [(.translation, ["text"]), (.image, ["image"]), (.video, ["video"])] {
+        for (capability, ids): (FlowcyCapability, [String]) in [(.translation, ["text"]), (.image, ["image"]), (.video, ["video", "bytedance/seedance-2.5-flash"])] {
             precondition(client.models(for: capability).map(\.id) == ids)
         }
+        let seedance = try await client.selectedModel(.video, id: "bytedance/seedance-2.5-flash")
+        XCTAssertEqual(seedance.name, "Seedance 2.5 Flash")
+        let board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        let shot = VideoStoryboard.Shot(id: "verse", start: 0, end: 9.5, action: "Pan across the stage.")
+        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: seedance.id, provider: seedance.provider, account: "account-a")
+        let options = try XCTUnwrap(JSONSerialization.jsonObject(with: request.submission()) as? [String: Any])
+        XCTAssertEqual(options["model"] as? String, seedance.id)
+        XCTAssertEqual(options["duration_seconds"] as? Int, 10)
+        XCTAssertNil(options["person_generation"])
         do {
             _ = try await client.selectedModel(.translation, id: "removed")
             preconditionFailure("Accepted a removed model")

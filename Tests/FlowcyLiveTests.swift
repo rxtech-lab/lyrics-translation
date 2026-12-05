@@ -41,11 +41,11 @@ extension FlowcyLiveTests {
             let choices = rows.filter { $0.capability == kind }.compactMap { row -> (String, Double)? in
                 guard let price = row.mediaPrice else { return nil }
                 let video = kind == "video"
-                guard !video || row.provider == "google" else { return nil }
+                guard !video || ["google", "gateway"].contains(row.provider) else { return nil }
                 let tier = video ? "720p" : row.provider == "google" ? "1k" : "medium"
                 let unit = price.variants.map { $0[tier] } ?? price.usd
                 guard let unit, unit > 0 else { return nil }
-                let units = video ? (try? FlowcyVideoOptions.duration(modelID: row.id, sceneLength: 2)) ?? 4 : 1
+                let units = video ? (try? FlowcyVideoOptions.duration(modelID: row.id, provider: row.provider, sceneLength: 2)) ?? 4 : 1
                 return (row.id, unit * Double(units))
             }
             return try XCTUnwrap(choices.sorted { ($0.1, $0.0) < ($1.1, $1.0) }.first?.0, "No priced compatible \(kind) model")
@@ -135,8 +135,12 @@ extension FlowcyLiveTests {
                 if let failure = stored.failure { throw FlowcyError(failure) }
                 request = stored
             } else {
-                request = isClip ? try .video(board: board, shot: shot, model: models.video, account: account)
-                                 : try .image(board: board, shots: [shot], model: models.image, account: account, sheet: false)
+                if isClip {
+                    let model = try await shared.selectedModel(.video, id: models.video)
+                    request = try .video(board: board, shot: shot, model: model.id, provider: model.provider, account: account)
+                } else {
+                    request = try .image(board: board, shots: [shot], model: models.image, account: account, sheet: false)
+                }
                 try journal.save(request)
             }
             let acceptance = root.appending(path: "first-acceptance.json")

@@ -309,7 +309,7 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertEqual(board.clipPrompt(board.shots[0]), "She limps home.")
         XCTAssertFalse(board.problems.contains { $0.contains("movement") })
 
-        let request = try FlowcyMediaRequest.video(board: board, shot: board.shots[0], model: "veo-3.1", account: "test", startsFromFrame: true)
+        let request = try FlowcyMediaRequest.video(board: board, shot: board.shots[0], model: "veo-3.1", provider: "google", account: "test", startsFromFrame: true)
         let frame = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(request.frame)))
         XCTAssertEqual(Double(frame.pixelsWide) / Double(frame.pixelsHigh), 16.0 / 9.0, accuracy: 0.02)
         XCTAssertEqual(request.frameTakeID, board.shots[0].frameTakeID)

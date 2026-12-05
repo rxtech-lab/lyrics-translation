@@ -289,7 +289,7 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(detail.prompt.contains("Expression and detail sheet"))
         XCTAssertEqual(detail.reference, board.cast[0].portrait)
         XCTAssertNotEqual(detail.key, turnaround.key)
-        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: "veo-3", account: "fixture")
+        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: "veo-3", provider: "google", account: "fixture")
         XCTAssertNil(request.frame)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         let prompt = try XCTUnwrap(json["prompt"] as? String)

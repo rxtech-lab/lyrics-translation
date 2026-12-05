@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 
 enum FlowcyCapability { case image, video }
-struct FlowcyModel { let id: String }
+struct FlowcyModel { let id: String; let provider = "google" }
 struct FlowcyError: LocalizedError {
     let status: Int?
     let errorDescription: String?
