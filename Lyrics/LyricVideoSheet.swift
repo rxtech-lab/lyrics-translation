@@ -20,7 +20,7 @@ private enum VideoPage: Hashable { case storyboard, preview, versions(UUID) }
 struct LyricVideoView: DocumentWorkspaceContent {
     static let windowName = "Lyric Video"
 
-    @Binding var song: Song
+    @WorkspaceDocumentBinding var song: Song
     var title: String
     @Binding var recoveringBoards: [UUID: StoryboardStudio]
     let onBusyChange: (Bool) -> Void
@@ -32,6 +32,9 @@ struct LyricVideoView: DocumentWorkspaceContent {
     private var track: KaraokeTrack { lyricMode == .original ? .original : .translation }
     @State private var direction = ""
     @State private var planningMode = StoryboardPlanningMode.imagesOnly
+    /// Characters imported from earlier videos to seed the next storyboard.
+    @State private var importedCast: [VideoStoryboard.Character] = []
+    @State private var importingCharacters = false
     @State private var imageWorkers = StoryboardImageGeneration().parallelWorkers
     @State private var shotsPerImage = StoryboardImageGeneration().shotsPerImage
     @AppStorage("lyricVideoKind") private var kind = VideoKind.initial
@@ -405,6 +408,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                             TextField("Story", text: $direction, prompt: Text("Two friends, one last summer train…"), axis: .vertical)
                                 .labelsHidden().lineLimit(3...6)
                         }
+                        charactersSection
                         Section {
                             LabeledContent("Director") {
                                 Button(director.wrappedValue.model.isEmpty ? director.wrappedValue.clientDisplayName : "\(director.wrappedValue.clientDisplayName) · \(director.wrappedValue.model)") { configuringDirector = true }
@@ -460,6 +464,61 @@ struct LyricVideoView: DocumentWorkspaceContent {
             if next == .karaoke, lyricMode == .none { lyricMode = .original }
         }
         .sensoryFeedback(.selection, trigger: kind)
+    }
+
+    private var charactersSection: some View {
+        Section {
+            ForEach(importedCast) { person in
+                HStack(spacing: 12) {
+                    Group {
+                        if let data = person.portrait, let image = NSImage(data: data) {
+                            Image(nsImage: image).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "person.crop.square").font(.title2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(person.name).font(.headline)
+                        Text(person.look).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        if let note = importNote(person) {
+                            Label(note, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Button("Remove \(person.name)", systemImage: "minus.circle") {
+                        importedCast.removeAll { $0.name == person.name }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+            }
+            Button("Import Characters…", systemImage: "square.and.arrow.down") { importingCharacters = true }
+                .fileImporter(isPresented: $importingCharacters, allowedContentTypes: [.json], allowsMultipleSelection: true,
+                              onCompletion: importCharacters)
+        } header: {
+            Text("Characters")
+        } footer: {
+            Text("Reuse characters exported from another video. The director keeps their names and descriptions, and their sheets guide every picture so they look the same.")
+        }
+    }
+
+    /// Sheets drawn in another style are not reused; the character is redrawn from its description.
+    private func importNote(_ person: VideoStoryboard.Character) -> String? {
+        guard let imported = person.imported, person.portrait != nil, look.style != .auto,
+              imported.style != VideoStyle.auto.rawValue, imported.style != look.style.rawValue else { return nil }
+        let drawn = VideoStyle(rawValue: imported.style)?.label ?? imported.style
+        return "Drawn in \(drawn). With the \(look.style.label) style, the sheets are redrawn from the description."
+    }
+
+    private func importCharacters(_ result: Result<[URL], Error>) {
+        do {
+            for url in try result.get() {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let file = try CharacterDesignFile(data: Data(contentsOf: url))
+                importedCast = CharacterDesignFile.merge(file.cast, into: importedCast)
+            }
+        } catch { self.error = error.localizedDescription }
     }
 
     private var lookCover: some View {
@@ -653,6 +712,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
         var board = VideoStoryboard(track: lyricMode.rawValue, look: look, direction: direction)
         board.imageModel = storyboardImageModel
         board.planningMode = planningMode
+        board.cast = importedCast
         board.imageGeneration = StoryboardImageGeneration(parallelWorkers: imageWorkers, shotsPerImage: shotsPerImage)
         creating = false
         open(board)
@@ -1764,15 +1824,38 @@ struct DirectorSheet: View {
     }
 }
 
+/// A single confirmation for the Delete button and its matching context menu action.
+struct VideoDeletion: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let perform: () -> Void
+
+    var alert: Alert {
+        Alert(title: Text(title), message: Text(message),
+              primaryButton: .destructive(Text("Delete"), action: perform), secondaryButton: .cancel())
+    }
+}
+
+struct VideoDeleteButton: View {
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(label, systemImage: "trash", role: .destructive, action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .help(label)
+    }
+}
+
 /// Storyboards and videos already made for this song.
 private struct VideoLibraryView: View {
     @Binding var song: Song
     let canOpen: Bool
     let openVideo: (LyricVideoScript) -> Void
     let openStoryboard: (VideoStoryboard) -> Void
-    /// All versions of the video being deleted.
-    @State private var deletingVideo: [LyricVideoScript]?
-    @State private var deletingStoryboard: VideoStoryboard?
+    @State private var deletion: VideoDeletion?
 
     private let columns = [GridItem(.adaptive(minimum: 220, maximum: 320), spacing: 16, alignment: .top)]
 
@@ -1786,7 +1869,12 @@ private struct VideoLibraryView: View {
                         ForEach(families, id: \.[0].familyID) { versions in
                             let video = versions[0]
                             tile(video.style, video.created, icon: "play.fill", cover: cover(video), key: video.id.uuidString,
-                                 family: video.familyID, versions: versions.count) { openVideo(video) } delete: { deletingVideo = versions }
+                                 family: video.familyID, versions: versions.count) { openVideo(video) } delete: {
+                                let family = video.familyID
+                                deletion = VideoDeletion(title: "Delete this video?", message: versions.count == 1 ? video.style : "\(video.style)\nAll \(versions.count) versions will be deleted.") {
+                                    song.videoHistory.removeAll { $0.familyID == family }
+                                }
+                            }
                         }
                     }
                 }
@@ -1795,7 +1883,13 @@ private struct VideoLibraryView: View {
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
                         ForEach(song.storyboards) { board in
                             tile("\(board.title) · \(board.look.label)", board.created, icon: "rectangle.on.rectangle.angled", cover: board.thumbnail, key: board.id.uuidString,
-                                 family: board.id, versions: board.pastVersions.count + 1) { openStoryboard(board) } delete: { deletingStoryboard = board }
+                                 family: board.id, versions: board.pastVersions.count + 1) { openStoryboard(board) } delete: {
+                                let id = board.id
+                                deletion = VideoDeletion(title: "Delete this storyboard?", message: "\(board.title)\nIts versions and raw footage will be deleted.") {
+                                    song.storyboards.removeAll { $0.id == id }
+                                    ConversationStore.delete(id)
+                                }
+                            }
                         }
                     }
                 }
@@ -1805,15 +1899,7 @@ private struct VideoLibraryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay { if song.videoHistory.isEmpty && song.storyboards.isEmpty { ContentUnavailableView("No Videos", systemImage: "film.stack") } }
-        .confirmationDialog("Delete this video?", isPresented: Binding(get: { deletingVideo != nil }, set: { if !$0 { deletingVideo = nil } }), presenting: deletingVideo) { versions in
-            Button("Delete", role: .destructive) {
-                let ids = Set(versions.map(\.id))
-                song.videoHistory.removeAll { ids.contains($0.id) }
-            }
-        } message: { Text($0.count == 1 ? $0[0].style : "\($0[0].style)\nAll \($0.count) versions are deleted.") }
-        .confirmationDialog("Delete this storyboard?", isPresented: Binding(get: { deletingStoryboard != nil }, set: { if !$0 { deletingStoryboard = nil } }), presenting: deletingStoryboard) { item in
-            Button("Delete", role: .destructive) { song.storyboards.removeAll { $0.id == item.id }; ConversationStore.delete(item.id) }
-        } message: { Text($0.pastVersions.isEmpty ? $0.title : "\($0.title)\nAll \($0.pastVersions.count + 1) versions and their raw footage are deleted.") }
+        .alert(item: $deletion) { $0.alert }
     }
 
     private func cover(_ video: LyricVideoScript) -> Data? {
@@ -1826,9 +1912,13 @@ private struct VideoLibraryView: View {
                       open: @escaping () -> Void, delete: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             openButton(title, date, icon: icon, cover: cover, key: key, open: open)
-            if versions > 1 {
-                NavigationLink(value: VideoPage.versions(family)) { Label("\(versions) versions", systemImage: "clock.arrow.circlepath") }
-                    .buttonStyle(.link)
+            HStack {
+                if versions > 1 {
+                    NavigationLink(value: VideoPage.versions(family)) { Label("\(versions) versions", systemImage: "clock.arrow.circlepath") }
+                        .buttonStyle(.link)
+                }
+                Spacer()
+                VideoDeleteButton(label: "Delete \(title)…", action: delete)
             }
         }
         .contextMenu { Button("Delete…", systemImage: "trash", role: .destructive, action: delete) }

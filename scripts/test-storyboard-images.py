@@ -23,6 +23,8 @@ enum ArtworkKeychain {
 }
 @MainActor final class Studio {
     var board: VideoStoryboard
+    let flowcy = FlowcyClient.shared
+    let notifiesOnCompletion = false
     var closed = false, isPlanning = false
     var drawTask: Task<Void, Never>?
     var drawing: Set<String> = []
@@ -225,7 +227,7 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     source = root / "checks.swift"
     source.write_text(harness + drawing + checks)
-    files = ["ImageGeneration.swift", "VideoArtist.swift", "FlowcyMedia.swift", "VideoStoryboard.swift", "StoryboardVersions.swift", "VideoKit.swift", "VideoLook.swift"]
+    files = ["AppNotifications.swift", "ImageGeneration.swift", "VideoArtist.swift", "FlowcyMedia.swift", "VideoStoryboard.swift", "StoryboardVersions.swift", "VideoKit.swift", "VideoLook.swift"]
     subprocess.run(["swiftc", "-swift-version", "6", "-module-cache-path", "/tmp/lyric-storyboard-test-cache",
                     *(str(lyrics / name) for name in files), str(source), str(Path(__file__).with_name("flowcy-media-fixture.swift")), "-o", str(root / "checks")], check=True)
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=12",
@@ -237,10 +239,10 @@ with tempfile.TemporaryDirectory() as folder:
     try:
         env = dict(os.environ, FLOWCY_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}", FLOWCY_FIXTURE_DIR=str(root))
         subprocess.run([str(root / "checks")], check=True, timeout=30, env=env)
-        assert (len(server.sheets), len(server.posts), server.polls, server.downloads) == (1, 2, 4, 1)
+        assert (len(server.sheets), len(server.posts), server.polls, server.downloads) == (1, 2, 4, 3)
         assert len(server.stills[0]) == 1 and len(server.stills[1]) == 1 and len(server.stills[2]) == 2
         # The lost answer is replayed with the picture that was already uploaded.
-        assert len(server.uploads) == 1 and server.uploads[0].startswith(b"\xff\xd8")
+        assert len(server.uploads) == 5 and all(frame.startswith(b"\xff\xd8") for frame in server.uploads)
         assert server.stills[2][0] == server.stills[2][1]
         assert len({server.sheets[0], server.stills[0][0][0], server.stills[2][0][0]}) == 3
     finally:

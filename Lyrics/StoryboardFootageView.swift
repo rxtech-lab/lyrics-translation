@@ -319,8 +319,7 @@ struct VideoVersionsList: View {
     let openVideo: (LyricVideoScript) -> Void
     let restore: (VideoStoryboard) -> Void
     let deleteVersion: (VideoStoryboard) -> Void
-    @State private var deletingVideo: LyricVideoScript?
-    @State private var deletingVersion: VideoStoryboard?
+    @State private var deletion: VideoDeletion?
 
     private var board: VideoStoryboard? { song.storyboards.first { $0.id == familyID } }
     /// Newest first.
@@ -330,56 +329,132 @@ struct VideoVersionsList: View {
         let versions = board.map { [$0] + $0.pastVersions } ?? []
         let known = Set(versions.map(\.versionID))
         let loose = videos.filter { $0.storyboardID == nil || !known.contains($0.storyboardVersionID) }
-        List {
-            ForEach(versions, id: \.version) { version in
-                Section {
-                    NavigationLink {
-                        StoryboardVersionPage(version: version, restore: version.versionID == board?.versionID ? nil : { restore(version) })
-                    } label: { strip(version) }
-                    .contextMenu {
-                        if version.versionID != board?.versionID {
-                            Button("Restore This Version", systemImage: "arrow.uturn.backward") { restore(version) }.disabled(!canOpen)
-                            Button("Delete…", systemImage: "trash", role: .destructive) { deletingVersion = version }
+        ScrollView {
+            if !versions.isEmpty || !loose.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Version History").font(.largeTitle.bold())
+                            .accessibilityAddTraits(.isHeader)
+                        if let title = board?.title ?? videos.first?.style, !title.isEmpty {
+                            Text(title).font(.title3).foregroundStyle(.secondary)
                         }
                     }
-                    ForEach(videos.filter { $0.storyboardVersionID == version.versionID }) { row($0) }
-                } header: {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("Version \(version.version)").font(.title3.bold()).foregroundStyle(.primary)
-                        if version.versionID == board?.versionID { Text("Current").font(.callout.weight(.semibold)).foregroundStyle(.tint) }
-                        if let note = version.versionNote { Text(note).font(.callout).lineLimit(1) }
-                        Spacer()
-                        Text((version.versionDate ?? version.created).formatted(date: .abbreviated, time: .shortened)).font(.callout)
+                    .padding(.bottom, 4)
+
+                    ForEach(versions, id: \.version) { version in
+                        let savedVideos = videos.filter { $0.storyboardID != nil && $0.storyboardVersionID == version.versionID }
+                        let isCurrent = version.versionID == board?.versionID
+                        VStack(spacing: 0) {
+                            storyboardRow(version, isCurrent: isCurrent)
+                            if !savedVideos.isEmpty {
+                                Divider()
+                                videoRows(savedVideos)
+                            }
+                        }
+                        .modifier(VersionGroupStyle())
                     }
-                    .padding(.vertical, 4)
+                    if !loose.isEmpty {
+                        if !versions.isEmpty {
+                            Text("Other Videos").font(.headline).accessibilityAddTraits(.isHeader)
+                                .padding(.top, 4)
+                        }
+                        videoRows(loose)
+                            .modifier(VersionGroupStyle())
+                    }
                 }
-            }
-            if !loose.isEmpty {
-                Section(versions.isEmpty ? "Versions" : "Other Versions") { ForEach(loose) { row($0) } }
+                .padding(28)
+                .frame(maxWidth: 800)
+                .frame(maxWidth: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
         .overlay { if versions.isEmpty && videos.isEmpty { ContentUnavailableView("No Versions", systemImage: "clock.arrow.circlepath") } }
         .navigationTitle("Versions")
-        .navigationSubtitle(board?.title ?? videos.first?.style ?? "")
-        .confirmationDialog("Delete this video version?", isPresented: Binding(get: { deletingVideo != nil }, set: { if !$0 { deletingVideo = nil } }), presenting: deletingVideo) { item in
-            Button("Delete", role: .destructive) { song.videoHistory.removeAll { $0.id == item.id } }
-        } message: { Text(title($0)) }
-        .confirmationDialog("Delete this storyboard version?", isPresented: Binding(get: { deletingVersion != nil }, set: { if !$0 { deletingVersion = nil } }), presenting: deletingVersion) { item in
-            Button("Delete", role: .destructive) { deleteVersion(item) }
-        } message: { Text("Version \($0.version). Its videos and raw footage are kept.") }
+        .alert(item: $deletion) { $0.alert }
     }
 
-    private func strip(_ version: VideoStoryboard) -> some View {
-        HStack(spacing: 8) {
-            ForEach(version.shots.prefix(6)) { shot in
-                VersionShotPicture(board: version, shot: shot).frame(maxWidth: 110).clipShape(RoundedRectangle(cornerRadius: 6))
+    private func storyboardRow(_ version: VideoStoryboard, isCurrent: Bool) -> some View {
+        HStack(spacing: 12) {
+            NavigationLink {
+                StoryboardVersionPage(version: version, restore: isCurrent || !canOpen ? nil : { restore(version) })
+            } label: {
+                HStack(spacing: 14) {
+                    Group {
+                        if let shot = version.shots.first {
+                            VersionShotPicture(board: version, shot: shot)
+                        } else {
+                            ZStack {
+                                Rectangle().fill(.quaternary)
+                                Image(systemName: "rectangle.stack").font(.title2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .frame(width: 80, height: 45)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("Version \(version.version)").font(.title3.weight(.semibold))
+                            if isCurrent {
+                                Text("Current")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        if let note = version.versionNote, !note.isEmpty {
+                            Text(note).lineLimit(2)
+                        }
+                        HStack(spacing: 6) {
+                            Text((version.versionDate ?? version.created).formatted(date: .abbreviated, time: .shortened))
+                            Text("·").accessibilityHidden(true)
+                            Text("^[\(version.shots.count) shot](inflect: true)")
+                        }
+                        .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
             }
-            if version.shots.count > 6 { Text("+\(version.shots.count - 6)").foregroundStyle(.secondary).monospacedDigit() }
-            Spacer(minLength: 0)
+            .buttonStyle(.plain)
+            if !isCurrent {
+                VideoDeleteButton(label: "Delete storyboard version \(version.version)…") { confirmDeletion(of: version) }
+            }
         }
-        .padding(.vertical, 4)
-        .accessibilityLabel("Version \(version.version), \(version.shots.count) shots")
+        .padding(16)
+        .contextMenu {
+            if !isCurrent {
+                Button("Restore This Version", systemImage: "arrow.uturn.backward") { restore(version) }.disabled(!canOpen)
+                Button("Delete…", systemImage: "trash", role: .destructive) { confirmDeletion(of: version) }
+            }
+        }
+    }
+
+    private func confirmDeletion(of version: VideoStoryboard) {
+        deletion = VideoDeletion(title: "Delete this storyboard version?", message: "Version \(version.version). Its videos and raw footage are kept.") {
+            deleteVersion(version)
+        }
+    }
+
+    private func confirmDeletion(of video: LyricVideoScript) {
+        let id = video.id
+        deletion = VideoDeletion(title: "Delete this video version?", message: title(video)) {
+            song.videoHistory.removeAll { $0.id == id }
+        }
+    }
+
+    private func videoRows(_ items: [LyricVideoScript]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(items) { video in
+                if video.id != items.first?.id { Divider().padding(.leading, 58) }
+                row(video)
+            }
+        }
     }
 
     private func title(_ video: LyricVideoScript) -> String {
@@ -389,20 +464,39 @@ struct VideoVersionsList: View {
     }
 
     private func row(_ video: LyricVideoScript) -> some View {
-        Button { openVideo(video) } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(.tint)
-                Text(title(video)).lineLimit(1)
-                Spacer()
-                if video.id == playing { Text("Open").foregroundStyle(.tint) }
-                Text(video.created.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+        HStack {
+            Button { openVideo(video) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "play.fill")
+                        .font(.caption.weight(.bold)).foregroundStyle(.tint)
+                        .frame(width: 30, height: 30)
+                        .background(Color.accentColor.opacity(0.10), in: Circle())
+                        .accessibilityHidden(true)
+                    Text(title(video)).font(.body.weight(.medium)).lineLimit(2)
+                    Spacer()
+                    if video.id == playing { Text("Open").foregroundStyle(.tint) }
+                    Text(video.created.formatted(date: .abbreviated, time: .shortened)).font(.callout).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(!canOpen || video.id == playing)
+            if video.id != playing {
+                VideoDeleteButton(label: "Delete \(title(video))…") { confirmDeletion(of: video) }
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!canOpen || video.id == playing)
-        .contextMenu { if video.id != playing { Button("Delete…", systemImage: "trash", role: .destructive) { deletingVideo = video } } }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .contextMenu { if video.id != playing { Button("Delete…", systemImage: "trash", role: .destructive) { confirmDeletion(of: video) } } }
+    }
+}
+
+private struct VersionGroupStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        content
+            .background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay { shape.strokeBorder(.quaternary, lineWidth: 1).allowsHitTesting(false) }
     }
 }
 

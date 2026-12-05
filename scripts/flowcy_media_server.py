@@ -11,6 +11,7 @@ class MediaServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.folder = folder
         self.posts = []
+        self.failed_clips = {}
         self.polls = 0
         self.sheets = []
         self.stills = {0: [], 1: [], 2: []}
@@ -43,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         if self.path == "/api/v1/uploads":
             assert options["content_type"] == "image/jpeg" and 0 < options["size_bytes"] < 6_000_000
-            self.reply(dict(upload_url="https://storage.example/first-frame", object_key="ai-media/video-inputs/fixture-user/frame",
+            object_key = "ai-media/video-inputs/fixture-user/frame" + (str(len(server.uploads)) if server.uploads else "")
+            self.reply(dict(upload_url="https://storage.example/first-frame", object_key=object_key,
                             headers={"content-type": "image/jpeg"}, expires_at="2099-01-01T00:00:00Z"))
             return
         key = self.headers["Idempotency-Key"]
@@ -70,6 +72,17 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"images": [{"b64_json": base64.b64encode((server.folder / image).read_bytes()).decode()}]})
         elif self.path == "/api/v1/ai/videos":
             prompt = options.pop("prompt")
+            if "[retry-" in prompt:
+                previous = server.failed_clips.setdefault(prompt, (key, options))
+                if key == previous[0]:
+                    assert options == previous[1]
+                    self.reply({"error": "Submission failed"}, 502)
+                else:
+                    assert options["first_frame"] != previous[1]["first_frame"]
+                    expected = "bytedance/seedance-2.5-flash" if "[retry-switch]" in prompt else "veo-3.1"
+                    assert options["model"] == expected
+                    self.reply(dict(job_id=key, poll_url=f"/api/v1/jobs/{key}"), 202)
+                return
             for instruction in ("Japanese anime", "J-pop", "Use pale blue rim lighting.", "Rei: Black bob and two silver hairpins",
                                 "The singer walks into the spotlight.", "Begin exactly with the provided image."):
                 assert instruction in prompt
@@ -105,6 +118,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(dict(id="fixture-one", status="succeeded", result_url="https://storage.example/clip.mp4"))
             else:
                 self.reply(dict(error="The clip expired. Generate the scene again."), 410)
+        elif self.path.startswith("/api/v1/jobs/"):
+            self.reply(dict(id=self.path.rsplit("/", 1)[1], status="succeeded", result_url="https://storage.example/clip.mp4"))
         elif self.path == "/clip.mp4":
             assert "Authorization" not in self.headers
             server.downloads += 1

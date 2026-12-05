@@ -110,7 +110,17 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var detailSheetKey: String?
         var turnaroundInstructions: String?
         var detailInstructions: String?
+        /// Set when the character came from a character file. Its sheets are reused as drawn,
+        /// so the character looks the same across songs, until its description or the art style changes.
+        var imported: ImportedSheets?
         var id: String { name }
+    }
+
+    struct ImportedSheets: Codable, Hashable {
+        /// The description the sheets were drawn from.
+        var look: String
+        /// `VideoStyle` raw value the sheets were drawn in.
+        var style: String
     }
 
     struct SceneDesign: Codable, Hashable, Identifiable {
@@ -228,15 +238,55 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         title = proposal.title
         concept = proposal.concept
         palette = proposal.palette
-        cast = proposal.cast.map { item in
+        // Characters the user imported are kept exactly as they are, even if the director redescribes or omits them.
+        let imported = cast.filter { $0.imported != nil }
+        var revised = proposal.cast.map { item in
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return cast.first { $0.name == name && $0.look == item.look } ?? Character(name: name, look: item.look)
+            return imported.first { $0.name.lowercased() == name.lowercased() }
+                ?? cast.first { $0.name == name && $0.look == item.look } ?? Character(name: name, look: item.look)
         }
+        revised += imported.filter { person in !revised.contains { $0.name == person.name } }
+        cast = revised
         sceneDesigns = proposal.scenes.map { item in
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return sceneDesigns?.first { $0.name == name && $0.look == item.look } ?? SceneDesign(name: name, look: item.look)
         }
         designsConfirmed = false
+    }
+
+    enum DesignKind: Hashable { case character, scene }
+
+    /// Renames or redescribes one character or scene design. Shots that use it follow the new name,
+    /// and their pictures become outdated because the description is part of every prompt that uses it.
+    mutating func reviseDesign(_ kind: DesignKind, named old: String, name: String, look: String) throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let look = look.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !look.isEmpty else { throw PipelineError.invalid("Give the design a name and a visual description.") }
+        let others = kind == .character ? cast.map(\.name) : (sceneDesigns ?? []).map(\.name)
+        guard !others.contains(where: { $0 != old && $0.lowercased() == name.lowercased() }) else {
+            throw PipelineError.invalid("Another \(kind == .character ? "character" : "scene") is already called “\(name)”.")
+        }
+        switch kind {
+        case .character:
+            guard let index = cast.firstIndex(where: { $0.name == old }) else { throw PipelineError.invalid("“\(old)” is no longer in the cast.") }
+            cast[index].name = name
+            cast[index].look = look
+            if name != old {
+                for shot in shots.indices { shots[shot].cast = shots[shot].cast.map { $0 == old ? name : $0 } }
+            }
+        case .scene:
+            guard let index = sceneDesigns?.firstIndex(where: { $0.name == old }) else { throw PipelineError.invalid("“\(old)” is no longer a scene design.") }
+            sceneDesigns?[index].name = name
+            sceneDesigns?[index].look = look
+            if name != old {
+                for shot in shots.indices where shots[shot].setting == old { shots[shot].setting = name }
+            }
+        }
+    }
+
+    /// Shots whose pictures depend on a design.
+    func shots(using kind: DesignKind, named name: String) -> [Shot] {
+        shots.filter { kind == .character ? $0.cast.contains(name) : $0.setting == name }
     }
 
     static let maxLayers = 90
@@ -416,11 +466,17 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     }
 
     func currentPortrait(_ person: Character) -> Data? {
-        person.portraitKey == portraitKey(person) ? person.portrait : nil
+        person.portraitKey == portraitKey(person) || keepsImportedSheets(person) ? person.portrait : nil
     }
 
     func currentDetails(_ person: Character) -> Data? {
-        person.detailSheetKey == portraitKey(person, details: true) ? person.detailSheet : nil
+        person.detailSheetKey == portraitKey(person, details: true) || keepsImportedSheets(person) ? person.detailSheet : nil
+    }
+
+    /// Imported sheets stay valid while the character keeps its imported description and the video keeps a compatible style.
+    func keepsImportedSheets(_ person: Character) -> Bool {
+        guard let imported = person.imported, imported.look == person.look else { return false }
+        return look.style == .auto || imported.style == VideoStyle.auto.rawValue || imported.style == look.style.rawValue
     }
 
     func characterReferences(for shot: Shot) -> [Data] {
@@ -564,5 +620,80 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         })
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return "// The approved storyboard. The motion kit stages each shot from these values.\nexport const storyboard = \(String(decoding: try encoder.encode(out), as: UTF8.self));\n"
+    }
+}
+
+// MARK: Character files
+
+/// Characters saved to disk with their model sheets, so another song's storyboard can reuse them.
+struct CharacterDesignFile: Codable {
+    static let format = "com.lyricstudio.characters"
+    static let fileExtension = "lyriccast.json"
+
+    struct Entry: Codable, Hashable {
+        var name: String
+        var look: String
+        var style: String
+        var turnaround: Data?
+        var details: Data?
+        var turnaroundInstructions: String?
+        var detailInstructions: String?
+    }
+
+    var format = Self.format
+    var version = 1
+    var exported = Date()
+    var characters: [Entry]
+
+    init(_ characters: [VideoStoryboard.Character], from board: VideoStoryboard) {
+        self.characters = characters.map { person in
+            Entry(name: person.name, look: person.look,
+                  // Sheets drawn for this board use its style. Sheets carried over keep the style they were drawn in.
+                  style: board.keepsImportedSheets(person) ? person.imported?.style ?? board.look.style.rawValue : board.look.style.rawValue,
+                  turnaround: board.currentPortrait(person), details: board.currentDetails(person),
+                  turnaroundInstructions: person.turnaroundInstructions, detailInstructions: person.detailInstructions)
+        }
+    }
+
+    init(data: Data) throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let file = try? decoder.decode(Self.self, from: data), file.format == Self.format else {
+            throw PipelineError.invalid("This file is not a Lyric Studio character file.")
+        }
+        guard file.version <= 1 else { throw PipelineError.invalid("This character file was saved by a newer version of Lyric Studio.") }
+        self = file
+    }
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    /// Characters ready to seed a new storyboard. Their sheets count as drawn while they keep this description.
+    var cast: [VideoStoryboard.Character] {
+        characters.compactMap { entry in
+            let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let look = entry.look.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !look.isEmpty else { return nil }
+            return VideoStoryboard.Character(
+                name: name, look: look,
+                portrait: entry.turnaround, portraitKey: entry.turnaround.map(VideoStoryboard.hash),
+                detailSheet: entry.details, detailSheetKey: entry.details.map(VideoStoryboard.hash),
+                turnaroundInstructions: entry.turnaroundInstructions, detailInstructions: entry.detailInstructions,
+                imported: .init(look: look, style: entry.style))
+        }
+    }
+
+    /// Adds characters to a list, replacing any with the same name.
+    static func merge(_ incoming: [VideoStoryboard.Character], into cast: [VideoStoryboard.Character]) -> [VideoStoryboard.Character] {
+        var result = cast
+        for person in incoming {
+            if let index = result.firstIndex(where: { $0.name.lowercased() == person.name.lowercased() }) { result[index] = person }
+            else { result.append(person) }
+        }
+        return result
     }
 }

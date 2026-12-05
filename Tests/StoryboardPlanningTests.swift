@@ -80,6 +80,32 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(library.isVisible)
     }
 
+    @MainActor func testLibraryRefreshesWhenLastItemIsDeletedWithoutAudio() async throws {
+        struct DocumentHost: View {
+            @State var song: Song
+            let open: (Binding<Song>) -> Void
+            var body: some View { Color.clear.onAppear { open($song) } }
+        }
+        var song = Song()
+        song.lyricVideo = LyricVideoScript(track: "Original", files: [:], style: "Legacy", agent: "")
+        let video = LyricVideoWindow()
+        let owner = NSWindow(contentViewController: NSHostingController(rootView: DocumentHost(song: song) { binding in
+            video.open(song: binding, title: "Delete Test", recoveringBoards: .constant([:]))
+        }))
+        owner.isReleasedWhenClosed = false
+        owner.makeKeyAndOrderFront(nil)
+        defer { video.window?.close(); owner.close() }
+
+        let hasAudioButton = { video.window?.toolbar?.items.contains { $0.label == "Choose Audio…" } == true }
+        for _ in 0..<30 where !hasAudioButton() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(hasAudioButton())
+        let host = try XCTUnwrap(video.window?.contentViewController as? NSHostingController<LyricVideoView>)
+        host.rootView.$song.wrappedValue.videoHistory.removeAll()
+        for _ in 0..<30 where hasAudioButton() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(hasAudioButton(), "The library should show the empty state immediately after deletion.")
+        XCTAssertNil(host.rootView.song.lyricVideo)
+    }
+
     /// Deliver a click to this window without moving the system pointer.
     @MainActor private func click(_ view: NSView, at point: NSPoint? = nil, in window: NSWindow) throws {
         let location = view.convert(point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
@@ -246,6 +272,81 @@ final class StoryboardPlanningTests: XCTestCase {
         }
     }
 
+    @MainActor func testEditingADesignAfterPlanningStartsANewVersion() throws {
+        final class DocumentBox { var song = Song() }
+        let box = DocumentBox()
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        board.title = "Last Train"
+        board.cast = [.init(name: "Ari", look: "Silver hair, red scarf"), .init(name: "Bo", look: "Green coat")]
+        board.sceneDesigns = [.init(name: "Platform", look: "Amber lamps over wet tile")]
+        board.designsConfirmed = true
+        var shot = VideoStoryboard.Shot(id: "arrival", start: 0, end: 8, title: "Arrival")
+        shot.picture = "A traveler stands beneath the station clock."
+        shot.cast = ["Ari"]
+        shot.setting = "Platform"
+        board.shots = [shot]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { box.song }, set: { box.song = $0 }),
+                                      title: "Last Train", lines: [], duration: 8)
+
+        XCTAssertEqual(board.shots(using: .character, named: "Ari").map(\.id), ["arrival"])
+        XCTAssertNil(studio.reviseDesign(.character, named: "Ari", name: "Bo", look: "Anything"))
+        XCTAssertNotNil(studio.error, "Names stay distinct")
+        studio.error = nil
+        XCTAssertNil(studio.reviseDesign(.character, named: "Ari", name: "Ari", look: "  "))
+        studio.error = nil
+        XCTAssertNil(studio.reviseDesign(.character, named: "Ari", name: "Ari", look: "Silver hair, red scarf"), "No change, no version")
+        XCTAssertEqual(studio.board.version, 1)
+
+        XCTAssertEqual(studio.reviseDesign(.character, named: "Ari", name: "Aria", look: "Silver hair, blue scarf"), 2)
+        XCTAssertEqual(studio.board.shots.first?.cast, ["Aria"])
+        XCTAssertTrue(studio.board.framePrompt(studio.board.shots[0]).contains("blue scarf"))
+        XCTAssertEqual(studio.board.pastVersions.first?.cast.first?.look, "Silver hair, red scarf")
+
+        XCTAssertEqual(studio.reviseDesign(.scene, named: "Platform", name: "Night Platform", look: "Cool light on wet tile"), 3)
+        XCTAssertEqual(studio.board.shots.first?.setting, "Night Platform")
+        XCTAssertTrue(studio.board.framePrompt(studio.board.shots[0]).contains("Cool light on wet tile"))
+        XCTAssertEqual(box.song.storyboards.first?.version, 3)
+        XCTAssertEqual(box.song.storyboards.first?.pastVersions.map(\.version), [2, 1])
+    }
+
+    func testExportedCharactersKeepTheirSheetsInAnotherSong() throws {
+        var first = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        first.palette = ["#000000", "#cc8800", "#ffffff"]
+        first.cast = [.init(name: "Ari", look: "Silver hair, red scarf")]
+        first.cast[0].portrait = Data([1, 2, 3])
+        first.cast[0].portraitKey = first.portraitKey(first.cast[0])
+        first.cast[0].detailSheet = Data([4, 5])
+        first.cast[0].detailSheetKey = first.portraitKey(first.cast[0], details: true)
+
+        let file = try CharacterDesignFile(data: CharacterDesignFile(first.cast, from: first).encoded())
+        XCTAssertEqual(file.characters.first?.style, "anime")
+        XCTAssertThrowsError(try CharacterDesignFile(data: Data(#"{"characters":[]}"#.utf8)))
+
+        // A different song with a different palette and story still uses the same drawings.
+        var next = VideoStoryboard(track: "Original", look: VideoLook(theme: .kpop, style: .anime), direction: "A rooftop at dawn")
+        next.cast = CharacterDesignFile.merge(file.cast, into: [.init(name: "ari", look: "Old")])
+        XCTAssertEqual(next.cast.count, 1, "A same-named character is replaced")
+        let proposal = try JSONDecoder().decode(VideoStoryboard.DesignProposal.self, from: Data("""
+        {"title":"Dawn","concept":"Two friends meet again.","palette":["#112233","#445566","#778899"],
+         "cast":[{"name":"Ari","look":"Short black hair"},{"name":"Mio","look":"Green coat"}],
+         "scenes":[{"name":"Rooftop","look":"Pink sky"}]}
+        """.utf8))
+        try next.reviseDesigns(proposal)
+        XCTAssertEqual(next.cast.map(\.name), ["Ari", "Mio"])
+        XCTAssertEqual(next.cast[0].look, "Silver hair, red scarf", "The director cannot redesign an imported character")
+        XCTAssertEqual(next.currentPortrait(next.cast[0]), Data([1, 2, 3]))
+        XCTAssertEqual(next.currentDetails(next.cast[0]), Data([4, 5]))
+        var shot = VideoStoryboard.Shot(id: "a", start: 0, end: 4, title: "A")
+        shot.cast = ["Ari"]
+        XCTAssertEqual(next.characterReferences(for: shot), [Data([1, 2, 3]), Data([4, 5])])
+
+        var realistic = next
+        realistic.look = VideoLook(style: .realistic)
+        XCTAssertNil(realistic.currentPortrait(realistic.cast[0]), "Sheets in another style are redrawn")
+        try next.reviseDesign(.character, named: "Ari", name: "Ari", look: "Silver hair, blue scarf")
+        XCTAssertNil(next.currentPortrait(next.cast[0]), "A changed description needs new sheets")
+    }
+
     @MainActor func testCharacterSheetsAndTextOnlyClipFollowTheSelectedLook() throws {
         var board = VideoStoryboard(track: "Original", look: VideoLook(theme: .jpop, style: .anime), direction: "Cold blue light")
         board.imageModel = StoryboardImageModel(provider: .codex)
@@ -263,7 +364,7 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(detail.prompt.contains("Expression and detail sheet"))
         XCTAssertEqual(detail.reference, board.cast[0].portrait)
         XCTAssertNotEqual(detail.key, turnaround.key)
-        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: "veo-3", account: "fixture")
+        let request = try FlowcyMediaRequest.video(board: board, shot: shot, model: "veo-3", provider: "google", account: "fixture")
         XCTAssertNil(request.frame)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         let prompt = try XCTUnwrap(json["prompt"] as? String)

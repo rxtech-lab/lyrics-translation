@@ -20,6 +20,7 @@ import SwiftUI
     var error: String?
     var reviewingFootage = false
 
+    @ObservationIgnored private let flowcy: FlowcyClient
     @ObservationIgnored private let mediaJournal: FlowcyMediaJournal
     @ObservationIgnored private let song: Binding<Song>
     @ObservationIgnored private let songTitle: String
@@ -29,7 +30,8 @@ import SwiftUI
     @ObservationIgnored private var closed = false
 
     init(board: VideoStoryboard, song: Binding<Song>, title: String, lines: [VideoStoryboard.Lyric], duration: Double,
-         notifiesOnCompletion: Bool = false) {
+         notifiesOnCompletion: Bool = false, flowcy: FlowcyClient = .shared) {
+        self.flowcy = flowcy
         id = board.id
         mediaJournal = FlowcyMediaJournal(boardID: board.id)
         var board = board
@@ -170,6 +172,37 @@ import SwiftUI
         }
     }
 
+    /// Changes a character or scene design. Once shots are planned, the change continues in a new storyboard version
+    /// so earlier versions keep the designs their pictures were drawn from. Returns the version it was saved as.
+    @discardableResult
+    func reviseDesign(_ kind: VideoStoryboard.DesignKind, named old: String, name: String, look: String) -> Int? {
+        guard !closed, !isPlanning, !isDrawing else {
+            error = "Wait until the storyboard has finished planning and generating before changing a design."
+            return nil
+        }
+        var next = board
+        do { try next.reviseDesign(kind, named: old, name: name, look: look) } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+        let unchanged = kind == .character ? next.cast == board.cast : next.sceneDesigns == board.sceneDesigns
+        guard !unchanged else { return nil }
+        let affected = Set(next.shots(using: kind, named: name.trimmingCharacters(in: .whitespacesAndNewlines)).map(\.id))
+        failures = failures.filter { !affected.contains($0.key) && $0.key != old }
+        let label = kind == .character ? "character" : "scene"
+        let note = name.trimmingCharacters(in: .whitespacesAndNewlines) == old
+            ? "Changed the \(label) design “\(old)”"
+            : "Changed the \(label) design “\(old)” to “\(name.trimmingCharacters(in: .whitespacesAndNewlines))”"
+        let versions = !board.needsDesignReview
+        update(note, changesPlan: false) { board in
+            if versions { board.startVersion(note) }
+            board.cast = next.cast
+            board.sceneDesigns = next.sceneDesigns
+            board.shots = next.shots
+        }
+        return versions ? board.version : nil
+    }
+
     func unlockMedium(for id: String) {
         guard let index = board.shots.firstIndex(where: { $0.id == id }) else { return }
         update { board in
@@ -250,8 +283,10 @@ import SwiftUI
         guard !closed, let agent, !isPlanning else { return }
         let notes = board.direction.trimmingCharacters(in: .whitespacesAndNewlines)
         let designs = board.needsDesignReview
+        let imported = board.cast.filter { $0.imported != nil }.map(\.name)
+        let reuse = imported.isEmpty ? "" : " The cast already holds characters I imported from earlier videos (\(imported.map { "“\($0)”" }.joined(separator: ", "))). Include them with the exact names and descriptions from read_storyboard so they look the same as before, and add new characters only if the story needs them."
         let task = designs
-            ? "Propose character and scene designs using propose_designs, then wait for my review."
+            ? "Propose character and scene designs using propose_designs, then wait for my review.\(reuse)"
             : "Read the confirmed character and scene designs with read_storyboard and plan the timed shots using write_storyboard."
         let previous = notifiesOnCompletion ? board.report : nil
         if notifiesOnCompletion { AppNotifications.prepare() }
@@ -456,14 +491,14 @@ import SwiftUI
         let artist = VideoArtist(board.artworkConfiguration)
         let modelID = board.flowcyImageModelID
         if artist.configuration.provider == .flowcy {
-            let account = try await FlowcyClient.shared.accountID()
-            let model = try await FlowcyClient.shared.selectedModel(.image, id: modelID)
+            let account = try await flowcy.accountID()
+            let model = try await flowcy.selectedModel(.image, id: modelID)
             let journal = FlowcyMediaJournal(boardID: id, root: VideoArtist.cacheDirectory.appending(path: "DesignReferences"))
             let fresh = try FlowcyMediaRequest.image(boardID: id, scenes: [.init(id: request.name, revision: request.key)],
                                                      prompt: request.prompt, model: model.id, account: account, sheet: false)
             let prior = try journal.records().first { $0.account == account && $0.body == fresh.body && $0.failure == nil }
             if prior == nil { try journal.save(fresh) }
-            let pictures = try await journal.run(prior ?? fresh) { _ in }
+            let pictures = try await journal.run(prior ?? fresh, client: flowcy) { _ in }
             return try await Task.detached { try ArtworkPNG.jpeg(pictures[0], maxPixels: 1280, quality: 0.8) }.value
         } else {
             return try await artist.picture(request.prompt, reference: request.reference)
@@ -706,7 +741,7 @@ import SwiftUI
     }
 
     private var stalePortraits: [VideoStoryboard.Character] {
-        imageCast.filter { $0.portrait == nil || $0.portraitKey != board.portraitKey($0) }
+        imageCast.filter { board.currentPortrait($0) == nil }
     }
 
     func isCurrent(_ shot: VideoStoryboard.Shot) -> Bool {
@@ -719,13 +754,22 @@ import SwiftUI
     func redraw(_ shot: String) { startMedia(only: [shot], generate: true) }
     /// A new picture for a scene. A video scene's clip then waits to be generated from it.
     func redrawPicture(_ shot: String) { startMedia(only: [shot], generate: true, pictureOnly: true) }
-    func retryPictures() { drawPictures() }
+    var failedClipIDs: Set<String> {
+        Set(board.shots.filter { $0.medium == .video && failures[$0.id] != nil }.map(\.id))
+    }
+
+    func regenerateFailedClips(only shotID: String? = nil) {
+        let failed = failedClipIDs
+        let selected = shotID.map { failed.intersection([$0]) } ?? failed
+        guard !selected.isEmpty else { return }
+        startMedia(only: selected, generate: true, retryingClips: true)
+    }
     func stopDrawing() { drawTask?.cancel() }
     func drawPictures() { startMedia(only: nil, generate: true) }
     func resumeMedia() { startMedia(only: nil, generate: false) }
 
     /// Draws pictures first, then animates video scenes from theirs. `pictureOnly` stops before the clips.
-    private func startMedia(only ids: Set<String>?, generate: Bool, pictureOnly: Bool = false) {
+    private func startMedia(only ids: Set<String>?, generate: Bool, pictureOnly: Bool = false, retryingClips: Bool = false) {
         guard !closed, drawTask == nil, !board.shots.isEmpty, !generate || !isPlanning else { return }
         if generate, let problem = board.problems.first { error = problem; return }
         guard Self.activeMediaBoards.insert(board.id).inserted else {
@@ -734,8 +778,11 @@ import SwiftUI
         }
         let snapshot = board
         let artist = VideoArtist(snapshot.artworkConfiguration)
-        if let ids { failures = failures.filter { !ids.contains($0.key) } }
-        else { failures = [:] }
+        let workers = retryingClips ? 1 : snapshot.imageGeneration.parallelWorkers
+        if !retryingClips {
+            if let ids { failures = failures.filter { !ids.contains($0.key) } }
+            else { failures = [:] }
+        }
         LocalCacheActivity.shared.videoUsers += 1
         drawTask = Task {
             defer {
@@ -746,7 +793,7 @@ import SwiftUI
                 drawTask = nil
             }
             do {
-                let resumed = try resumableRequests(snapshot, only: ids, generate: generate, pictureOnly: pictureOnly)
+                let resumed = try resumableRequests(snapshot, only: ids, generate: generate, pictureOnly: pictureOnly, retryingClips: retryingClips)
                 let priorFailures = failures
                 let clips = !generate || pictureOnly ? [] : snapshot.shots.filter { shot in
                     shot.medium == .video && !resumed.clips.contains(shot.id) && (ids?.contains(shot.id) ?? !isCurrent(shot))
@@ -763,7 +810,7 @@ import SwiftUI
                     AppNotifications.prepare()
                 }
                 let fresh = usesFlowcy ? await frameRequests(snapshot, frames, individually: ids != nil) : []
-                var saved = await run(resumed.work + fresh, only: ids, resuming: resumed.latest)
+                var saved = await run(resumed.work + fresh, only: ids, resuming: resumed.latest, workers: workers)
                 if generate, !closed, !Task.isCancelled {
                     if !usesFlowcy {
                         let savedFrames = await drawFrames(snapshot, frames, only: ids, with: artist)
@@ -771,13 +818,13 @@ import SwiftUI
                     }
                     if !clips.isEmpty, !closed, !Task.isCancelled, !isPlanning {
                         let requests = await clipRequests(clips.map { ($0.id, snapshot.mediaRevision($0, .video)) })
-                        let savedClips = await run(requests, only: ids, resuming: [:])
+                        let savedClips = await run(requests, only: ids, resuming: [:], workers: workers)
                         saved = saved || savedClips
                     }
                 }
                 guard notifiesOnCompletion, !closed, !Task.isCancelled else { return }
                 // Recovery can retry the same temporarily unavailable request when the document reopens.
-                if generate, failures.contains(where: { priorFailures[$0.key] != $0.value }) {
+                if generate, failures.contains(where: { priorFailures[$0.key] != $0.value || (retryingClips && ids?.contains($0.key) == true) }) {
                     notifyMediaFailure()
                 } else if saved {
                     AppNotifications.post(title: "Storyboard media ready", body: "Review the generated media in the storyboard.")
@@ -804,7 +851,8 @@ import SwiftUI
     }
     private static func slot(_ shot: String, _ kind: FlowcyMediaRequest.Kind) -> String { "\(kind.rawValue)/\(shot)" }
 
-    private func resumableRequests(_ snapshot: VideoStoryboard, only ids: Set<String>?, generate: Bool, pictureOnly: Bool) throws -> Resumable {
+    private func resumableRequests(_ snapshot: VideoStoryboard, only ids: Set<String>?, generate: Bool, pictureOnly: Bool,
+                                   retryingClips: Bool) throws -> Resumable {
         var result = Resumable()
         // Newest first. A finished older request must never override a newer regeneration.
         for record in try mediaJournal.records() {
@@ -824,6 +872,9 @@ import SwiftUI
             }
             let selected = unfinished.filter { ids?.contains($0.id) ?? true }
             guard !selected.isEmpty, !pictureOnly || record.kind == .image else { continue }
+            // Regeneration uses the current model and uploads the scene's frame under a new request key.
+            // Keep the slot claimed so an older request cannot take its place.
+            if record.kind == .video, retryingClips || (generate && record.hasUnconfirmedSubmission) { continue }
             if let reason = record.failure {
                 if !generate {
                     for shot in selected { failures[shot.id] = reason }
@@ -842,8 +893,8 @@ import SwiftUI
     private func frameRequests(_ snapshot: VideoStoryboard, _ shots: [VideoStoryboard.Shot], individually: Bool) async -> [FlowcyMediaRequest] {
         guard !shots.isEmpty else { return [] }
         do {
-            let account = try await FlowcyClient.shared.accountID()
-            let model = try await FlowcyClient.shared.selectedModel(.image, id: snapshot.flowcyImageModelID)
+            let account = try await flowcy.accountID()
+            let model = try await flowcy.selectedModel(.image, id: snapshot.flowcyImageModelID)
             // Chosen shots and pictures that a clip starts from are drawn one by one at full size.
             let width = individually ? 1 : snapshot.imageGeneration.shotsPerImage
             let stills = shots.filter { $0.medium == .image }
@@ -874,10 +925,10 @@ import SwiftUI
         }
         guard !ready.isEmpty else { return [] }
         do {
-            let account = try await FlowcyClient.shared.accountID()
-            let model = try await FlowcyClient.shared.selectedModel(.video)
+            let account = try await flowcy.accountID()
+            let model = try await flowcy.selectedModel(.video)
             return ready.compactMap { shot in
-                do { return try .video(board: board, shot: shot, model: model.id, account: account, startsFromFrame: board.drawsFrames) }
+                do { return try .video(board: board, shot: shot, model: model.id, provider: model.provider, account: account, startsFromFrame: board.drawsFrames) }
                 catch { failures[shot.id] = error.localizedDescription; return nil }
             }
         } catch {
@@ -887,13 +938,13 @@ import SwiftUI
     }
 
     /// `latest` holds the requests read from the journal; anything else is new.
-    private func run(_ work: [FlowcyMediaRequest], only ids: Set<String>?, resuming latest: [String: UUID]) async -> Bool {
+    private func run(_ work: [FlowcyMediaRequest], only ids: Set<String>?, resuming latest: [String: UUID], workers: Int) async -> Bool {
         let journal = mediaJournal, existing = Set(latest.values)
         return await withTaskGroup(of: Bool.self) { group in
             var active = 0
             var saved = false
             for request in work {
-                if active >= board.imageGeneration.parallelWorkers {
+                if active >= workers {
                     if await group.next() == true { saved = true }
                     active -= 1
                 }
@@ -956,7 +1007,7 @@ import SwiftUI
         }
         do {
             if fresh { try journal.save(request) }
-            let assets = try await journal.run(request) { message in
+            let assets = try await journal.run(request, client: flowcy) { message in
                 for id in ids { progressText[id] = message }
             }
             try Task.checkCancellation()
