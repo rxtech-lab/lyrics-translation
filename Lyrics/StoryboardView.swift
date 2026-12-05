@@ -14,6 +14,10 @@ struct StoryboardView: View {
     @State private var showingFailure = false
     @State private var configuringArtwork = false
     @State private var showingDesigns = false
+    /// A move, removal or addition waiting for the user's notes to the director, shown in a popover on `anchor`.
+    @State private var pending: PendingSceneChange?
+    @State private var dropTarget: String?
+    @State private var toast: DesignToast?
     @AppStorage(ArtworkConfiguration.defaultsKey) private var artworkData: Data?
 
     private var usesFlowcyImages: Bool {
@@ -58,6 +62,22 @@ struct StoryboardView: View {
             .onChange(of: [director.clientSelectionID, director.executable, director.arguments]) { studio.open(director) }
         }
         .overlay(alignment: .bottomLeading) { status.padding(20) }
+        .overlay(alignment: .top) {
+            if let toast {
+                Label(toast.text, systemImage: "paperplane.fill")
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
+                    .padding()
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: toast.id) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        withAnimation { self.toast = nil }
+                    }
+            }
+        }
+        .animation(.default, value: toast)
+        .sensoryFeedback(.success, trigger: toast) { _, shown in shown != nil }
+        .sensoryFeedback(.alignment, trigger: dropTarget) { _, target in target != nil }
         .onChange(of: studio.isPlanning) { _, planning in if !planning { studio.save() } }
         .task(id: needsCatalog) {
             if needsCatalog, FlowcyClient.shared.hasSession { try? await FlowcyClient.shared.refreshCatalog() }
@@ -107,6 +127,29 @@ struct StoryboardView: View {
     static func time(_ seconds: Double) -> String { "\(Int(seconds) / 60):\(String(format: "%02d", Int(seconds) % 60))" }
 
     private struct ShotID: Identifiable { let id: String }
+
+    private struct PendingSceneChange: Equatable {
+        static let end = "storyboard.add-at-end"
+        let change: StoryboardStudio.SceneChange
+        let anchor: String
+    }
+
+    private func popover(for anchor: String) -> Binding<Bool> {
+        Binding(get: { pending?.anchor == anchor }, set: { if !$0, pending?.anchor == anchor { pending = nil } })
+    }
+
+    @ViewBuilder private func changePopover(_ anchor: String) -> some View {
+        if let pending, pending.anchor == anchor {
+            SceneChangePopover(studio: studio, initial: pending.change) {
+                self.pending = nil
+            } send: { change, notes in
+                if studio.request(change, instructions: notes) {
+                    toast = DesignToast("Sent to the director")
+                }
+                self.pending = nil
+            }
+        }
+    }
 
     /// Shows what the storyboard tools did instead of their internal names.
     private static func readable(_ item: AgentTranscriptItem) -> AgentTranscriptItem {
@@ -174,9 +217,10 @@ struct StoryboardView: View {
                     Button("Characters and Scenes…", systemImage: "person.2.crop.square.stack") { showingDesigns = true }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 340), spacing: 18, alignment: .top)], alignment: .leading, spacing: 22) {
-                    ForEach(studio.board.shots) { shot in
-                        card(shot, problem: problems.first { $0.hasPrefix(shot.id + ":") })
+                    ForEach(Array(studio.board.shots.enumerated()), id: \.element.id) { index, shot in
+                        card(shot, number: index + 1, problem: problems.first { $0.hasPrefix(shot.id + ":") })
                     }
+                    addSceneTile
                 }
             }
             .padding(24)
@@ -184,11 +228,36 @@ struct StoryboardView: View {
         }
     }
 
-    private func card(_ shot: VideoStoryboard.Shot, problem: String?) -> some View {
+    private var addSceneTile: some View {
+        Button {
+            pending = PendingSceneChange(change: .add(after: studio.board.shots.last?.id, before: nil), anchor: PendingSceneChange.end)
+        } label: {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                .foregroundStyle(.tertiary)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay { Label("Add Scene", systemImage: "plus").font(.headline).foregroundStyle(.secondary) }
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .disabled(!canChangeScenes)
+        .help("Ask the director to add a scene at the end.")
+        .popover(isPresented: popover(for: PendingSceneChange.end), arrowEdge: .bottom) { changePopover(PendingSceneChange.end) }
+    }
+
+    private var canChangeScenes: Bool { studio.agent != nil && !studio.isPlanning }
+
+    private func card(_ shot: VideoStoryboard.Shot, number: Int, problem: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button { selected = shot.id } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     ShotPicture(studio: studio, shot: shot)
+                        .overlay(alignment: .topTrailing) {
+                            Text("Scene \(number)")
+                                .font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+                                .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.6), in: Capsule()).padding(8)
+                                .help("Refer to this shot as “Scene \(number)” in the director chat.")
+                        }
                         .overlay(alignment: .bottomLeading) {
                             Text("\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))")
                                 .font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(.white)
@@ -201,11 +270,17 @@ struct StoryboardView: View {
                             }
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay {
+                            if dropTarget == shot.id {
+                                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3)
+                            }
+                        }
                     Text(shot.title).font(.headline).lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .popover(isPresented: popover(for: shot.id), arrowEdge: .trailing) { changePopover(shot.id) }
             SceneMediumMenu(studio: studio, shot: shot)
             Text(shot.medium == .video ? studio.board.clipPrompt(shot) : shot.picture)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(3)
@@ -216,6 +291,50 @@ struct StoryboardView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
             }
             SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: false, usesFlowcyImages: usesFlowcyImages)
+        }
+        .contextMenu {
+            Button("Copy “Scene \(number)”", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("Scene \(number)", forType: .string)
+            }
+            Divider()
+            Group {
+                Button("Move…", systemImage: "arrow.up.arrow.down") {
+                    let shots = studio.board.shots
+                    guard let target = number < shots.count ? shots[number] : shots.dropLast().last else { return }
+                    pending = PendingSceneChange(change: .move(shot.id, to: target.id), anchor: shot.id)
+                }
+                .disabled(studio.board.shots.count < 2)
+                Button("Change Duration…", systemImage: "timer") {
+                    pending = PendingSceneChange(change: .duration(shot.id, seconds: ((shot.end - shot.start) * 2).rounded() / 2), anchor: shot.id)
+                }
+                Divider()
+                Button("Add Scene Before…", systemImage: "plus.rectangle.on.rectangle") {
+                    pending = PendingSceneChange(change: .add(after: nil, before: shot.id), anchor: shot.id)
+                }
+                Button("Add Scene After…", systemImage: "plus.rectangle.on.rectangle") {
+                    pending = PendingSceneChange(change: .add(after: shot.id, before: nil), anchor: shot.id)
+                }
+                Divider()
+                Button("Remove Scene…", systemImage: "trash", role: .destructive) {
+                    pending = PendingSceneChange(change: .remove(shot.id), anchor: shot.id)
+                }
+            }
+            .disabled(!canChangeScenes)
+        }
+        .draggable(shot.id) {
+            ShotPicture(studio: studio, shot: shot).frame(width: 180).clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .dropDestination(for: String.self, isEnabled: canChangeScenes) { items, session in
+            dropTarget = nil
+            guard session.localSession != nil, let id = items.first, id != shot.id, studio.board.shots.contains(where: { $0.id == id }) else { return }
+            pending = PendingSceneChange(change: .move(id, to: shot.id), anchor: shot.id)
+        }
+        .onDropSessionUpdated { session in
+            switch session.phase {
+            case .entering, .active: if session.localSession != nil { dropTarget = shot.id }
+            default: if dropTarget == shot.id { dropTarget = nil }
+            }
         }
     }
 
@@ -262,6 +381,120 @@ struct StoryboardView: View {
         HStack(spacing: 10, content: content).padding(.horizontal, 16).padding(.vertical, 10)
             .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
     }
+}
+
+/// Notes for the director about moving, removing, adding or retiming a scene. The director retimes the neighbouring scenes.
+private struct SceneChangePopover: View {
+    let studio: StoryboardStudio
+    let cancel: () -> Void
+    let send: (StoryboardStudio.SceneChange, String) -> Void
+    @State private var change: StoryboardStudio.SceneChange
+    @State private var notes = ""
+
+    init(studio: StoryboardStudio, initial: StoryboardStudio.SceneChange, cancel: @escaping () -> Void,
+         send: @escaping (StoryboardStudio.SceneChange, String) -> Void) {
+        self.studio = studio
+        self.cancel = cancel
+        self.send = send
+        _change = State(initialValue: initial)
+    }
+
+    private var placeholder: String {
+        switch change {
+        case .move: "How should the director handle the move? (optional)"
+        case .remove: "How should its time be filled? (optional)"
+        case .add: "Describe the new scene, or let the director decide (optional)"
+        case .duration: "Which scenes should give or take the time? (optional)"
+        }
+    }
+
+    private var actionTitle: String {
+        switch change {
+        case .move: "Ask Director to Move"
+        case .remove: "Ask Director to Remove"
+        case .add: "Ask Director to Add"
+        case .duration: "Ask Director to Retime"
+        }
+    }
+
+    private var shot: VideoStoryboard.Shot? {
+        let id: String? = switch change {
+        case .move(let id, _), .remove(let id), .duration(let id, _): id
+        case .add: nil
+        }
+        return id.flatMap { id in studio.board.shots.first { $0.id == id } }
+    }
+
+    /// Unchanged moves and durations have nothing to send.
+    private var isChange: Bool {
+        switch change {
+        case .move(let id, let target): id != target
+        case .duration(_, let seconds): shot.map { abs(($0.end - $0.start) - seconds) >= 0.05 } ?? false
+        default: true
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(studio.summary(of: change)).font(.headline).fixedSize(horizontal: false, vertical: true)
+            Text("The director makes this change and retimes the neighbouring scenes so the video still covers the whole song.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            editor
+            TextField(placeholder, text: $notes, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(3...7)
+                .accessibilityLabel("Instructions for the director")
+            if studio.isPlanning || studio.agent == nil {
+                Label("The director is busy. Try again when it finishes.", systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                Button(actionTitle, role: change.isRemoval ? .destructive : nil) { send(change, notes) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(studio.isPlanning || studio.agent == nil || !isChange || shot == nil && !change.isAddition)
+            }
+        }
+        .padding()
+        .frame(width: 380)
+    }
+
+    @ViewBuilder private var editor: some View {
+        switch change {
+        case .move(let id, let target):
+            let shots = studio.board.shots
+            Picker("Position", selection: Binding(get: { target }, set: { change = .move(id, to: $0) })) {
+                ForEach(Array(shots.enumerated()), id: \.element.id) { index, other in
+                    Text(other.id == id ? "Scene \(index + 1) (current)" : "Scene \(index + 1) · \(other.title)").tag(other.id)
+                }
+            }
+        case .duration(let id, let seconds):
+            let length = Binding(get: { seconds }, set: {
+                change = .duration(id, seconds: min(StoryboardStudio.sceneLengths.upperBound, max(StoryboardStudio.sceneLengths.lowerBound, $0)))
+            })
+            LabeledContent("Length") {
+                HStack(spacing: 6) {
+                    TextField("Seconds", value: length, format: .number.precision(.fractionLength(1)))
+                        .textFieldStyle(.roundedBorder).frame(width: 70).multilineTextAlignment(.trailing)
+                        .accessibilityLabel("Length in seconds")
+                    Text("s").foregroundStyle(.secondary)
+                    Stepper("Length", value: length, in: StoryboardStudio.sceneLengths, step: 0.5).labelsHidden()
+                }
+            }
+            if let shot {
+                Text("Now \(String(format: "%.1f", shot.end - shot.start)) s (\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))). Scenes can last \(String(format: "%.1f", StoryboardStudio.sceneLengths.lowerBound))–\(Int(StoryboardStudio.sceneLengths.upperBound)) s.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        default:
+            EmptyView()
+        }
+    }
+}
+
+private extension StoryboardStudio.SceneChange {
+    var isRemoval: Bool { if case .remove = self { true } else { false } }
+    var isAddition: Bool { if case .add = self { true } else { false } }
 }
 
 private struct StoryboardDesignReview: View {
@@ -974,7 +1207,7 @@ private struct ShotSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .navigationTitle(index.map { studio.board.shots[$0].title } ?? "")
+            .navigationTitle(index.map { "Scene \($0 + 1): \(studio.board.shots[$0].title)" } ?? "")
             .sheet(isPresented: $showingFootage) { ShotFootageSheet(studio: studio, shotID: id) }
         }
         .frame(width: 820, height: 760)
@@ -1069,7 +1302,8 @@ private struct ShotSheet: View {
     private func send(_ shot: VideoStoryboard.Shot) {
         let text = change.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !studio.isPlanning else { return }
-        studio.agent?.send("Shot “\(shot.title)” (\(shot.id)): \(text)")
+        let number = studio.board.sceneNumber(of: shot.id).map { "Scene \($0) " } ?? ""
+        studio.agent?.send("\(number)“\(shot.title)” (id \(shot.id)): \(text)")
         dismiss()
     }
 

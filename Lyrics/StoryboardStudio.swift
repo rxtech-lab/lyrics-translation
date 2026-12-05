@@ -243,6 +243,71 @@ import SwiftUI
         }
     }
 
+    // MARK: Scene changes
+
+    /// A change to the order or number of scenes. Timing has to cover the whole song, so the director carries it out.
+    enum SceneChange: Equatable {
+        /// Moves `id` to the slot of `target`: after it when moving later, before it when moving earlier.
+        case move(String, to: String)
+        case remove(String)
+        /// Adds a scene before or after `id`, or at the end when `id` is nil.
+        case add(after: String?, before: String?)
+        /// Makes `id` last `seconds`.
+        case duration(String, seconds: Double)
+    }
+
+    /// The shortest and longest scene the storyboard accepts.
+    static let sceneLengths: ClosedRange<Double> = 1.5...18
+
+    func summary(of change: SceneChange) -> String {
+        func name(_ id: String) -> String {
+            guard let number = board.sceneNumber(of: id), let shot = board.shots.first(where: { $0.id == id }) else { return "a removed scene" }
+            return "Scene \(number) “\(shot.title)”"
+        }
+        switch change {
+        case .move(let id, let target):
+            let later = (board.sceneNumber(of: id) ?? 0) < (board.sceneNumber(of: target) ?? 0)
+            return "Move \(name(id)) \(later ? "after" : "before") \(name(target))"
+        case .remove(let id):
+            return "Remove \(name(id))"
+        case .add(let after?, _):
+            return "Add a scene after \(name(after))"
+        case .add(nil, let before?):
+            return "Add a scene before \(name(before))"
+        case .add(nil, nil):
+            return "Add a scene at the end"
+        case .duration(let id, let seconds):
+            return "Make \(name(id)) last \(String(format: "%.1f", seconds)) s"
+        }
+    }
+
+    /// Asks the director to make the change, with the user's notes on how. Returns false when the director cannot take it now.
+    @discardableResult
+    func request(_ change: SceneChange, instructions: String) -> Bool {
+        guard !closed, let agent, !isPlanning, !board.needsDesignReview else { return false }
+        func ref(_ id: String) -> String {
+            guard let number = board.sceneNumber(of: id), let shot = board.shots.first(where: { $0.id == id }) else { return id }
+            return "Scene \(number) “\(shot.title)” (id \(id), \(String(format: "%.1f–%.1f", shot.start, shot.end)) s)"
+        }
+        let task: String
+        switch change {
+        case .move(let id, let target):
+            let later = (board.sceneNumber(of: id) ?? 0) < (board.sceneNumber(of: target) ?? 0)
+            task = "Move \(ref(id)) so it plays \(later ? "right after" : "right before") \(ref(target)). Keep its id, story and staging, and retime the scenes in between so the timeline still covers the whole song and cuts land on lyric lines."
+        case .remove(let id):
+            task = "Remove \(ref(id)) with edit_storyboard. Give its time to the neighbouring scenes, or retime the scenes around it, so the timeline still covers the whole song."
+        case .add(let after, let before):
+            let place = after.map { "right after \(ref($0))" } ?? before.map { "right before \(ref($0))" } ?? "at the end of the video"
+            task = "Add a new scene \(place) with a new id. Make room by shortening or retiming the scenes around it so the timeline still covers the whole song."
+        case .duration(let id, let seconds):
+            task = "Change the length of \(ref(id)) to \(String(format: "%.1f", seconds)) s by moving its cut or the next scene's start, and retime the neighbouring scenes as needed so the timeline still covers the whole song. Keep its story and staging."
+        }
+        let notes = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = notes.isEmpty ? " Decide the details yourself so the story still flows." : ""
+        agent.send("Storyboard change from the scene controls: \(task)\(fallback)\(notes.isEmpty ? "" : "\nMy instructions: \(notes)")")
+        return true
+    }
+
     // MARK: Chat
 
     static let toolNames: Set<String> = ["read_storyboard", "propose_designs", "write_storyboard", "edit_storyboard", "set_look"]
@@ -573,6 +638,7 @@ import SwiftUI
 
         PLANNING MODE: \(board.planningMode.label). \(board.planningMode == .imagesOnly ? "Propose image for every shot." : "Choose image for a still composition and video when movement helps the story. Keep clip scenes short enough for the selected video model.")
         Set medium to image or video. Always write picture, a description of a usable still. For video, picture is the clip's opening frame: the app draws it, then animates the clip from it. Also write movement, a self-contained generation prompt describing who or what moves from that frame, where, and how the camera follows. Include a fallback image staging plan so the user can switch media. Apply layer and framing rules to image scenes.
+        The app shows shots in order as Scene 1, Scene 2, and so on; read_storyboard lists that number as scene. When the user names a scene by number, they mean that shot. Numbers follow the order, so read the storyboard again after shots are added, removed or moved. Requests from the scene controls say which scenes to move, remove or add; carry them out with edit_storyboard and follow the user's instructions.
         Read the current storyboard before revising it. Reuse the same persistent id for each existing scene in edits and full rewrites. Use a new id only for a new scene. mediumLocked means the user chose the medium. Preserve that choice and use the resulting media returned by the tool in your reply.
 
         FIELDS. action: one or two plain sentences telling the user what happens. picture: the finished frame for an image model: subject, pose, expression, setting, angle, light and where things sit in the frame. Do not name a medium, art style or palette in picture or layers; the app adds the chosen style. Never ask for text in a picture.
