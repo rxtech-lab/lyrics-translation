@@ -5,18 +5,35 @@ protocol DocumentWorkspaceContent: View {
     var title: String { get set }
 }
 
+/// Keep the source binding installed in the detached window's view graph so edits redraw it.
+@MainActor @propertyWrapper struct WorkspaceDocumentBinding<Value>: DynamicProperty {
+    @Binding var source: Value
+    let didEdit: () -> Void
+
+    var wrappedValue: Value {
+        get { source }
+        nonmutating set {
+            source = newValue
+            didEdit()
+        }
+    }
+
+    var projectedValue: Binding<Value> {
+        Binding(get: { wrappedValue }, set: { wrappedValue = $0 })
+    }
+}
+
 /// Each document owns its auxiliary windows and their live bindings.
 @MainActor @Observable final class DocumentWorkspaceWindow<Content: DocumentWorkspaceContent>: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
     @ObservationIgnored weak var documentWindow: NSWindow?
 
-    func trackingDocumentChanges<Value>(to binding: Binding<Value>) -> Binding<Value> {
-        Binding(get: { binding.wrappedValue }, set: { [weak self] value in
-            binding.wrappedValue = value
+    func trackingDocumentChanges<Value>(to binding: Binding<Value>) -> WorkspaceDocumentBinding<Value> {
+        WorkspaceDocumentBinding(source: binding) { [weak self] in
             // A detached hosting window can update the binding without marking the owner for autosave.
             let document = self?.documentWindow?.windowController?.document as? NSDocument
             document?.updateChangeCount(.changeDone)
-        })
+        }
     }
 
     func show(title: String, size: NSSize, content: (NSWindow) -> Content) {

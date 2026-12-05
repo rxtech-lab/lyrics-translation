@@ -80,6 +80,32 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertTrue(library.isVisible)
     }
 
+    @MainActor func testLibraryRefreshesWhenLastItemIsDeletedWithoutAudio() async throws {
+        struct DocumentHost: View {
+            @State var song: Song
+            let open: (Binding<Song>) -> Void
+            var body: some View { Color.clear.onAppear { open($song) } }
+        }
+        var song = Song()
+        song.lyricVideo = LyricVideoScript(track: "Original", files: [:], style: "Legacy", agent: "")
+        let video = LyricVideoWindow()
+        let owner = NSWindow(contentViewController: NSHostingController(rootView: DocumentHost(song: song) { binding in
+            video.open(song: binding, title: "Delete Test", recoveringBoards: .constant([:]))
+        }))
+        owner.isReleasedWhenClosed = false
+        owner.makeKeyAndOrderFront(nil)
+        defer { video.window?.close(); owner.close() }
+
+        let hasAudioButton = { video.window?.toolbar?.items.contains { $0.label == "Choose Audio…" } == true }
+        for _ in 0..<30 where !hasAudioButton() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(hasAudioButton())
+        let host = try XCTUnwrap(video.window?.contentViewController as? NSHostingController<LyricVideoView>)
+        host.rootView.$song.wrappedValue.videoHistory.removeAll()
+        for _ in 0..<30 where hasAudioButton() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(hasAudioButton(), "The library should show the empty state immediately after deletion.")
+        XCTAssertNil(host.rootView.song.lyricVideo)
+    }
+
     /// Deliver a click to this window without moving the system pointer.
     @MainActor private func click(_ view: NSView, at point: NSPoint? = nil, in window: NSWindow) throws {
         let location = view.convert(point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
