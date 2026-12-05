@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 import RxAuthSwift
 
 @MainActor enum LyricAccount {
@@ -125,6 +126,7 @@ final class FlowcyAPIRedirectPolicy: NSObject, URLSessionTaskDelegate {
 
 @MainActor @Observable final class FlowcyClient {
     static let shared = FlowcyClient()
+    private static let mediaLog = Logger(subsystem: "app.rxlab.LyricStudio", category: "FlowcyMedia")
     #if DEBUG
     static let server = URL(string: "http://localhost:3000")!
     #else
@@ -244,9 +246,40 @@ final class FlowcyAPIRedirectPolicy: NSObject, URLSessionTaskDelegate {
         let account = try await credentials()
         guard account.user.id == accountID else { throw FlowcyError("Sign in with the account that started this generation to resume it.") }
         let request = try Self.request(path: path, token: account.token, body: body, key: idempotencyKey)
+        let started = ProcessInfo.processInfo.systemUptime
         let (data, response) = try await session.data(for: request, delegate: FlowcyAPIRedirectPolicy.shared)
+        if let http = response as? HTTPURLResponse, (500..<600).contains(http.statusCode) {
+            let elapsedMS = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            let details = Self.failureLog(request: request, response: http, data: data)
+            Self.mediaLog.error("\(details, privacy: .public) elapsed_ms=\(elapsedMS)")
+        }
         try Self.check(response, data)
         return data
+    }
+
+    /// Only log identifiers and media options. Proxy error pages, prompts, and signed storage URLs can contain private data.
+    static func failureLog(request: URLRequest, response: HTTPURLResponse, data: Data) -> String {
+        func identifier(_ value: String?) -> String {
+            guard let value, value.utf8.count <= 128,
+                  value.wholeMatch(of: /[A-Za-z0-9._\/-]+/) != nil
+            else { return "-" }
+            return value
+        }
+        let route = request.url?.path ?? ""
+        var fields = ["\(request.httpMethod ?? "GET") \(identifier(route))", "host=\(identifier(request.url?.host))", "status=\(response.statusCode)",
+                      "request_key=\(identifier(request.value(forHTTPHeaderField: "Idempotency-Key")))"]
+        if route == "/api/v1/ai/videos", let body = request.httpBody,
+           let options = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            fields.append("model=\(identifier(options["model"] as? String))")
+            if let duration = options["duration_seconds"] as? Int { fields.append("duration_s=\(duration)") }
+            fields.append("first_frame=\(options["first_frame"] != nil)")
+        }
+        struct Reply: Decodable { let code: String? }
+        let reply = data.count <= 16_384 ? try? JSONDecoder().decode(Reply.self, from: data) : nil
+        fields += ["type=\(identifier(response.mimeType))", "code=\(identifier(reply?.code))",
+                   "request_id=\(identifier(response.value(forHTTPHeaderField: "X-Request-ID")))",
+                   "cf_ray=\(identifier(response.value(forHTTPHeaderField: "CF-Ray")))"]
+        return fields.joined(separator: " ")
     }
 
     func chat(modelID: String?, instructions: String, prompt: String, onText: (String) -> Void) async throws -> String {

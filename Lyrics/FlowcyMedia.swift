@@ -54,6 +54,9 @@ struct FlowcyMediaRequest: Codable, Sendable {
     var uploadedFrame: String?
     var submissionFailed: Bool?
 
+    // Older journals alternated this flag on repeated 502s. Either value records a failed attempt.
+    var hasUnconfirmedSubmission: Bool { jobID == nil && submissionFailed != nil }
+
     /// The submitted options. Replays send the same upload, so Flowcy recognizes the original request.
     func submission() throws -> Data {
         guard let uploadedFrame else { return body }
@@ -204,6 +207,10 @@ struct FlowcyMediaJournal: Sendable {
                 } else {
                     if item.jobID == nil {
                         if let frame = item.frame, item.uploadedFrame == nil {
+                            // Some older journals discarded the upload key after a second 502.
+                            guard !item.hasUnconfirmedSubmission else {
+                                throw ArtworkError("The original frame upload is unavailable. Regenerate this clip.")
+                            }
                             progress("Uploading picture…")
                             item.uploadedFrame = try await store(frame, account: item.account, client: client)
                             try save(item)
@@ -212,11 +219,9 @@ struct FlowcyMediaJournal: Sendable {
                         let response: Data
                         do {
                             response = try await client.data(path: "/api/v1/ai/videos", body: item.submission(), idempotencyKey: item.id.uuidString, accountID: item.account)
-                        } catch let failure as FlowcyError where failure.status == 502 && item.frame != nil {
-                            // The first replay finds a job whose answer was lost. If that fails too, no job exists and
-                            // the picture is already deleted, so the next attempt uploads it again.
-                            if item.submissionFailed == true { item.uploadedFrame = nil }
-                            item.submissionFailed = item.submissionFailed != true
+                        } catch let failure as FlowcyError where failure.status == 502 {
+                            // Automatic recovery needs the exact submitted bytes to look up a possibly accepted job.
+                            item.submissionFailed = true
                             try save(item)
                             throw failure
                         }
@@ -225,6 +230,7 @@ struct FlowcyMediaJournal: Sendable {
                               job.poll_url == "/api/v1/jobs/" + job.job_id else { throw ArtworkError("Flowcy returned an invalid job address. Resume this request.") }
                         item.jobID = job.job_id
                         item.pollPath = job.poll_url
+                        item.submissionFailed = nil
                         item.frame = nil
                         try save(item)
                     }

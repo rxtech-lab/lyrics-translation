@@ -172,6 +172,37 @@ import SwiftUI
         }
     }
 
+    /// Changes a character or scene design. Once shots are planned, the change continues in a new storyboard version
+    /// so earlier versions keep the designs their pictures were drawn from. Returns the version it was saved as.
+    @discardableResult
+    func reviseDesign(_ kind: VideoStoryboard.DesignKind, named old: String, name: String, look: String) -> Int? {
+        guard !closed, !isPlanning, !isDrawing else {
+            error = "Wait until the storyboard has finished planning and generating before changing a design."
+            return nil
+        }
+        var next = board
+        do { try next.reviseDesign(kind, named: old, name: name, look: look) } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+        let unchanged = kind == .character ? next.cast == board.cast : next.sceneDesigns == board.sceneDesigns
+        guard !unchanged else { return nil }
+        let affected = Set(next.shots(using: kind, named: name.trimmingCharacters(in: .whitespacesAndNewlines)).map(\.id))
+        failures = failures.filter { !affected.contains($0.key) && $0.key != old }
+        let label = kind == .character ? "character" : "scene"
+        let note = name.trimmingCharacters(in: .whitespacesAndNewlines) == old
+            ? "Changed the \(label) design “\(old)”"
+            : "Changed the \(label) design “\(old)” to “\(name.trimmingCharacters(in: .whitespacesAndNewlines))”"
+        let versions = !board.needsDesignReview
+        update(note, changesPlan: false) { board in
+            if versions { board.startVersion(note) }
+            board.cast = next.cast
+            board.sceneDesigns = next.sceneDesigns
+            board.shots = next.shots
+        }
+        return versions ? board.version : nil
+    }
+
     func unlockMedium(for id: String) {
         guard let index = board.shots.firstIndex(where: { $0.id == id }) else { return }
         update { board in
@@ -252,8 +283,10 @@ import SwiftUI
         guard !closed, let agent, !isPlanning else { return }
         let notes = board.direction.trimmingCharacters(in: .whitespacesAndNewlines)
         let designs = board.needsDesignReview
+        let imported = board.cast.filter { $0.imported != nil }.map(\.name)
+        let reuse = imported.isEmpty ? "" : " The cast already holds characters I imported from earlier videos (\(imported.map { "“\($0)”" }.joined(separator: ", "))). Include them with the exact names and descriptions from read_storyboard so they look the same as before, and add new characters only if the story needs them."
         let task = designs
-            ? "Propose character and scene designs using propose_designs, then wait for my review."
+            ? "Propose character and scene designs using propose_designs, then wait for my review.\(reuse)"
             : "Read the confirmed character and scene designs with read_storyboard and plan the timed shots using write_storyboard."
         let previous = notifiesOnCompletion ? board.report : nil
         if notifiesOnCompletion { AppNotifications.prepare() }
@@ -708,7 +741,7 @@ import SwiftUI
     }
 
     private var stalePortraits: [VideoStoryboard.Character] {
-        imageCast.filter { $0.portrait == nil || $0.portraitKey != board.portraitKey($0) }
+        imageCast.filter { board.currentPortrait($0) == nil }
     }
 
     func isCurrent(_ shot: VideoStoryboard.Shot) -> Bool {
@@ -760,7 +793,7 @@ import SwiftUI
                 drawTask = nil
             }
             do {
-                let resumed = try resumableRequests(snapshot, only: ids, generate: generate, pictureOnly: pictureOnly)
+                let resumed = try resumableRequests(snapshot, only: ids, generate: generate, pictureOnly: pictureOnly, retryingClips: retryingClips)
                 let priorFailures = failures
                 let clips = !generate || pictureOnly ? [] : snapshot.shots.filter { shot in
                     shot.medium == .video && !resumed.clips.contains(shot.id) && (ids?.contains(shot.id) ?? !isCurrent(shot))
@@ -818,7 +851,8 @@ import SwiftUI
     }
     private static func slot(_ shot: String, _ kind: FlowcyMediaRequest.Kind) -> String { "\(kind.rawValue)/\(shot)" }
 
-    private func resumableRequests(_ snapshot: VideoStoryboard, only ids: Set<String>?, generate: Bool, pictureOnly: Bool) throws -> Resumable {
+    private func resumableRequests(_ snapshot: VideoStoryboard, only ids: Set<String>?, generate: Bool, pictureOnly: Bool,
+                                   retryingClips: Bool) throws -> Resumable {
         var result = Resumable()
         // Newest first. A finished older request must never override a newer regeneration.
         for record in try mediaJournal.records() {
@@ -838,6 +872,9 @@ import SwiftUI
             }
             let selected = unfinished.filter { ids?.contains($0.id) ?? true }
             guard !selected.isEmpty, !pictureOnly || record.kind == .image else { continue }
+            // Regeneration uses the current model and uploads the scene's frame under a new request key.
+            // Keep the slot claimed so an older request cannot take its place.
+            if record.kind == .video, retryingClips || (generate && record.hasUnconfirmedSubmission) { continue }
             if let reason = record.failure {
                 if !generate {
                     for shot in selected { failures[shot.id] = reason }

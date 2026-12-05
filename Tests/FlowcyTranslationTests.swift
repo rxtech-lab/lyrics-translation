@@ -98,6 +98,23 @@ private final class FlowcyFixture: URLProtocol, @unchecked Sendable {
 }
 
 final class FlowcyTranslationTests: XCTestCase {
+    @MainActor func testMediaFailureLogForProxyAndApplicationErrors() throws {
+        let url = URL(string: "https://example.test/api/v1/ai/videos?signature=private")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer private", forHTTPHeaderField: "Authorization")
+        request.setValue("clip-123", forHTTPHeaderField: "Idempotency-Key")
+        request.httpBody = Data(#"{"model":"bytedance/seedance-2.5-flash","duration_seconds":4,"prompt":"private","first_frame":{"object_key":"private"}}"#.utf8)
+        for (type, body, code) in [("text/html", "<html>private</html>", "-"),
+                                   ("application/json", #"{"code":"media_unavailable","error":"private"}"#, "media_unavailable")] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 502, httpVersion: nil, headerFields: [
+                "Content-Type": type, "CF-Ray": "abc-HKG", "X-Request-ID": "trace-123"
+            ]))
+            let log = FlowcyClient.failureLog(request: request, response: response, data: Data(body.utf8))
+            XCTAssertEqual(log, "POST /api/v1/ai/videos host=example.test status=502 request_key=clip-123 model=bytedance/seedance-2.5-flash duration_s=4 first_frame=true type=\(type) code=\(code) request_id=trace-123 cf_ray=abc-HKG")
+        }
+    }
+
     @MainActor func testRegeneratingFailedClipsAfterReopeningStoryboard() async throws {
         let storage = InMemoryTokenStorage()
         try storage.saveAccessToken("fixture")

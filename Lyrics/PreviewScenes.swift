@@ -187,10 +187,11 @@ extension Song {
         let next = try FlowcyMediaRequest.video(board: board, shot: shot, model: model.id, provider: model.provider, account: account, startsFromFrame: shot.frame != nil)
         let journal = FlowcyMediaJournal(boardID: video.id, root: VideoArtist.cacheDirectory.appending(path: "FlowcyRenderArtwork/PreviewClips"))
         let request: FlowcyMediaRequest
-        if let saved = try journal.records().first(where: {
-            $0.failure == nil && $0.account == account && $0.body == next.body && $0.scenes.first?.id == shot.id &&
-            $0.scenes.first?.revision == next.scenes.first?.revision
-        }) {
+        let latest = try journal.records().first {
+            $0.account == account && $0.body == next.body && $0.scenes.first?.id == shot.id &&
+            $0.scenes.first?.revision == next.scenes.first?.revision && $0.frameTakeID == next.frameTakeID
+        }
+        if let saved = latest, saved.failure == nil, !saved.hasUnconfirmedSubmission {
             request = saved
         } else {
             try journal.save(next)

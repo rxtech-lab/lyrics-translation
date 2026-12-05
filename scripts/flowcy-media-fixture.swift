@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 
 enum FlowcyCapability { case image, video }
-struct FlowcyModel { let id: String; let provider = "google" }
+struct FlowcyModel { let id: String; let provider: String }
 struct FlowcyError: LocalizedError {
     let status: Int?
     let errorDescription: String?
@@ -11,9 +11,11 @@ struct FlowcyError: LocalizedError {
 @MainActor final class FlowcyClient {
     static let shared = FlowcyClient()
     var account = "fixture-user"
+    var videoModel = "veo-3.1"
     func accountID() async throws -> String { account }
     func selectedModel(_ capability: FlowcyCapability, id: String? = nil) async throws -> FlowcyModel {
-        FlowcyModel(id: id ?? (capability == .video ? "veo-3.1" : "fixture-art"))
+        let model = id ?? (capability == .video ? videoModel : "fixture-art")
+        return FlowcyModel(id: model, provider: model.hasPrefix("bytedance/") ? "gateway" : "google")
     }
     static nonisolated var origin: URL { URL(string: ProcessInfo.processInfo.environment["FLOWCY_FIXTURE_URL"]!)! }
     func data(path: String, body: Data? = nil, idempotencyKey: String? = nil, accountID: String) async throws -> Data {
@@ -125,5 +127,39 @@ struct FlowcyError: LocalizedError {
     }
     let cached = try await artist.paint(legacy) { _, _ in }
     precondition(cached.assets == staged.assets)
+    for switchModel in [false, true] {
+        var retryBoard = generated
+        retryBoard.id = UUID()
+        retryBoard.shots[1].movement += switchModel ? " [retry-switch]" : " [retry-same]"
+        let initial = Studio(retryBoard)
+        initial.redraw("1")
+        await initial.drawTask?.value
+        precondition(initial.failedClipIDs == ["1"])
+        let failed = try initial.mediaJournal.records().first!
+        precondition(failed.jobID == nil && failed.submissionFailed == true)
+        let retry = switchModel ? Studio(initial.board) : initial
+        if switchModel {
+            FlowcyClient.shared.videoModel = "bytedance/seedance-2.5-flash"
+            retry.resumeMedia()
+            await retry.drawTask?.value
+            let recovered = try retry.mediaJournal.records()
+            precondition(recovered.count == 1 && recovered[0].id == failed.id && recovered[0].uploadedFrame == failed.uploadedFrame)
+            var legacy = failed
+            legacy.submissionFailed = false
+            legacy.uploadedFrame = nil
+            try retry.mediaJournal.save(legacy)
+            retry.resumeMedia()
+            await retry.drawTask?.value
+            precondition(retry.failures["1"]?.contains("Regenerate") == true)
+        }
+        retry.regenerateFailedClips(only: "1")
+        await retry.drawTask?.value
+        let requests = try retry.mediaJournal.records()
+        precondition(requests.count == 2 && requests[0].id != failed.id && requests[0].jobID == requests[0].id.uuidString,
+                     "Regenerate Clip must start a new job on the first click")
+        precondition(retry.failedClipIDs.isEmpty && retry.board.hasCurrentClip(retry.board.shots[1]))
+        precondition(retry.board.shots[1].frameTakeID == generated.shots[1].frameTakeID)
+    }
+    print("PASS: failed submissions regenerate with fresh uploads on the same model and after switching models and reopening")
     print("PASS: mixed storyboard sheet, clip recovery, independent 2560×1440 render stills, legacy crop replacement, retry and cache reuse")
 }

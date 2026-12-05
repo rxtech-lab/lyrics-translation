@@ -32,6 +32,9 @@ struct LyricVideoView: DocumentWorkspaceContent {
     private var track: KaraokeTrack { lyricMode == .original ? .original : .translation }
     @State private var direction = ""
     @State private var planningMode = StoryboardPlanningMode.imagesOnly
+    /// Characters imported from earlier videos to seed the next storyboard.
+    @State private var importedCast: [VideoStoryboard.Character] = []
+    @State private var importingCharacters = false
     @State private var imageWorkers = StoryboardImageGeneration().parallelWorkers
     @State private var shotsPerImage = StoryboardImageGeneration().shotsPerImage
     @AppStorage("lyricVideoKind") private var kind = VideoKind.initial
@@ -405,6 +408,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                             TextField("Story", text: $direction, prompt: Text("Two friends, one last summer train…"), axis: .vertical)
                                 .labelsHidden().lineLimit(3...6)
                         }
+                        charactersSection
                         Section {
                             LabeledContent("Director") {
                                 Button(director.wrappedValue.model.isEmpty ? director.wrappedValue.clientDisplayName : "\(director.wrappedValue.clientDisplayName) · \(director.wrappedValue.model)") { configuringDirector = true }
@@ -460,6 +464,61 @@ struct LyricVideoView: DocumentWorkspaceContent {
             if next == .karaoke, lyricMode == .none { lyricMode = .original }
         }
         .sensoryFeedback(.selection, trigger: kind)
+    }
+
+    private var charactersSection: some View {
+        Section {
+            ForEach(importedCast) { person in
+                HStack(spacing: 12) {
+                    Group {
+                        if let data = person.portrait, let image = NSImage(data: data) {
+                            Image(nsImage: image).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "person.crop.square").font(.title2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(person.name).font(.headline)
+                        Text(person.look).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        if let note = importNote(person) {
+                            Label(note, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Button("Remove \(person.name)", systemImage: "minus.circle") {
+                        importedCast.removeAll { $0.name == person.name }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+            }
+            Button("Import Characters…", systemImage: "square.and.arrow.down") { importingCharacters = true }
+                .fileImporter(isPresented: $importingCharacters, allowedContentTypes: [.json], allowsMultipleSelection: true,
+                              onCompletion: importCharacters)
+        } header: {
+            Text("Characters")
+        } footer: {
+            Text("Reuse characters exported from another video. The director keeps their names and descriptions, and their sheets guide every picture so they look the same.")
+        }
+    }
+
+    /// Sheets drawn in another style are not reused; the character is redrawn from its description.
+    private func importNote(_ person: VideoStoryboard.Character) -> String? {
+        guard let imported = person.imported, person.portrait != nil, look.style != .auto,
+              imported.style != VideoStyle.auto.rawValue, imported.style != look.style.rawValue else { return nil }
+        let drawn = VideoStyle(rawValue: imported.style)?.label ?? imported.style
+        return "Drawn in \(drawn). With the \(look.style.label) style, the sheets are redrawn from the description."
+    }
+
+    private func importCharacters(_ result: Result<[URL], Error>) {
+        do {
+            for url in try result.get() {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let file = try CharacterDesignFile(data: Data(contentsOf: url))
+                importedCast = CharacterDesignFile.merge(file.cast, into: importedCast)
+            }
+        } catch { self.error = error.localizedDescription }
     }
 
     private var lookCover: some View {
@@ -653,6 +712,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
         var board = VideoStoryboard(track: lyricMode.rawValue, look: look, direction: direction)
         board.imageModel = storyboardImageModel
         board.planningMode = planningMode
+        board.cast = importedCast
         board.imageGeneration = StoryboardImageGeneration(parallelWorkers: imageWorkers, shotsPerImage: shotsPerImage)
         creating = false
         open(board)

@@ -2,6 +2,7 @@ import AVKit
 import AgentChatUI
 import RxAgentSDK
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The plan beside its chat: every shot as a picture, and the director to change them with.
 struct StoryboardView: View {
@@ -78,11 +79,11 @@ struct StoryboardView: View {
         .sheet(isPresented: $showingDesigns) {
             NavigationStack {
                 StoryboardDesignReview(studio: studio)
-                    .navigationTitle("Storyboard Designs")
+                    .navigationTitle("Characters and Scenes")
                     .toolbar { Button("Done") { showingDesigns = false } }
             }
             .frame(minWidth: 560, idealWidth: 680, minHeight: 480, idealHeight: 640, maxHeight: .infinity)
-            .alert("Storyboard Designs", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
+            .alert("Characters and Scenes", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(studio.error ?? "") }
         }
@@ -170,7 +171,7 @@ struct StoryboardView: View {
                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
                 }
                 if studio.board.sceneDesigns != nil || !studio.board.cast.isEmpty {
-                    Button("View Designs…", systemImage: "paintpalette") { showingDesigns = true }
+                    Button("Characters and Scenes…", systemImage: "person.2.crop.square.stack") { showingDesigns = true }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 340), spacing: 18, alignment: .top)], alignment: .leading, spacing: 22) {
                     ForEach(studio.board.shots) { shot in
@@ -267,6 +268,8 @@ private struct StoryboardDesignReview: View {
     let studio: StoryboardStudio
     @State private var confirming = false
     @State private var selectedCharacter: VideoStoryboard.Character?
+    @State private var editing: DesignTarget?
+    @State private var toast: DesignToast?
 
     var body: some View {
         let board = studio.board
@@ -276,11 +279,12 @@ private struct StoryboardDesignReview: View {
                     HStack(alignment: .firstTextBaseline, spacing: 16) {
                         Text(board.title).font(.largeTitle.bold()).fixedSize()
                         Spacer()
+                        exportButton
                         generateAllButton
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         Text(board.title).font(.largeTitle.bold())
-                        generateAllButton
+                        HStack { exportButton; generateAllButton }
                     }
                 }
                 Text(board.concept).foregroundStyle(.secondary).textSelection(.enabled)
@@ -293,17 +297,28 @@ private struct StoryboardDesignReview: View {
                 if board.cast.isEmpty { Text("This concept has no recurring characters.").foregroundStyle(.secondary) }
                 ForEach(board.cast) { person in
                     VStack(alignment: .leading, spacing: 8) {
-                        Button { selectedCharacter = person } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(person.name).font(.headline)
-                                    Text(person.look).foregroundStyle(.secondary).lineLimit(2)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }.contentShape(Rectangle())
+                        HStack(alignment: .top) {
+                            Button { selectedCharacter = person } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(person.name).font(.headline)
+                                            if board.keepsImportedSheets(person) {
+                                                Text("Imported").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
+                                                    .help("Uses the character sheets from the imported file.")
+                                            }
+                                        }
+                                        Text(person.look).foregroundStyle(.secondary).lineLimit(2)
+                                        usage(.character, person.name)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                }.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            editButton(.character, person.name, look: person.look)
                         }
-                        .buttonStyle(.plain)
                         if board.currentPortrait(person) == nil {
                             Button("Generate Character Design", systemImage: "paintbrush") {
                                 selectedCharacter = person
@@ -325,7 +340,27 @@ private struct StoryboardDesignReview: View {
         .sheet(item: $selectedCharacter) { person in
             CharacterDesignSheet(studio: studio, name: person.name)
         }
+        .sheet(item: $editing) { target in
+            EditDesignSheet(studio: studio, target: target) { version in
+                if let version { toast = DesignToast("Saved as version \(version)") }
+            }
+        }
         .overlay(alignment: .bottom) { ReferenceBatchProgress(studio: studio).padding() }
+        .overlay(alignment: .top) {
+            if let toast {
+                Label(toast.text, systemImage: "checkmark.circle.fill")
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
+                    .padding()
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: toast.id) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        withAnimation { self.toast = nil }
+                    }
+            }
+        }
+        .animation(.default, value: toast)
+        .sensoryFeedback(.success, trigger: toast) { _, shown in shown != nil }
         .safeAreaInset(edge: .bottom) {
             if board.needsDesignReview {
                 HStack {
@@ -344,6 +379,28 @@ private struct StoryboardDesignReview: View {
         }
     }
 
+    private func editButton(_ kind: VideoStoryboard.DesignKind, _ name: String, look: String) -> some View {
+        Button("Edit…", systemImage: "pencil") { editing = DesignTarget(kind: kind, name: name, look: look) }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .disabled(studio.isPlanning || studio.isDrawing)
+            .help(studio.board.needsDesignReview ? "Edit \(name)" : "Edit \(name) in a new storyboard version")
+            .accessibilityLabel("Edit \(name)")
+    }
+
+    @ViewBuilder private func usage(_ kind: VideoStoryboard.DesignKind, _ name: String) -> some View {
+        let count = studio.board.shots(using: kind, named: name).count
+        if !studio.board.shots.isEmpty {
+            Text(count == 0 ? "Not used in any shot" : "Used in \(count) \(count == 1 ? "shot" : "shots")")
+                .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+
+    private var exportButton: some View {
+        ExportCharactersButton(studio: studio, characters: studio.board.cast, filename: studio.board.title.isEmpty ? "Characters" : "\(studio.board.title) Characters",
+                               label: "Export Characters…") { toast = DesignToast($0) }
+    }
+
     private var generateAllButton: some View {
         Button("Generate All References", systemImage: "photo.stack") { studio.generateAllReferences() }
             .disabled(studio.isPlanning || studio.isDrawing || studio.missingReferenceGroups.isEmpty)
@@ -356,10 +413,12 @@ private struct StoryboardDesignReview: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(scene.name).font(.headline)
+                editButton(.scene, scene.name, look: scene.look)
                 RefineReferenceButton(title: scene.name, instructions: scene.referenceInstructions, busy: studio.isPlanning || studio.isDrawing) { notes in
                     studio.generateReference(target, instructions: notes)
                 }
             }
+            usage(.scene, scene.name)
             if let reference {
                 StoryboardPicture(data: reference, key: scene.referenceKey, drawing: studio.drawingDesign == scene.name)
                     .aspectRatio(16 / 9, contentMode: .fit).frame(maxWidth: 460)
@@ -369,6 +428,151 @@ private struct StoryboardDesignReview: View {
             if reference == nil, studio.board.needsDesignReview {
                 Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
                     .disabled(studio.isPlanning || studio.isDrawing)
+            }
+        }
+    }
+}
+
+private struct DesignTarget: Identifiable {
+    let kind: VideoStoryboard.DesignKind
+    let name: String
+    let look: String
+    var id: String { "\(kind == .character ? "character" : "scene")/\(name)" }
+}
+
+struct DesignToast: Equatable {
+    let id = UUID()
+    let text: String
+    init(_ text: String) { self.text = text }
+}
+
+/// Changes one character or scene design. After shot planning, saving continues the storyboard in a new version.
+private struct EditDesignSheet: View {
+    let studio: StoryboardStudio
+    let target: DesignTarget
+    let saved: (Int?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var look = ""
+    @State private var confirming = false
+
+    private var kindLabel: String { target.kind == .character ? "Character" : "Scene" }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedLook: String { look.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var changed: Bool { trimmedName != target.name || trimmedLook != target.look }
+    private var versions: Bool { !studio.board.needsDesignReview }
+    private var affected: Int { studio.board.shots(using: target.kind, named: target.name).count }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                } header: {
+                    Text("Name")
+                } footer: {
+                    if versions, trimmedName != target.name, affected > 0 {
+                        Text("Shots that use “\(target.name)” will use the new name.").foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    TextEditor(text: $look)
+                        .font(.body)
+                        .frame(minHeight: 180)
+                        .accessibilityLabel("Visual description")
+                } header: {
+                    Text(target.kind == .character ? "Look — face, hair, build, wardrobe, colours" : "Look — place, architecture, props, light, time of day")
+                }
+                if versions {
+                    Section {
+                        Label {
+                            Text("Saving creates version \(studio.board.nextVersion) of this storyboard. \(impact) Earlier versions keep their designs and footage.")
+                        } icon: {
+                            Image(systemName: "clock.arrow.circlepath")
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Edit \(kindLabel) Design")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(versions ? "Save as New Version…" : "Save") {
+                        if versions { confirming = true } else { save() }
+                    }
+                    .disabled(!changed || trimmedName.isEmpty || trimmedLook.isEmpty || studio.isPlanning || studio.isDrawing)
+                }
+            }
+            .confirmationDialog("Save “\(trimmedName)” as storyboard version \(studio.board.nextVersion)?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Save as Version \(studio.board.nextVersion)") { save() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(impact)
+            }
+        }
+        .frame(minWidth: 520, idealWidth: 600, minHeight: 460, idealHeight: 560, maxHeight: .infinity)
+        .onAppear {
+            name = target.name
+            look = target.look
+        }
+        .alert("\(kindLabel) Design", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(studio.error ?? "") }
+    }
+
+    private var impact: String {
+        let reference = target.kind == .character ? "Its character sheets" : "Its reference"
+        guard affected > 0 else { return "\(reference) will need redrawing." }
+        return "\(reference) and the \(affected) \(affected == 1 ? "shot" : "shots") that use it will need new pictures."
+    }
+
+    private func save() {
+        let version = studio.reviseDesign(target.kind, named: target.name, name: trimmedName, look: trimmedLook)
+        guard studio.error == nil else { return }
+        saved(version)
+        dismiss()
+    }
+}
+
+/// A character file as a document for the save panel.
+struct CharacterDesignDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(_ file: CharacterDesignFile) throws { data = try file.encoded() }
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
+
+/// Saves characters and their current sheets to a file that a later video can import.
+private struct ExportCharactersButton: View {
+    let studio: StoryboardStudio
+    let characters: [VideoStoryboard.Character]
+    let filename: String
+    let label: String
+    let exported: (String) -> Void
+    @State private var document: CharacterDesignDocument?
+
+    var body: some View {
+        Button(label, systemImage: "square.and.arrow.up") {
+            do { document = try CharacterDesignDocument(CharacterDesignFile(characters, from: studio.board)) }
+            catch { studio.error = error.localizedDescription }
+        }
+        .disabled(characters.isEmpty || studio.isDrawing)
+        .help("Save the character descriptions and sheets so another song's video can reuse them.")
+        .fileExporter(isPresented: Binding(get: { document != nil }, set: { if !$0 { document = nil } }), document: document,
+                      contentType: .json, defaultFilename: "\(filename).lyriccast") { result in
+            switch result {
+            case .success:
+                exported(characters.count == 1 ? "Exported \(characters[0].name)" : "Exported \(characters.count) characters")
+            case .failure(let failure):
+                if (failure as? CocoaError)?.code != .userCancelled { studio.error = failure.localizedDescription }
             }
         }
     }
@@ -394,6 +598,7 @@ private struct CharacterDesignSheet: View {
     let studio: StoryboardStudio
     let name: String
     @Environment(\.dismiss) private var dismiss
+    @State private var toast: DesignToast?
 
     var body: some View {
         NavigationStack {
@@ -416,9 +621,30 @@ private struct CharacterDesignSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle(name)
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem {
+                    ExportCharactersButton(studio: studio, characters: studio.board.cast.filter { $0.name == name }, filename: name,
+                                           label: "Export…") { toast = DesignToast($0) }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
         }
         .frame(minWidth: 620, idealWidth: 900, minHeight: 440, idealHeight: 700, maxHeight: .infinity)
+        .overlay(alignment: .top) {
+            if let toast {
+                Label(toast.text, systemImage: "checkmark.circle.fill")
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
+                    .padding(.top, 60)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: toast.id) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        withAnimation { self.toast = nil }
+                    }
+            }
+        }
+        .animation(.default, value: toast)
+        .sensoryFeedback(.success, trigger: toast) { _, shown in shown != nil }
         .overlay(alignment: .bottom) {
             if studio.referenceProgress != nil {
                 ReferenceBatchProgress(studio: studio).padding()
