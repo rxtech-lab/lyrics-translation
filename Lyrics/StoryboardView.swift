@@ -8,8 +8,14 @@ import UniformTypeIdentifiers
 struct StoryboardView: View {
     @Bindable var studio: StoryboardStudio
     @Binding var director: AgentSetting
+    /// The local copy of the song the video uses, or nil while it plays Apple Music. Lip sync listens to it.
+    var musicFile: URL? = nil
+    var musicName: String? = nil
+    var importMusic: (URL) -> Void = { _ in }
     let openStoryboardSettings: () -> Void
     @State private var selected: String?
+    @State private var lipSyncing: String?
+    @State private var splitting: VideoStoryboard.Shot?
     @State private var openSettingsAfterShot = false
     @State private var showingFailure = false
     @State private var configuringArtwork = false
@@ -21,8 +27,12 @@ struct StoryboardView: View {
     @AppStorage(ArtworkConfiguration.defaultsKey) private var artworkData: Data?
 
     private var usesFlowcyImages: Bool {
+        Self.usesFlowcyImages(studio.board, artworkData: artworkData)
+    }
+
+    static func usesFlowcyImages(_ board: VideoStoryboard, artworkData: Data?) -> Bool {
         let defaultProvider = artworkData.flatMap { try? JSONDecoder().decode(ArtworkConfiguration.self, from: $0) }?.provider
-        return studio.board.look.style.usesArtwork && (studio.board.imageModel?.provider ?? defaultProvider) == .flowcy
+        return board.look.style.usesArtwork && (board.imageModel?.provider ?? defaultProvider) == .flowcy
     }
 
     private var needsCatalog: Bool {
@@ -96,6 +106,13 @@ struct StoryboardView: View {
             }
         }
         .sheet(isPresented: $configuringArtwork) { ArtworkSettingsSheet {} }
+        .sheet(item: Binding(get: { lipSyncing.map(ShotID.init) }, set: { lipSyncing = $0?.id })) { item in
+            LipSyncSheet(studio: studio, shotID: item.id, musicFile: musicFile, musicName: musicName, importMusic: importMusic)
+        }
+        .confirmationDialog("Split this scene?", isPresented: Binding(get: { splitting != nil }, set: { if !$0 { splitting = nil } }),
+                            presenting: splitting) { shot in
+            Button("Split Scene") { studio.split(shot) }
+        } message: { _ in Text("The storyboard places the cut near the midpoint, using a nearby lyric boundary when available.") }
         .sheet(isPresented: $showingDesigns) {
             NavigationStack {
                 StoryboardDesignReview(studio: studio)
@@ -269,6 +286,13 @@ struct StoryboardView: View {
                                     .padding(.horizontal, 8).padding(.vertical, 4).background(.orange, in: Capsule()).padding(8)
                             }
                         }
+                        .overlay(alignment: .bottomTrailing) {
+                            if shot.medium == .video, studio.board.currentTake(of: shot)?.lipSyncedFrom != nil {
+                                Image(systemName: "mouth.fill").font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                    .padding(6).background(.black.opacity(0.55), in: Circle()).padding(8)
+                                    .help("The mouth in this clip follows the vocals.")
+                            }
+                        }
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .overlay {
                             if dropTarget == shot.id {
@@ -293,34 +317,15 @@ struct StoryboardView: View {
             SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: false, usesFlowcyImages: usesFlowcyImages)
         }
         .contextMenu {
-            Button("Copy “Scene \(number)”", systemImage: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("Scene \(number)", forType: .string)
-            }
-            Divider()
-            Group {
-                Button("Move…", systemImage: "arrow.up.arrow.down") {
-                    let shots = studio.board.shots
-                    guard let target = number < shots.count ? shots[number] : shots.dropLast().last else { return }
-                    pending = PendingSceneChange(change: .move(shot.id, to: target.id), anchor: shot.id)
-                }
-                .disabled(studio.board.shots.count < 2)
-                Button("Change Duration…", systemImage: "timer") {
-                    pending = PendingSceneChange(change: .duration(shot.id, seconds: ((shot.end - shot.start) * 2).rounded() / 2), anchor: shot.id)
-                }
-                Divider()
-                Button("Add Scene Before…", systemImage: "plus.rectangle.on.rectangle") {
-                    pending = PendingSceneChange(change: .add(after: nil, before: shot.id), anchor: shot.id)
-                }
-                Button("Add Scene After…", systemImage: "plus.rectangle.on.rectangle") {
-                    pending = PendingSceneChange(change: .add(after: shot.id, before: nil), anchor: shot.id)
-                }
-                Divider()
-                Button("Remove Scene…", systemImage: "trash", role: .destructive) {
-                    pending = PendingSceneChange(change: .remove(shot.id), anchor: shot.id)
+            StoryboardSceneMenu(scene: PreviewScene(shot), scenes: studio.board.shots.map(PreviewScene.init),
+                                canChange: canChangeScenes, canSplit: !studio.isPlanning && !studio.isDrawing, canLipSync: studio.lipSyncSource(for: shot.id) != nil && !studio.drawing.contains(shot.id)) { action in
+                switch action {
+                case .split: splitting = shot
+                case .details: selected = shot.id
+                case .lipSync: lipSyncing = shot.id
+                case .change(let change): pending = PendingSceneChange(change: change, anchor: shot.id)
                 }
             }
-            .disabled(!canChangeScenes)
         }
         .draggable(shot.id) {
             ShotPicture(studio: studio, shot: shot).frame(width: 180).clipShape(RoundedRectangle(cornerRadius: 10))
@@ -383,8 +388,54 @@ struct StoryboardView: View {
     }
 }
 
+enum StoryboardSceneAction {
+    case details, lipSync, split, change(StoryboardStudio.SceneChange)
+}
+
+/// Both surfaces use the displayed scene's stable ID when the menu opens.
+struct StoryboardSceneMenu: View {
+    let scene: PreviewScene
+    let scenes: [PreviewScene]
+    let canChange: Bool
+    let canSplit: Bool
+    let canLipSync: Bool
+    let perform: (StoryboardSceneAction) -> Void
+
+    var body: some View {
+        if let index = scenes.firstIndex(where: { $0.id == scene.id }) {
+            Button("Scene Details…", systemImage: "film") { perform(.details) }
+            Button("Copy “Scene \(index + 1)”", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("Scene \(index + 1)", forType: .string)
+            }
+            if scene.medium == .video {
+                Button("Lip Sync…", systemImage: "mouth") { perform(.lipSync) }.disabled(!canLipSync)
+                Button("Split Scene…", systemImage: "scissors") { perform(.split) }
+                    .disabled(!canSplit || scene.end - scene.start < 3)
+            }
+            Divider()
+            Group {
+                Button("Move…", systemImage: "arrow.up.arrow.down") {
+                    let target = index + 1 < scenes.count ? index + 1 : index - 1
+                    if scenes.indices.contains(target) { perform(.change(.move(scene.id, to: scenes[target].id))) }
+                }
+                .disabled(scenes.count < 2)
+                Button("Change Duration…", systemImage: "timer") {
+                    perform(.change(.duration(scene.id, seconds: ((scene.end - scene.start) * 2).rounded() / 2)))
+                }
+                Divider()
+                Button("Add Scene Before…", systemImage: "plus.rectangle.on.rectangle") { perform(.change(.add(after: nil, before: scene.id))) }
+                Button("Add Scene After…", systemImage: "plus.rectangle.on.rectangle") { perform(.change(.add(after: scene.id, before: nil))) }
+                Divider()
+                Button("Remove Scene…", systemImage: "trash", role: .destructive) { perform(.change(.remove(scene.id))) }
+            }
+            .disabled(!canChange)
+        }
+    }
+}
+
 /// Notes for the director about moving, removing, adding or retiming a scene. The director retimes the neighbouring scenes.
-private struct SceneChangePopover: View {
+struct SceneChangePopover: View {
     let studio: StoryboardStudio
     let cancel: () -> Void
     let send: (StoryboardStudio.SceneChange, String) -> Void
@@ -1153,10 +1204,11 @@ struct StoryboardPicture: View {
 }
 
 /// One shot up close, with a field that asks the director to change just this shot.
-private struct ShotSheet: View {
+struct ShotSheet: View {
     let studio: StoryboardStudio
     let usesFlowcyImages: Bool
     @State var id: String
+    var onDone: (() -> Void)? = nil
     let openStoryboardSettings: () -> Void
     @State private var change = ""
     private struct Editing: Identifiable { let medium: StoryboardMedium; var id: StoryboardMedium { medium } }
@@ -1205,7 +1257,7 @@ private struct ShotSheet: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { if let onDone { onDone() } else { dismiss() } } }
             }
             .navigationTitle(index.map { "Scene \($0 + 1): \(studio.board.shots[$0].title)" } ?? "")
             .sheet(isPresented: $showingFootage) { ShotFootageSheet(studio: studio, shotID: id) }

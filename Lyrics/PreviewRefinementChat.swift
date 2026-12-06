@@ -433,19 +433,39 @@ private struct RefinementProgress: View {
     }
 }
 
-struct PreviewShotStrip: View {
+struct PlayerSceneCanvas<MenuItems: View>: View {
+    let session: MotionVideoPreviewSession
+    let scenes: [PreviewScene]
+    let select: (PreviewScene?) -> Void
+    @ViewBuilder let menuItems: (PreviewScene) -> MenuItems
+
+    private var time: Double { Double(session.frame) / max(1, session.composition?.fps ?? 1) }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            MotionVideoPreview(session: session).aspectRatio(16 / 9, contentMode: .fit)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { select(PreviewScene.current(at: time, in: scenes)) }
+        .contextMenu {
+            if let scene = PreviewScene.atPlayhead(time, in: scenes) { menuItems(scene) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+struct PreviewShotStrip<MenuItems: View>: View {
     let session: MotionVideoPreviewSession
     let scenes: [PreviewScene]
     let chat: PreviewRefinementChat
     @Binding var selected: PreviewScene?
     let seek: (Double) -> Void
+    @ViewBuilder let menuItems: (PreviewScene) -> MenuItems
 
-    static func current(at time: Double, in scenes: [PreviewScene]) -> PreviewScene? {
-        scenes.last(where: { $0.start <= time }) ?? scenes.first
-    }
     var body: some View {
         let time = Double(session.frame) / max(1, session.composition?.fps ?? 1)
-        let currentID = Self.current(at: time, in: scenes)?.id
+        let currentID = PreviewScene.current(at: time, in: scenes)?.id
         let queuedIDs = Set(chat.shots.map(\.id))
         let isRefining = chat.activeMessageID != nil
         let chipShape = RoundedRectangle(cornerRadius: 7)
@@ -488,7 +508,7 @@ struct PreviewShotStrip: View {
                         .accessibilityAddTraits(isCurrent ? .isSelected : [])
                         .accessibilityValue(isQueued ? Text(isRefining ? "Refining" : "Queued for refinement") : Text(""))
                         .contextMenu {
-                            Button("Refine…", systemImage: "pencil") { selected = scene }
+                            menuItems(scene)
                         }
                         .popover(isPresented: Binding(get: { selected?.id == scene.id }, set: { if !$0, selected?.id == scene.id { selected = nil } })) {
                             let item = chat.shots.first { $0.id == scene.id }
@@ -508,6 +528,16 @@ struct PreviewShotStrip: View {
             .onChange(of: currentID, initial: true) { if selected == nil { reader.scrollTo(currentID, anchor: .center) } }
             .onChange(of: selected) { if selected == nil { reader.scrollTo(currentID, anchor: .center) } }
         }
+    }
+}
+
+extension PreviewScene {
+    static func atPlayhead(_ time: Double, in scenes: [PreviewScene]) -> PreviewScene? {
+        scenes.last { $0.start <= time && time < $0.end }
+    }
+
+    static func current(at time: Double, in scenes: [PreviewScene]) -> PreviewScene? {
+        scenes.last(where: { $0.start <= time }) ?? scenes.first
     }
 }
 

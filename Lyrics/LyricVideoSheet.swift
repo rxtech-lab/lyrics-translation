@@ -46,6 +46,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
     @State private var creating = false
     @State private var importingSetupAudio = false
     @State private var showingVersions = false
+    /// Storyboard waiting for the user to choose whether its new video updates the previous one or starts over.
+    @State private var choosingVideoStart: StoryboardStudio?
     @State private var configuringDirector = false
     @State private var configuringStoryboard = false
     @State private var storyboardImageModel: StoryboardImageModel?
@@ -53,6 +55,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
     @State private var useAppleMusic = true
     /// Private copy of the imported audio, so rebuilding never needs the security scope again.
     @State private var audioFile: URL?
+    /// The imported file's own name, shown instead of the private copy's.
+    @State private var audioName: String?
     @State private var pipeline = Pipeline()
     @State private var engine = MotionVideoEngine()
     @State private var project: MotionVideoPreparedProject?
@@ -65,6 +69,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
     @State private var previewChat = PreviewRefinementChat()
     @State private var previewScenes: [PreviewScene] = []
     @State private var selectedScene: PreviewScene?
+    @State private var playerSceneEdit: PlayerSceneEdit?
+    @State private var previewClips: Set<String> = []
     @State private var refiningPreview = false
     @State private var stylingKaraoke = false
     @State private var exporting = false
@@ -233,25 +239,42 @@ struct LyricVideoView: DocumentWorkspaceContent {
                     .disabled(busy)
                 }
             }
+            .sheet(item: $playerSceneEdit) { edit in
+                PlayerSceneEditor(edit: edit, director: director, musicFile: audioFile, musicName: audioName,
+                                  importMusic: importAudio) { applyPlayerEdit(edit) }
+            }
             .sheet(isPresented: $stylingKaraoke) { karaokeStyleSheet }
             .navigationBarBackButtonHidden(busy)
     }
 
     private func storyboardPage(_ studio: StoryboardStudio) -> some View {
-        StoryboardView(studio: studio, director: director) { configuringStoryboard = true }
+        StoryboardView(studio: studio, director: director, musicFile: audioFile, musicName: audioName, importMusic: importAudio) {
+            configuringStoryboard = true
+        }
             .id(studio.id)
             .navigationTitle(studio.board.needsDesignReview ? "Character and Scene Design" : "Storyboard")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    musicMenu
                     storyboardMenus(studio)
                     if !studio.board.shots.isEmpty {
                         Button("Preview Video", systemImage: "play.rectangle") {
                             if let video = studio.savedVideo { openVideo(video) }
-                            else { direct(.create(studio.board)) }
+                            else if Self.updatableVideo(for: studio.board, in: song) != nil { choosingVideoStart = studio }
+                            else { direct(.create(studio.board, .fresh)) }
                         }
                         .disabled(!studio.isReady || !studio.board.problems.isEmpty)
                     }
                 }
+            }
+            .confirmationDialog("Generate Video for the Updated Storyboard",
+                                isPresented: Binding(get: { choosingVideoStart != nil }, set: { if !$0 { choosingVideoStart = nil } }),
+                                titleVisibility: .visible, presenting: choosingVideoStart) { studio in
+                Button("Update Existing Video") { direct(.create(studio.board, .update)) }
+                Button("Create From Scratch") { direct(.create(studio.board, .fresh)) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("A video was made from an earlier version of this storyboard. Update it to keep its lettering and adapt it to the changes, or create a new video from scratch. Both are saved as a new version.")
             }
             .sheet(isPresented: $configuringStoryboard, onDismiss: { artworkConfiguration = .load() }) { storyboardSettings }
             .sheet(isPresented: $choosingLook) { lookSheet }
@@ -282,6 +305,31 @@ struct LyricVideoView: DocumentWorkspaceContent {
         let current = script.flatMap(KaraokeVideoStyle.from)
         return KaraokeVideoStyleSheet(style: current ?? .load(), editing: current != nil, silent: audioFile == nil,
                                makePreview: { try await karaokePreview($0, engine: $1) }) { buildKaraoke($0) }
+    }
+
+    /// Which recording the video plays: Apple Music streams it silently, a local copy can be listened to (lip sync) and exported.
+    private var musicMenu: some View {
+        let local = audioFile != nil
+        return Menu {
+            Button {
+                useAppleMusic = true
+                clearAudio()
+            } label: {
+                Label("Apple Music", systemImage: local ? "applelogo" : "checkmark")
+            }
+            .disabled(!hasAppleMusic)
+            if local {
+                Button {} label: { Label(audioName ?? "Local Music", systemImage: "checkmark") }
+            }
+            Divider()
+            Button(local ? "Choose Other Local Music…" : "Choose Local Music…", systemImage: "folder") { importing = true }
+        } label: {
+            Label(local ? audioName ?? "Local Music" : "Apple Music", systemImage: local ? "music.note" : "applelogo")
+                .labelStyle(.titleAndIcon)
+        }
+        .fixedSize()
+        .help(local ? "The video plays your local copy of the song. Lip sync listens to it." : "The video streams Apple Music. Choose a local copy of the song to lip sync scenes and export with sound.")
+        .disabled(busy)
     }
 
     @ViewBuilder private func storyboardMenus(_ studio: StoryboardStudio) -> some View {
@@ -575,7 +623,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
         var context = previewChat.messages.suffix(12).map(\.context)
         if let session {
             let time = Double(session.frame) / max(1, session.composition?.fps ?? 1)
-            let current = PreviewShotStrip.current(at: time, in: previewScenes)
+            let current = PreviewScene.current(at: time, in: previewScenes)
             let shot = current.map { " in shot “\($0.title)” (\($0.id))" } ?? ""
             context.append("Preview playhead when the user sent this message: \(time.formatted())s\(shot).")
         }
@@ -583,6 +631,53 @@ struct LyricVideoView: DocumentWorkspaceContent {
         refiningPreview = true
         direct(.revise(notes: instruction, shots: previewChat.shots, references: previewChat.references,
                        context: context.joined(separator: "\n")))
+    }
+
+    @ViewBuilder private func playerSceneMenu(_ scene: PreviewScene) -> some View {
+        Button("Refine…", systemImage: "pencil") { selectedScene = scene }.disabled(busy)
+        if let video = script, let family = song.storyboards.first(where: { $0.id == video.storyboardID }),
+           family.snapshot(video.storyboardVersionID) != nil {
+            Divider()
+            StoryboardSceneMenu(scene: scene, scenes: previewScenes, canChange: !busy, canSplit: !busy, canLipSync: previewClips.contains(scene.id)) { action in
+                guard !busy, script?.id == video.id, let session else { return }
+                if appleMusicPreview { MusicPlayback.shared.pause() }
+                Task { try? await session.pause() }
+                do {
+                    playerSceneEdit = try PlayerSceneEdit(video: video, family: family, sceneID: scene.id, action: action,
+                        song: song, title: title, duration: session.composition?.duration ?? previewScenes.last?.end ?? scene.end)
+                } catch { self.error = error.localizedDescription }
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func applyPlayerEdit(_ edit: PlayerSceneEdit) {
+        guard !busy, script?.id == edit.video.id else {
+            edit.studio.error = "Wait for the playing video to finish loading before applying this edit."
+            return
+        }
+        do {
+            var updated = song
+            let board = try edit.saveBoard(in: &updated)
+            let patchedVideo = try edit.videoWithSyncedClip(for: board)
+            song = updated
+            studio?.loadRefinedBoard(board)
+            recoveringBoards[board.id]?.loadRefinedBoard(board)
+            playerSceneEdit = nil
+            lyricMode = VideoLyricMode(rawValue: board.track) ?? lyricMode
+            let returnTime = board.shots.first { $0.id == edit.sceneID }?.start ?? previewScenes.first { $0.id == edit.sceneID }?.start
+            if let patchedVideo {
+                run(status: "Updating lip-synced scene…") {
+                    let data = try await loadSong()
+                    try await present(patchedVideo, data: data, validate: true, startAt: returnTime)
+                    save(patchedVideo)
+                }
+            } else {
+                direct(.create(board, .update, previous: edit.video), startAt: returnTime)
+            }
+        } catch {
+            edit.studio.error = error.localizedDescription
+        }
     }
 
     private func previewPlayer(_ session: MotionVideoPreviewSession) -> some View {
@@ -598,16 +693,11 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 .menuStyle(.borderlessButton).fixedSize().disabled(busy)
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
-            ZStack {
-                Color.black
-                MotionVideoPreview(session: session).aspectRatio(16 / 9, contentMode: .fit)
+            PlayerSceneCanvas(session: session, scenes: previewScenes) { scene in
+                if !busy { selectedScene = scene }
+            } menuItems: { scene in
+                playerSceneMenu(scene)
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard !busy else { return }
-                selectedScene = PreviewShotStrip.current(at: Double(session.frame) / max(1, session.composition?.fps ?? 1), in: previewScenes)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
             .padding(.horizontal, 24)
             .padding(.bottom, 12)
             if !previewScenes.isEmpty {
@@ -616,7 +706,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                         if appleMusicPreview { MusicPlayback.shared.seek(to: time) }
                         try await session.seek(to: Int((time * (session.composition?.fps ?? 1)).rounded(.up)))
                     }
-                }
+                } menuItems: { scene in playerSceneMenu(scene) }
                 .disabled(busy)
                 .padding(.horizontal, 24).padding(.bottom, 12)
             }
@@ -673,11 +763,27 @@ struct LyricVideoView: DocumentWorkspaceContent {
 
     private enum Source { case builtIn, saved(LyricVideoScript) }
     private enum Request {
-        case create(VideoStoryboard)
+        case create(VideoStoryboard, VideoStart, previous: LyricVideoScript? = nil)
         case revise(notes: String, shots: [ShotRefinement], references: [RefinementReference], context: String)
         case repair(String)
     }
     private static let builtInName = "Built-in"
+
+    /// How a storyboard's new video relates to the video made from its earlier version.
+    enum VideoStart {
+        /// Keeps the previous video's lettering, adapting it to the revised plan.
+        case update
+        /// The director writes the lettering anew.
+        case fresh
+    }
+
+    /// The newest video of this storyboard, made from another version, whose lettering a new video can continue.
+    static func updatableVideo(for board: VideoStoryboard, in song: Song) -> LyricVideoScript? {
+        guard board.track != VideoLyricMode.none.rawValue,
+              let video = song.videoHistory.first(where: { $0.storyboardID == board.id }),
+              video.storyboardVersionID != board.versionID, video.files?["video.tsx"] != nil else { return nil }
+        return video
+    }
 
     private func handleAudioImport(_ result: Result<URL, Error>) {
         switch result {
@@ -695,7 +801,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
             let copy = folder.appendingPathComponent("audio." + (url.pathExtension.isEmpty ? "m4a" : url.pathExtension))
             try FileManager.default.copyItem(at: url, to: copy)
             if let audioFile { try? FileManager.default.removeItem(at: audioFile.deletingLastPathComponent()) }
-            audioFile = copy; useAppleMusic = false
+            audioFile = copy; audioName = url.lastPathComponent; useAppleMusic = false
             // Swapping audio keeps the current script; no new agent run is needed.
             if session != nil, let script { build(.saved(script)) }
         } catch { self.error = error.localizedDescription }
@@ -704,6 +810,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
     private func clearAudio() {
         if let audioFile { try? FileManager.default.removeItem(at: audioFile.deletingLastPathComponent()) }
         audioFile = nil
+        audioName = nil
     }
 
     // MARK: Storyboard
@@ -849,7 +956,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
 
     /// Runs the director in a project folder where it creates and edits files with tools, checks its own work,
     /// and gets up to two more turns to fix anything the final check still finds.
-    private func direct(_ request: Request) {
+    private func direct(_ request: Request, startAt: Double? = nil) {
         let setting = director.wrappedValue
         let current = script
         run(status: "Directing with \(setting.clientDisplayName)…",
@@ -864,10 +971,10 @@ struct LyricVideoView: DocumentWorkspaceContent {
             var references: [RefinementReference] = []
             let task: String
             switch request {
-            case .create(var plan):
+            case .create(var plan, let start, let playingVideo):
                 let approved = plan
-                // The newest video of this storyboard, including refinements made after it.
-                let previous = song.videoHistory.first { $0.storyboardID == plan.id }
+                // The newest video of this storyboard, including refinements made after it, unless the user starts over.
+                let previous = playingVideo ?? (start == .update ? song.videoHistory.first { $0.storyboardID == plan.id } : nil)
                 let lettering = previous.flatMap { video in
                     song.storyboards.first { $0.id == plan.id }?.snapshot(video.storyboardVersionID).flatMap { Self.lettering(from: video, madeFrom: $0, for: &plan) }
                 }
@@ -887,7 +994,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                     var video = LyricVideoScript(track: plan.track, files: files, assets: assets, style: "\(plan.title) · \(plan.look.label)",
                                                 agent: "Storyboard", storyboardID: plan.id, storyboardVersionID: plan.versionID)
                     video.note = approved.versionNote
-                    try await present(video, data: data, validate: true)
+                    try await present(video, data: data, validate: true, startAt: startAt)
                     save(video)
                     return
                 }
@@ -898,11 +1005,11 @@ struct LyricVideoView: DocumentWorkspaceContent {
                                                 storyboardID: plan.id, storyboardVersionID: plan.versionID)
                     video.note = approved.versionNote
                     do {
-                        try await present(video, data: data, validate: true)
+                        try await present(video, data: data, validate: true, startAt: startAt)
                         save(video)
                         return
                     } catch {
-                        // The saved lettering no longer runs with this plan, so the director writes it again.
+                        // The saved lettering no longer runs with this plan, so the director adapts it.
                         try Task.checkCancellation()
                         status = "Directing with \(setting.clientDisplayName)…"
                     }
@@ -910,7 +1017,13 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 // Lettering is all the director has to make, so the approved pictures cannot drift from the plan.
                 drawsArtwork = false
                 board = plan
-                task = Self.stageTask(plan)
+                if let previous, let lettering = Self.previousLettering(previous) {
+                    // The director starts from the previous video's lettering and fits it to the revised plan.
+                    files = lettering
+                    task = Self.updateTask(plan)
+                } else {
+                    task = Self.stageTask(plan)
+                }
             case .revise(let notes, _, let pastedReferences, let context):
                 guard let current else { throw MotionVideoError.resource("Create a video before revising it.") }
                 files = try Self.projectFiles(current); assets = current.assets ?? [:]
@@ -1036,7 +1149,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                         }
                     } else {
                         if let note, let current { candidate.follow(current, note: note) } else { candidate.note = plan?.versionNote }
-                        try await present(candidate, data: data)
+                        try await present(candidate, data: data, startAt: startAt)
                         save(candidate)
                     }
                     return
@@ -1188,9 +1301,9 @@ struct LyricVideoView: DocumentWorkspaceContent {
         return duration
     }
 
-    static func storyboardLines(song: Song, mode: VideoLyricMode, duration: Double) throws -> [VideoStoryboard.Lyric] {
+    static func storyboardLines(song: Song, mode: VideoLyricMode, duration: Double, requireTiming: Bool = true) throws -> [VideoStoryboard.Lyric] {
         // A picture-only video can still use the performance as planning context.
-        let lines = try timedLines(song: song, mode: mode == .none ? .both : mode, duration: duration, requireTiming: mode != .none)
+        let lines = try timedLines(song: song, mode: mode == .none ? .both : mode, duration: duration, requireTiming: requireTiming && mode != .none)
         return lines.map { line in
             let held = (line["words"] as? [[String: Any]] ?? []).compactMap { word -> VideoStoryboard.Lyric.Held? in
                 guard let text = word["text"] as? String, let start = word["start"] as? Double, let end = word["end"] as? Double, end - start >= 0.9 else { return nil }
@@ -1283,7 +1396,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
     }
 
     /// Writes the project, optionally test-renders a lyric frame, then swaps in the new preview.
-    private func present(_ candidate: LyricVideoScript, data: SongData, validate: Bool = false,
+    private func present(_ candidate: LyricVideoScript, data: SongData, validate: Bool = false, startAt: Double? = nil,
                          whenReady: ((inout LyricVideoScript) throws -> Void)? = nil) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LyricVideo-" + UUID().uuidString)
         do {
@@ -1303,7 +1416,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
             }
             try Task.checkCancellation()
             let preview = try await engine.makePreviewSession(project: prepared)
-            let frame = refiningPreview ? min(session?.frame ?? 0, max(0, (preview.composition?.durationInFrames ?? 1) - 1)) : 0
+            let requestedFrame = startAt.map { Int(($0 * Double(data.fps)).rounded(.up)) } ?? (refiningPreview ? session?.frame ?? 0 : 0)
+            let frame = min(max(0, requestedFrame), max(0, (preview.composition?.durationInFrames ?? 1) - 1))
             if data.appleMusic, let recording = song.appleMusic {
                 try await MusicPlayback.shared.load(recording)
             }
@@ -1323,7 +1437,16 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 trackChatChanges(for: candidate.id)
             }
             let savedBoard = song.storyboards.first { $0.id == candidate.storyboardID }?.snapshot(candidate.storyboardVersionID)
-            previewScenes = PreviewScenePlan(candidate.files?["storyboard.ts"])?.scenes ?? savedBoard?.shots.map(PreviewScene.init) ?? []
+            let staged = PreviewScenePlan(candidate.files?["storyboard.ts"])
+            previewScenes = staged?.scenes ?? savedBoard?.shots.map(PreviewScene.init) ?? []
+            if let staged {
+                previewClips = Set(staged.shots.compactMap { shot in
+                    guard let clip = shot["clip"]?.stringValue, candidate.assets?[clip] != nil else { return nil }
+                    return shot["id"]?.stringValue
+                })
+            } else {
+                previewClips = Set(savedBoard?.shots.filter { savedBoard?.hasCurrentClip($0) == true }.map(\.id) ?? [])
+            }
             selectedScene = nil
             preview.onEvent = { event in if case .error(let message) = event, !busy { runtimeError = message } }
             project = prepared; session = preview; script = candidate
@@ -1567,6 +1690,22 @@ struct LyricVideoView: DocumentWorkspaceContent {
         \(board.shots.map { "\($0.id) \(String(format: "%.1f–%.1f", $0.start, $0.end)) [\($0.lyrics)] \($0.title): \($0.action)" }.joined(separator: "\n"))
         \(board.direction.isEmpty ? "" : "User notes: \(board.direction)")
         """
+    }
+
+    /// Asks the director to adapt the previous video's lettering to a revised storyboard instead of writing it anew.
+    private static func updateTask(_ board: VideoStoryboard) -> String {
+        """
+        Update the existing music video to the revised storyboard. The files in src/ other than kit.tsx and storyboard.ts hold the lettering written for the previous version of this storyboard; src/kit.tsx and src/storyboard.ts now stage the revised plan.
+        Read the existing files first. Keep their lettering style, typography, colors, layout and animation approach. Make targeted changes with edit_file so the lettering follows the revised shots, timings, lyric areas and look, and remove anything that refers to shots that no longer exist. Rewrite a file only when most of it has to change. Then verify with check_video.
+
+        \(stageTask(board))
+        """
+    }
+
+    /// The previous video's own source files, without the kit and plan that the revised storyboard replaces.
+    private static func previousLettering(_ video: LyricVideoScript) -> [String: String]? {
+        guard let files = video.files, files["video.tsx"] != nil else { return nil }
+        return files.filter { !["kit.tsx", "storyboard.ts"].contains($0.key) }
     }
 
     /// Rules for storyboarded videos, where the kit draws the picture and the director only sets the lyrics.

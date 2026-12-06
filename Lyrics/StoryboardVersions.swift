@@ -18,6 +18,8 @@ extension VideoStoryboard {
         var isFullResolution: Bool?
         /// The picture a clip starts from.
         var sourceTake: UUID?
+        /// The clip whose mouth this clip re-synced to the vocals.
+        var lipSyncedFrom: UUID?
         var mark: Mark?
         var note = ""
     }
@@ -73,6 +75,14 @@ extension VideoStoryboard {
         footage = (footage ?? []) + [take]
         if let requestID { settle(requestID, shotID: shot.id) }
         show(take, at: index)
+    }
+
+    /// Shows a lip-synced copy of the clip a shot shows. It starts from the same picture, so it stays current for the shot.
+    mutating func receiveLipSync(_ data: Data, at index: Int, from source: Take) {
+        receive(data, medium: .video, at: index, provider: "MuseTalk lip sync", sourceTake: source.sourceTake)
+        guard let id = shots[index].clipTakeID, let taken = footage?.firstIndex(where: { $0.id == id }) else { return }
+        footage?[taken].lipSyncedFrom = source.id
+        footage?[taken].prompt = source.prompt
     }
 
     /// Puts saved footage back in its shot together with the prompt that made it. A clip also brings back the picture

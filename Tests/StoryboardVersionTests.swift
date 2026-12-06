@@ -33,11 +33,73 @@ final class StoryboardVersionTests: XCTestCase {
         return board
     }
 
+    @MainActor func testPlayerEditBranchesFromPlayingVersionAndPatchesOnlyItsClip() throws {
+        var family = legacyBoard()
+        family.adoptFootage()
+        var assets = [String: Data]()
+        try family.addClips(to: &assets)
+        let first = VideoStoryboard.clipFilename(index: 0)
+        let second = VideoStoryboard.clipFilename(index: 1)
+        let source = try family.source([:]).replacingOccurrences(of: second, with: first)
+        let files = ["storyboard.ts": source, "video.tsx": "custom lettering", "kit.tsx": "custom kit"]
+        let playing = LyricVideoScript(track: family.track, files: files, assets: assets, style: "Old cut",
+                                      agent: "Director", storyboardID: family.id)
+        family.startVersion("Later plan")
+        family.shots[1].title = "Newer scene title"
+        let laterID = family.versionID
+        var song = Song()
+        song.storyboards = [family]
+        song.videoHistory = [playing]
+
+        let edit = try PlayerSceneEdit(video: playing, family: family, sceneID: "shot-1", action: .lipSync, song: song, title: "", duration: 12)
+        XCTAssertEqual(edit.studio.board.shots[1].title, "Shot 1")
+        XCTAssertFalse(edit.changed)
+        let take = try XCTUnwrap(edit.studio.lipSyncSource(for: "shot-1"))
+        XCTAssertEqual(take.data, assets[first], "Edit the footage actually used in the playing script.")
+        let synced = Data([9, 8, 7])
+        try edit.studio.useLipSync(synced, shotID: "shot-1", source: take.id)
+        XCTAssertEqual(song.storyboards[0].versionID, laterID)
+        let revised = try edit.saveBoard(in: &song)
+        let video = try XCTUnwrap(edit.videoWithSyncedClip(for: revised))
+        XCTAssertEqual(revised.snapshot(laterID)?.shots[1].title, "Newer scene title")
+        XCTAssertEqual(revised.snapshot(nil)?.shots[1].title, "Shot 1")
+        XCTAssertEqual(video.storyboardVersionID, revised.versionID)
+        XCTAssertNotEqual(video.id, playing.id)
+        XCTAssertEqual(video.files?["video.tsx"], files["video.tsx"])
+        let plan = try XCTUnwrap(PreviewScenePlan(video.files?["storyboard.ts"]))
+        XCTAssertEqual(plan.shots[0]["clip"]?.stringValue, first)
+        let patched = try XCTUnwrap(plan.shots[1]["clip"]?.stringValue)
+        XCTAssertNotEqual(patched, first)
+        XCTAssertEqual(video.assets?[patched], synced)
+        XCTAssertEqual(video.assets?[first], assets[first])
+        XCTAssertEqual(song.videoHistory[0].files, playing.files)
+    }
+
+    @MainActor func testPlayerSplitAndSceneBoundaries() throws {
+        let board = legacyBoard()
+        let scenes = board.shots.map(PreviewScene.init)
+        XCTAssertEqual(PreviewScene.atPlayhead(3.99, in: scenes)?.id, scenes[0].id)
+        XCTAssertEqual(PreviewScene.atPlayhead(4, in: scenes)?.id, scenes[1].id)
+        XCTAssertNil(PreviewScene.atPlayhead(4, in: [scenes[0], scenes[2]]))
+        XCTAssertNil(PreviewScene.atPlayhead(12, in: scenes))
+        let playing = LyricVideoScript(track: board.track, files: [:], style: "", agent: "", storyboardID: board.id)
+        var song = Song()
+        song.videoHistory = [playing]
+        song.storyboards = [board]
+        let edit = try PlayerSceneEdit(video: playing, family: board, sceneID: scenes[1].id, action: .split, song: song, title: "", duration: 12)
+        edit.studio.split(edit.studio.board.shots[1])
+        XCTAssertEqual(song.storyboards[0].shots.count, 3)
+        let revised = try edit.saveBoard(in: &song)
+        XCTAssertEqual(revised.shots.map(\.start), [0, 4, 6, 8])
+        XCTAssertEqual(revised.snapshot(nil)?.shots.map(\.start), [0, 4, 8])
+        XCTAssertNil(try edit.videoWithSyncedClip(for: revised))
+    }
+
     @MainActor func testPreviewQueuesShotsFromThePlayingVersion() throws {
         let plan = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:])))
         let scenes = plan.scenes
-        XCTAssertEqual(PreviewShotStrip.current(at: 3.99, in: scenes)?.id, "shot-0")
-        XCTAssertEqual(PreviewShotStrip.current(at: 4, in: scenes)?.id, "shot-1")
+        XCTAssertEqual(PreviewScene.current(at: 3.99, in: scenes)?.id, "shot-0")
+        XCTAssertEqual(PreviewScene.current(at: 4, in: scenes)?.id, "shot-1")
         let chat = PreviewRefinementChat()
         XCTAssertFalse(chat.canSend)
         chat.queue(ShotRefinement(scene: scenes[1], medium: .video))
@@ -464,6 +526,28 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertEqual(plan.shots[1].effects, ["lyric-shake"])
         plan.shots[1].start += 1
         XCTAssertNil(LyricVideoView.lettering(from: video, madeFrom: version, for: &plan))
+    }
+
+    @MainActor func testRevisedStoryboardOffersToUpdateItsPreviousVideo() {
+        let first = legacyBoard()
+        var song = Song()
+        song.storyboards = [first]
+        XCTAssertNil(LyricVideoView.updatableVideo(for: first, in: song), "Without a video there is nothing to update")
+        let video = LyricVideoScript(track: first.track, files: ["video.tsx": "lettering"], style: "First", agent: "Director",
+                                     storyboardID: first.id, storyboardVersionID: first.versionID)
+        song.videoHistory = [video]
+        XCTAssertNil(LyricVideoView.updatableVideo(for: first, in: song), "The same version opens its own video")
+
+        var revised = first
+        revised.startVersion("Moved a cut")
+        revised.shots[1].start += 1
+        XCTAssertEqual(LyricVideoView.updatableVideo(for: revised, in: song)?.id, video.id)
+
+        var pictureOnly = revised
+        pictureOnly.track = VideoLyricMode.none.rawValue
+        XCTAssertNil(LyricVideoView.updatableVideo(for: pictureOnly, in: song), "A video without lyrics has no lettering to keep")
+        song.videoHistory = [LyricVideoScript(track: first.track, files: [:], style: "Empty", agent: "Director", storyboardID: first.id)]
+        XCTAssertNil(LyricVideoView.updatableVideo(for: revised, in: song), "A video without lettering files cannot be updated")
     }
 
     func testDocumentStoresSharedMediaOnce() throws {

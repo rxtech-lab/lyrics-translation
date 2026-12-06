@@ -127,6 +127,40 @@ import SwiftUI
         update("Reused footage in “\(shot.title)”") { $0.use(take.id, at: index) }
     }
 
+    // MARK: Lip sync
+
+    /// The clip a shot shows, which lip sync starts from.
+    func lipSyncSource(for shotID: String) -> VideoStoryboard.Take? {
+        guard let shot = board.shots.first(where: { $0.id == shotID }), shot.medium == .video, board.hasCurrentClip(shot) else { return nil }
+        return board.take(shot.clipTakeID)
+    }
+
+    /// Song times of the original lyrics' timed words between `start` and `end`, merged across short breaths.
+    /// Nil when the song has no word timing.
+    func sungRanges(from start: Double, to end: Double) -> [ClosedRange<Double>]? {
+        let words = song.wrappedValue.lines.flatMap { TimedWord.resolve($0.originalTiming ?? []).compactMap { $0 } }.sorted { $0.lowerBound < $1.lowerBound }
+        guard !words.isEmpty else { return nil }
+        var merged: [ClosedRange<Double>] = []
+        for word in words where word.upperBound > start && word.lowerBound < end {
+            if let last = merged.last, word.lowerBound - last.upperBound < 0.25 {
+                merged[merged.count - 1] = last.lowerBound ... max(last.upperBound, word.upperBound)
+            } else {
+                merged.append(word)
+            }
+        }
+        return merged
+    }
+
+    /// Shows the lip-synced clip in its shot. Fails if the shot moved on to another clip meanwhile.
+    func useLipSync(_ data: Data, shotID: String, source: UUID) throws {
+        guard !closed, let index = board.shots.firstIndex(where: { $0.id == shotID }), let take = board.take(source),
+              board.shots[index].clipTakeID == source, !drawing.contains(shotID) else {
+            throw ArtworkError("This scene shows another clip now. Lip sync it again.")
+        }
+        failures[shotID] = nil
+        update("Lip-synced “\(board.shots[index].title)”") { $0.receiveLipSync(data, at: index, from: take) }
+    }
+
     /// Throws away the marked footage in a new version and generates only those shots.
     func applyMarks() {
         guard !closed, !isPlanning, !isDrawing, !board.markedShots.isEmpty else { return }
