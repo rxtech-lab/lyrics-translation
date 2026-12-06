@@ -124,7 +124,7 @@ final class StoryboardPlanningTests: XCTestCase {
         var selection: PreviewScene?
         var seek: Double?
         let root = PreviewShotStrip(session: MotionVideoPreviewSession(), scenes: [first, second],
-                                    chat: PreviewRefinementChat(), selected: Binding(get: { selection }, set: { selection = $0 })) { seek = $0 }
+                                    chat: PreviewRefinementChat(), selected: Binding(get: { selection }, set: { selection = $0 }), seek: { seek = $0 }) { _ in EmptyView() }
         let host = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: host)
         window.isReleasedWhenClosed = false
@@ -137,6 +137,75 @@ final class StoryboardPlanningTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(seek, second.start)
         XCTAssertNil(selection)
+    }
+
+    @MainActor func testRightClickOnAnotherPlayerSceneTargetsThatChip() async throws {
+        let scenes = [
+            PreviewScene(VideoStoryboard.Shot(id: "a", start: 0, end: 8, title: "First scene")),
+            PreviewScene(VideoStoryboard.Shot(id: "b", start: 8, end: 16, title: "Second scene", userMedium: .video))
+        ]
+        var target: String?
+        let root = PreviewShotStrip(session: MotionVideoPreviewSession(), scenes: scenes, chat: PreviewRefinementChat(),
+                                    selected: .constant(nil), seek: { _ in XCTFail("Right-click should not seek.") }) { scene in
+            StoryboardSceneMenu(scene: scene, scenes: scenes, canChange: true, canSplit: true, canLipSync: true) { action in
+                if case .lipSync = action { target = scene.id }
+            }
+        }
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 400, height: 52))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        let menu = try contextualMenu(at: NSPoint(x: 150, y: host.view.bounds.midY), in: host.view, window: window)
+        menu.update()
+        let titles = Set(menu.items.map(\.title))
+        for command in ["Scene Details…", "Copy “Scene 2”", "Lip Sync…", "Split Scene…", "Move…", "Change Duration…",
+                        "Add Scene Before…", "Add Scene After…", "Remove Scene…"] {
+            XCTAssertTrue(titles.contains(command), command)
+        }
+        let lipSync = menu.indexOfItem(withTitle: "Lip Sync…")
+        if lipSync >= 0 { menu.performActionForItem(at: lipSync) }
+        XCTAssertEqual(target, "b")
+    }
+
+    @MainActor private func contextualMenu(at point: NSPoint, in hostView: NSView, window: NSWindow) throws -> NSMenu {
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: hostView.convert(point, to: nil),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        var responder = hostView.hitTest(point)
+        var context: NSMenu?
+        while let view = responder, context == nil {
+            context = view.menu(for: event)
+            responder = view.superview
+        }
+        return try XCTUnwrap(context)
+    }
+
+    @MainActor func testRightClickOnVideoCanvasUsesSceneAtPlayhead() async throws {
+        let scene = PreviewScene(VideoStoryboard.Shot(id: "intro", start: 0, end: 4, title: "Opening"))
+        var action: StoryboardStudio.SceneChange?
+        let canvas = PlayerSceneCanvas(session: MotionVideoPreviewSession(), scenes: [scene], select: { _ in }) { target in
+            StoryboardSceneMenu(scene: target, scenes: [scene], canChange: true, canSplit: true, canLipSync: false) { selected in
+                if case .change(let change) = selected { action = change }
+            }
+        }
+        let host = NSHostingController(rootView: canvas)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 640, height: 360))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        let menu = try contextualMenu(at: NSPoint(x: host.view.bounds.midX, y: host.view.bounds.midY), in: host.view, window: window)
+        menu.update()
+        XCTAssertNil(menu.item(withTitle: "Lip Sync…"))
+        XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Move…")).isEnabled)
+        let retime = menu.indexOfItem(withTitle: "Change Duration…")
+        XCTAssertGreaterThanOrEqual(retime, 0)
+        if retime >= 0 { menu.performActionForItem(at: retime) }
+        XCTAssertEqual(action, .duration("intro", seconds: 4))
     }
 
     @MainActor func testLyricSelectionInStoryboardAndVideo() throws {

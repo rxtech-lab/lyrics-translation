@@ -108,6 +108,7 @@ final class MotionVideoEngine {
         previewSessions[project.directory]?.dispose()
         previewSessions[project.directory] = session
         session.observeRenderingErrors()
+        session.observeFrames()
         return session
     }
 
@@ -400,10 +401,15 @@ final class MotionVideoPreviewSession {
     private var ratePlayback: Task<Void, Never>?
     private var disposed = false
     private static let log = Logger(subsystem: "app.rxlab.LyricStudio", category: "VideoPreview")
+    /// Instruments: add the os_signpost instrument and filter by this subsystem to see one event per shown frame.
+    private static let signposter = OSSignposter(subsystem: "app.rxlab.LyricStudio", category: "VideoPreview")
     @ObservationIgnored private var diagnostics: Task<Void, Never>?
+    @ObservationIgnored private var stats = MotionVideoPreviewStats()
 
     init() {
-        player = MotionPlayer(configuration: .init(scale: 1, backend: .gpu, cacheBytes: 96 << 20))
+        // Lyric scripts do their layout and storyboard work at module level, which used to rerun for
+        // every frame (~50 ms). Preview keeps module state; exports still evaluate each frame fresh.
+        player = MotionPlayer(configuration: .init(scale: 1, backend: .gpu, cacheBytes: 96 << 20, retainsModules: true))
         player.loops = false
     }
 
@@ -470,15 +476,33 @@ final class MotionVideoPreviewSession {
     private func logPlayback() {
         diagnostics?.cancel()
         guard let composition else { return }
-        Self.log.info("Playback started: \(composition.width)x\(composition.height), target \(composition.fps) fps, speed \(self.rate)x")
+        let configuration = player.configuration
+        Self.log.info("Playback started: \(composition.width)x\(composition.height) at \(configuration.scale)x, target \(composition.fps) fps, speed \(self.rate)x, \(configuration.backend.rawValue, privacy: .public), retained modules \(configuration.retainsModules)")
+        stats.reset(at: ProcessInfo.processInfo.systemUptime)
         diagnostics = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 guard let self, self.playing else { return }
-                guard let frame = self.player.displayedFrame else { continue }
-                let live = self.player.liveFPS.map { String(format: "%.1f", $0) } ?? "unavailable"
-                Self.log.debug("Preview: live \(live, privacy: .public) fps, render \(frame.renderMs, format: .fixed(precision: 1)) ms, shown frame \(frame.frame), playhead \(self.frame)")
+                let summary = self.stats.summary(now: ProcessInfo.processInfo.systemUptime, targetFPS: composition.fps * self.rate)
+                self.stats.reset(at: ProcessInfo.processInfo.systemUptime)
+                Self.log.info("Preview: \(summary, privacy: .public)")
             }
+        }
+    }
+
+    /// Records every newly shown frame while playing, for the periodic summary and Instruments.
+    fileprivate func observeFrames() {
+        guard !disposed else { return }
+        if playing, let shown = player.displayedFrame {
+            if stats.record(shown, playhead: player.currentFrame) {
+                let timings = shown.timings
+                Self.signposter.emitEvent("Frame", "\(shown.frame) total \(shown.renderMs, format: .fixed(precision: 1)) ms js \(timings.javascript.total, format: .fixed(precision: 1)) paint \(timings.paint, format: .fixed(precision: 1)) readback \(timings.readback, format: .fixed(precision: 1))")
+            }
+        }
+        withObservationTracking {
+            _ = player.displayedFrame
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeFrames() }
         }
     }
 
@@ -493,6 +517,56 @@ final class MotionVideoPreviewSession {
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeRenderingErrors() }
         }
+    }
+}
+
+/// Per-stage preview timings over one logging window.
+struct MotionVideoPreviewStats {
+    private var start = 0.0
+    private var lastFrame: Int?
+    private var shown = 0
+    private var reused = 0
+    private var skipped = 0
+    private var totals: [Double] = []
+    private var modules = 0.0, react = 0.0, settle = 0.0, commit = 0.0, bridge = 0.0, paint = 0.0, readback = 0.0
+
+    mutating func reset(at time: Double) {
+        let last = lastFrame
+        self = MotionVideoPreviewStats()
+        start = time
+        lastFrame = last
+    }
+
+    /// Returns whether `frame` is new: repeated deliveries of the same frame are ignored.
+    mutating func record(_ frame: MotionFrame, playhead: Int) -> Bool {
+        guard frame.frame != lastFrame else { return false }
+        if let lastFrame, frame.frame > lastFrame + 1 { skipped += frame.frame - lastFrame - 1 }
+        lastFrame = frame.frame
+        shown += 1
+        totals.append(frame.renderMs)
+        let timings = frame.timings
+        if timings.reusedImage { reused += 1 }
+        modules += timings.javascript.modules
+        react += timings.javascript.render
+        settle += timings.javascript.settle
+        commit += timings.javascript.commit
+        bridge += timings.javascript.bridge
+        paint += timings.paint
+        readback += timings.readback
+        return true
+    }
+
+    func summary(now: Double, targetFPS: Double) -> String {
+        let elapsed = max(now - start, 0.001)
+        guard shown > 0 else { return String(format: "no new frames in %.1f s (target %.0f fps)", elapsed, targetFPS) }
+        let count = Double(shown)
+        let sorted = totals.sorted()
+        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]
+        return String(format: "%.1f fps shown (target %.0f), %d skipped, %d reused · render avg %.1f / p95 %.1f ms · "
+                      + "JS modules %.1f react %.1f settle %.1f commit %.1f bridge %.1f · paint %.1f · readback %.1f ms",
+                      count / elapsed, targetFPS, skipped, reused, totals.reduce(0, +) / count, p95,
+                      modules / count, react / count, settle / count, commit / count, bridge / count,
+                      paint / count, readback / count)
     }
 }
 

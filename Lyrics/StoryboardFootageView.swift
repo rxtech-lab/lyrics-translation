@@ -269,8 +269,10 @@ struct ShotFootageSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 TakePicture(take: take).frame(width: 150)
                     .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(isShown ? Color.accentColor : .clear, lineWidth: 3) }
-                if isCurrent { Label("In use", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.tint) }
-                else if let mark = take.mark {
+                if isCurrent { Label(take.lipSyncedFrom == nil ? "In use" : "In use · Lip-synced", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.tint) }
+                else if take.lipSyncedFrom != nil, take.mark == nil {
+                    Label("Lip-synced", systemImage: "mouth").font(.caption).foregroundStyle(.secondary)
+                } else if let mark = take.mark {
                     Label(mark == .refine ? take.note : "Thrown away", systemImage: mark == .refine ? mark.icon : "trash")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(width: 150, alignment: .leading)
                 } else {
