@@ -135,6 +135,7 @@ extension Song {
     /// The clip model captured when the refinement started. Nil when no compatible model was chosen.
     var videoChoice: VideoChoice?
     var onMediaBlocked: ((String) -> Void)?
+    var onLocalClipProgress: ((LocalClipProgress?) -> Void)?
 
     func convert(id: String, to medium: StoryboardMedium, movement: String, in workspace: VideoWorkspace) async throws {
         let source = workspace.files()["storyboard.ts"]
@@ -214,9 +215,12 @@ extension Song {
         let fps = mapping?.settings.fps ?? 16
         let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
         let startFrame = mapping?.inputs.contains(.startFrame) == true ? shot.frame : nil
+        defer { onLocalClipProgress?(nil) }
         let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480,
-                                                   frames: frames, fps: fps, startFrame: startFrame) { message in
-            Task { @MainActor in progress(message) }
+                                                   frames: frames, fps: fps, startFrame: startFrame,
+                                                   showPreview: onLocalClipProgress != nil) { update in
+            progress(update.label)
+            onLocalClipProgress?(update)
         }
         return ("clip-\(UUID().uuidString).mp4", clip.mp4)
     }

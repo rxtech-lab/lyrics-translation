@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import LyricStudio
 
@@ -7,6 +8,69 @@ import XCTest
 final class LocalModelLiveTests: XCTestCase {
     private func requireLive() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["LOCAL_MODELS_VERIFY_LIVE"] == "1")
+    }
+
+    /// Requires the downloaded GGUF package and engine. Run with TEST_RUNNER_MINIMAX_VERIFY_INSTALLED=1.
+    func testInstalledMiniMaxReadinessAndFirstFrameGeneration() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MINIMAX_VERIFY_INSTALLED"] == "1")
+        let library = LocalModelLibrary.shared
+        let record = try XCTUnwrap(library.miniMaxH3Package)
+        XCTAssertTrue(record.installed)
+        library.check(record.id, [.video])
+        // check schedules its work on the main actor. Wait for this run's result even if a prior check passed.
+        let previous = record.readiness[.video]?.checked
+        let deadline = ContinuousClock.now + .seconds(900)
+        while library.record(record.ref)?.readiness[.video]?.checked == previous {
+            guard ContinuousClock.now < deadline else {
+                library.cancel(record.id)
+                return XCTFail("Timed out checking the installed MiniMax package")
+            }
+            try await Task.sleep(for: .seconds(1))
+        }
+        let checked = try XCTUnwrap(library.record(record.ref))
+        let result = try XCTUnwrap(library.readiness(checked, .video))
+        guard result.state == .ready else { return XCTFail(result.reason ?? "Video check failed") }
+        let start = try LocalFrames.syntheticFrame(layout: 0, width: 256, height: 128)
+        let output = try await LocalGeneration.video(record.ref, prompt: "The red ball rolls across the table.",
+                                                     width: 256, height: 128, frames: 5, seed: Int.random(in: 1...999_999), startFrame: start)
+        let clip = try await EngineVideo.inspect(output.mp4)
+        XCTAssertEqual(clip.frames, 5)
+        XCTAssertTrue(clip.hasAudio)
+    }
+
+    func testInstalledMiniMaxReportsPreviewAndWrittenFrames() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MINIMAX_VERIFY_INSTALLED"] == "1")
+        let model = try XCTUnwrap(LocalModelLibrary.shared.miniMaxH3Package)
+        var sawSamplingPreview = false
+        var saved: [Int] = []
+        // H3 rounds the requested 12 frames to 22. Bypass the cache to exercise live progress.
+        let clip = try await LocalGeneration.video(model.ref, prompt: "A ball rolls across a table.",
+                                                   width: 128, height: 96, frames: 12, checking: true, showPreview: true) { update in
+            XCTAssertEqual(update.frames, 22)
+            switch update.phase {
+            case let .sampling(done, total):
+                if update.picture != nil { sawSamplingPreview = true }
+                if done == total / 2, update.picture != nil { self.attachPreview(update, name: "Denoising") }
+            case .saving(let count):
+                XCTAssertNotNil(update.picture)
+                saved.append(count)
+                if count == update.frames / 2 { self.attachPreview(update, name: "Saving frames") }
+            default: break
+            }
+        }
+        let inspection = try await EngineVideo.inspect(clip.mp4)
+        XCTAssertEqual(inspection.frames, 22)
+        XCTAssertTrue(sawSamplingPreview)
+        XCTAssertEqual(saved, Array(1...inspection.frames))
+    }
+
+    private func attachPreview(_ update: LocalClipProgress, name: String) {
+        let renderer = ImageRenderer(content: LocalClipProgressOverlay(progress: update).frame(width: 320, height: 180))
+        guard let image = renderer.nsImage else { return XCTFail("Could not render the clip progress overlay") }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     func testSearchAndPinnedRepositories() async throws {

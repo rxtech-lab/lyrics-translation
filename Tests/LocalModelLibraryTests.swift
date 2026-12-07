@@ -79,6 +79,47 @@ final class LocalModelLibraryTests: XCTestCase {
         XCTAssertEqual(names, ["model-Q4_0.gguf", "model-Q8_0.gguf", "Full repository"])
     }
 
+    func testOriginalMiniMaxCheckpointsAreDistinctFromStandaloneWeights() {
+        let repo = "minimaxai/minimax-h3"
+        let fl2va = LocalModelFile(path: "FL2VA/transformer/model-00001-of-00013.safetensors", size: nil, sha256: nil)
+        let ref2va = LocalModelFile(path: "Ref2VA/transformer/model-00001-of-00013.safetensors", size: nil, sha256: nil)
+        let original = LocalModelFile(path: "transformer_ref/model-00001-of-00014.safetensors", size: nil, sha256: nil)
+        let standalone = LocalModelFile(path: "minimax_h3_fl2va-Q4_K_M.gguf", size: nil, sha256: nil)
+
+        XCTAssertTrue(LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repo, files: [fl2va]))
+        XCTAssertTrue(LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repo, files: [ref2va]))
+        XCTAssertTrue(LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repo, files: [original]))
+        XCTAssertFalse(LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repo, files: [standalone]))
+        XCTAssertFalse(LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: "other/video-model", files: [fl2va]))
+    }
+
+    func testMiniMaxQuantizedVariantIncludesVerifiedComponentsAndNativeVideoSettings() throws {
+        let repository = HubRepository(id: LocalModelPlanner.miniMaxH3GGUFRepository, revision: "h3-revision",
+                                       pipelineTag: "image-to-video", gated: false, libraryName: nil, tags: [],
+                                       files: [.init(path: "minimax_h3_fl2va_pruned-Q4_K_M.gguf", size: 11_420_663_904, sha256: "h3")],
+                                       card: nil, configuration: nil)
+        let plan = try XCTUnwrap(LocalModelPlanner.variants(of: repository).first)
+        XCTAssertEqual(plan.name, LocalModelPlanner.miniMaxH3Variant)
+        XCTAssertEqual(plan.bytes, 19_135_095_720)
+        XCTAssertTrue(plan.files.allSatisfy { $0.sha256 != nil })
+        let ref = LocalModelRef(repo: repository.id, revision: repository.revision, variant: plan.name)
+        XCTAssertEqual(plan.files.map { $0.downloadSource(fallback: ref).repo },
+                       [repository.id, "PrunaAI/P-Image-OSS-Comfy", "Comfy-Org/MiniMax-H3", "Comfy-Org/MiniMax-H3"])
+        XCTAssertEqual(LocalModelFile(path: "old.gguf", size: 1).downloadSource(fallback: ref).revision, "h3-revision")
+
+        let mapping = try XCTUnwrap(plan.mapping)
+        XCTAssertNil(mapping.problem(installed: Set(plan.files.map(\.path))))
+        XCTAssertEqual(Set(mapping.components.map(\.flag)), [.diffusionModel, .llm, .vae, .audioVAE])
+        XCTAssertEqual(mapping.inputs, [.startFrame])
+        XCTAssertTrue(mapping.settings.clipOnCPU)
+        let size = mapping.videoParameters(width: 833, height: 465, frames: 33, fps: 16)
+        XCTAssertEqual(size.width, 864)
+        XCTAssertEqual(size.height, 480)
+        XCTAssertEqual(size.frames, 39)
+        XCTAssertEqual(size.fps, 24)
+        XCTAssertEqual(mapping.videoParameters(width: 832, height: 480, frames: 5, fps: nil).frames, 5)
+    }
+
     // MARK: Mappings
 
     private func mapping(_ components: [EngineMapping.Component], operations: Set<MediaOperation> = [.textToImage],

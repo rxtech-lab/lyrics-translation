@@ -2,7 +2,7 @@ name: macOS Build
 
 on:
   push:
-    branches: ['**']
+    branches: ["**"]
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -32,7 +32,7 @@ jobs:
       - name: Build macOS app
         env:
           # MotionSwift's upstream test fixtures are not needed by the app.
-          GIT_LFS_SKIP_SMUDGE: '1'
+          GIT_LFS_SKIP_SMUDGE: "1"
         run: >-
           xcodebuild -project LyricStudio.xcodeproj -scheme LyricStudio
           -configuration Release -destination 'generic/platform=macOS'

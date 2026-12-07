@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import RxAgentSDK
 import XCTest
 @testable import LyricStudio
 
@@ -110,6 +111,38 @@ final class StoryboardRenderTests: XCTestCase {
         CGImageDestinationAddImage(destination, try XCTUnwrap(canvas.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return output as Data
+    }
+
+    @MainActor func testImportImagePastPreviousSceneAssetLimits() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let workspace = VideoWorkspace(root: root, probeFrame: 0, artwork: ArtworkConfiguration())
+        defer {
+            workspace.close()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let png = try artwork(1, 1, [CGRect(x: 0, y: 0, width: 1, height: 1)])
+        try VideoWorkspace.writeAssets(["clip.mp4": Data()], to: root)
+        let clip = try FileHandle(forWritingTo: workspace.assetURL(named: "clip.mp4"))
+        defer { try? clip.close() }
+        try clip.truncate(atOffset: 256_000_001)
+        let source = root.appending(path: "source.png")
+        try png.write(to: source)
+        let context = AgentToolContext(threadID: .init(), workingDirectory: root)
+        let importImage = try XCTUnwrap(workspace.tools.first { $0.name == "import_image" })
+
+        let pastByteLimit = await importImage.call(["source_path": .string(source.path), "name": "first.png"], context: context)
+        XCTAssertFalse(pastByteLimit.isError, pastByteLimit.content)
+        XCTAssertEqual(try Data(contentsOf: workspace.assetURL(named: "first.png")), png)
+
+        let layers = Dictionary(uniqueKeysWithValues: (1...78).map { ("existing-\($0).png", png) })
+        try VideoWorkspace.writeAssets(layers, to: root)
+        let pastCountLimit = await importImage.call(["source_path": .string(source.path), "name": "extra.png"], context: context)
+        XCTAssertFalse(pastCountLimit.isError, pastCountLimit.content)
+        XCTAssertEqual(try Data(contentsOf: workspace.assetURL(named: "extra.png")), png)
+
+        let duplicate = await importImage.call(["source_path": .string(source.path), "name": "extra.png"], context: context)
+        XCTAssertTrue(duplicate.isError)
+        XCTAssertTrue(duplicate.content.contains("already exists"))
     }
 
     func testCutOffSides() throws {

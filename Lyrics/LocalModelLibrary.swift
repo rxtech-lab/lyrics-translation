@@ -83,8 +83,14 @@ struct LocalModelFile: Codable, Hashable, Sendable {
     var path: String
     var size: Int64?
     var sha256: String?
-    /// `repo@revision`, which identifies the content of files without an LFS digest.
+    /// `repo@revision` identifies the download source and keys files without an LFS digest.
     var origin = ""
+
+    func downloadSource(fallback ref: LocalModelRef) -> (repo: String, revision: String) {
+        let parts = origin.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return (ref.repo, ref.revision) }
+        return (String(parts[0]), String(parts[1]))
+    }
     /// The stored file's name: the LFS digest, or the repository revision and path for small Git files.
     /// The checksum, or the size when the Hub publishes none.
     var integrityKey: String { sha256 ?? "size:\(size ?? -1)" }
@@ -124,7 +130,7 @@ struct LocalModelRecord: Codable, Identifiable, Equatable, Sendable {
     var downloadProblem: String?
     /// Set when files that were verified changed or disappeared. Readiness is cleared until the files are repaired and checked again.
     var integrityProblem: String?
-    /// Why the agent found no way to run this model in the engine, shown until it is mapped again.
+    /// Why the agent could not find a mapping, shown until it is mapped again.
     var mappingBlocker: String?
 
     var id: String { ref.id }
@@ -148,6 +154,31 @@ struct LocalModelPlan: Identifiable, Hashable, Sendable {
 enum LocalModelPlanner {
     static let documentation: Set<String> = ["md", "txt", "png", "jpg", "jpeg", "gif", "webp", "mp4", "pdf", "ds_store"]
     static let weights: Set<String> = ["safetensors", "gguf", "pth", "ckpt", "bin", "pt"]
+    static let miniMaxH3Repository = "MiniMaxAI/MiniMax-H3"
+    static let miniMaxH3GGUFRepository = "leejet/MiniMax-H3-GGUF"
+    static let miniMaxH3Variant = "MiniMax H3 FL2VA · Q4_K_M"
+
+    // These companion files come from the pinned sd-cli release's MiniMax H3 setup guide.
+    private static let miniMaxH3Companions: [(EngineMapping.Flag, LocalModelFile)] = [
+        (.llm, .init(path: "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", size: 5_120_870_504,
+                     sha256: "fb42c9ff0597e61729475d0b48b69b591ffe06d0b442a79dde22b14fadbe1c0f",
+                     origin: "PrunaAI/P-Image-OSS-Comfy@177745a635feb2f0adf3db3693297cb63fea3dda")),
+        (.vae, .init(path: "vae/minimax_h3_sol_vae_int8_convrot.safetensors", size: 1_988_306_504,
+                     sha256: "a742069ba173bc3aba64cf8d8289d073e0818f2753f2fc2768f0342645089682",
+                     origin: "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a")),
+        (.audioVAE, .init(path: "vae/minimax_h3_audio_vae_fp32.safetensors", size: 605_254_808,
+                          sha256: "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
+                          origin: "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a")),
+    ]
+
+    /// The original Diffusers release is distinct from the standalone weights documented for sd-cli.
+    static func isOriginalMiniMaxH3Checkpoint(repo: String, files: [LocalModelFile]) -> Bool {
+        guard repo.caseInsensitiveCompare(miniMaxH3Repository) == .orderedSame else { return false }
+        let transformerFolders = ["transformer/", "transformer_ref/", "FL2VA/transformer/", "Ref2VA/transformer/"]
+        return files.contains { file in
+            file.path.hasSuffix(".safetensors") && transformerFolders.contains { file.path.hasPrefix($0) }
+        }
+    }
 
     /// Variants a repository offers. Built-in mappings come first, then one per standalone weight file, then the whole repository.
     static func variants(of repository: HubRepository) -> [LocalModelPlan] {
@@ -155,6 +186,18 @@ enum LocalModelPlanner {
         func local(_ entry: HubFile) -> LocalModelFile { LocalModelFile(path: entry.path, size: entry.size, sha256: entry.sha256, origin: origin) }
         func file(_ path: String) -> LocalModelFile? { repository.files.first { $0.path == path }.map(local) }
         var plans: [LocalModelPlan] = []
+        if repository.id.caseInsensitiveCompare(miniMaxH3GGUFRepository) == .orderedSame,
+           let transformer = file("minimax_h3_fl2va_pruned-Q4_K_M.gguf"), transformer.sha256 != nil {
+            let components = [EngineMapping.Component(flag: .diffusionModel, file: transformer.path)]
+                + miniMaxH3Companions.map { .init(flag: $0.0, file: $0.1.path) }
+            // The bundled 4B encoder hits a Metal crash with the pinned engine. Run only the encoder on CPU.
+            let mapping = EngineMapping(components: components,
+                                        settings: .init(steps: 20, cfgScale: 1, fps: 24, clipOnCPU: true, offloadToCPU: true),
+                                        operations: [.video], inputs: [.startFrame], origin: .builtIn("MiniMax H3 FL2VA"),
+                                        videoFormat: .miniMaxH3)
+            plans.append(LocalModelPlan(name: miniMaxH3Variant, files: [transformer] + miniMaxH3Companions.map { $0.1 },
+                                        mapping: mapping, note: "Text or first frame to video with audio. Includes the text encoder and both VAEs."))
+        }
         for known in EngineMapping.builtIn(for: repository) {
             let files = known.requiredPaths.compactMap(file)
             if files.count == known.requiredPaths.count {
@@ -162,7 +205,7 @@ enum LocalModelPlanner {
             }
         }
         // MiniMax publishes two independent checkpoints. Each task family uses the root index and its own directory.
-        if repository.id.caseInsensitiveCompare("MiniMaxAI/MiniMax-H3") == .orderedSame, let index = file("model_index.json") {
+        if repository.id.caseInsensitiveCompare(miniMaxH3Repository) == .orderedSame, let index = file("model_index.json") {
             for family in ["FL2VA", "Ref2VA"] {
                 let entries = repository.files.filter { $0.path.hasPrefix(family + "/") }
                 if entries.contains(where: { $0.path == family + "/model_index.json" }),
@@ -292,6 +335,15 @@ struct ModelFileVerification: Equatable, Sendable {
 
     func record(_ ref: LocalModelRef) -> LocalModelRecord? { records.first { $0.ref == ref } }
     func record(id: String) -> LocalModelRecord? { records.first { $0.id == id } }
+
+    /// Both prompt-only and first-frame jobs use this same quantized video package.
+    var miniMaxH3Package: LocalModelRecord? {
+        let matches = records.filter {
+            $0.ref.repo.caseInsensitiveCompare(LocalModelPlanner.miniMaxH3GGUFRepository) == .orderedSame
+                && $0.ref.variant == LocalModelPlanner.miniMaxH3Variant && !pendingRemoval.contains($0.id)
+        }
+        return matches.filter(\.installed).max { $0.added < $1.added } ?? matches.max { $0.added < $1.added }
+    }
     func isBusy(_ id: String) -> Bool { activity[id] != nil }
     func isInUse(_ id: String) -> Bool { users[id, default: 0] > 0 }
 
@@ -299,7 +351,18 @@ struct ModelFileVerification: Equatable, Sendable {
 
     private func load() {
         records = (try? Data(contentsOf: index)).flatMap { try? JSONDecoder().decode([LocalModelRecord].self, from: $0) } ?? []
+        // Earlier built-in H3 installations retained the Metal encoder setting across app upgrades.
+        var migrated = false
+        for i in records.indices {
+            guard var mapping = records[i].mapping, mapping.videoFormat == .miniMaxH3,
+                  case .builtIn = mapping.origin, !mapping.settings.clipOnCPU else { continue }
+            mapping.settings.clipOnCPU = true
+            records[i].mapping = mapping
+            records[i].readiness.removeAll()
+            migrated = true
+        }
         refresh()
+        if migrated { persist() }
     }
 
     private func persist() {
@@ -362,6 +425,11 @@ struct ModelFileVerification: Equatable, Sendable {
     /// The file is on disk with the size and modification date recorded when its checksum passed.
     func verified(_ file: LocalModelFile) -> Bool {
         IntegrityMarker.matches(blobURL(file), key: file.integrityKey, expectedSize: file.size)
+    }
+
+    /// Catalog views also observe blobs installed by another package.
+    func hasDownloaded(_ file: LocalModelFile) -> Bool {
+        blobBytes[file.blob] != nil && verified(file)
     }
 
     /// Bytes a cancelled download already wrote for `file`.
@@ -435,7 +503,8 @@ struct ModelFileVerification: Equatable, Sendable {
             return existing
         }
         let title = repository.id.split(separator: "/").last.map(String.init) ?? repository.id
-        let record = LocalModelRecord(ref: ref, group: group, title: plan.name == "Full repository" || plan.mapping != nil ? title : "\(title) · \(plan.name)",
+        let modelGroup = plan.mapping.map { $0.isVideo ? LocalModelGroup.video : .image } ?? group
+        let record = LocalModelRecord(ref: ref, group: modelGroup, title: plan.name == "Full repository" || plan.mapping != nil ? title : "\(title) · \(plan.name)",
                                       pipelineTag: repository.pipelineTag, gated: repository.gated, files: plan.files,
                                       hasCard: repository.card != nil, mapping: plan.mapping)
         if let card = repository.card {
@@ -477,7 +546,8 @@ struct ModelFileVerification: Equatable, Sendable {
                     try Task.checkCancellation()
                     guard !verified(file) else { continue }
                     let size = max(0, (file.size ?? 0) - partialBytes(file))
-                    try await fetchBlob(file, repo: record.ref.repo, revision: record.ref.revision, for: id, received: completed, total: total)
+                    let source = file.downloadSource(fallback: record.ref)
+                    try await fetchBlob(file, repo: source.repo, revision: source.revision, for: id, received: completed, total: total)
                     completed += size
                 }
                 refresh()

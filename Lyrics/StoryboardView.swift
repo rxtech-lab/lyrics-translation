@@ -354,7 +354,8 @@ struct StoryboardView: View {
         } else if studio.isDrawing {
             pill {
                 ProgressView().controlSize(.small)
-                Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? "Generating media…")
+                Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? studio.localClipProgress.values.first?.label ?? "Generating media…")
+                    .monospacedDigit()
                 Button("Stop") { studio.stopDrawing() }
             }
         } else if !studio.failures.isEmpty {
@@ -1412,6 +1413,33 @@ private struct SceneMediaFeedback: View {
     }
 }
 
+/// A projection of the clip while denoising, then the actual frames as the writer accepts them.
+struct LocalClipProgressOverlay: View {
+    let progress: LocalClipProgress
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                if let picture = progress.picture, let image = NSImage(data: picture) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                Text(progress.label)
+                    .font(.caption.weight(.semibold)).monospacedDigit().multilineTextAlignment(.center)
+                    .foregroundStyle(.white).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(4)
+            }
+            .clipped()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Local video preview")
+            .accessibilityValue(progress.label)
+            .allowsHitTesting(false)
+    }
+}
+
 /// A shot's picture, or its palette when the style has no artwork.
 private struct ShotPicture: View {
     let studio: StoryboardStudio
@@ -1462,7 +1490,9 @@ private struct ShotPicture: View {
             }
         }
         .overlay {
-            if drawing {
+            if drawing, let progress = studio.localClipProgress[shot.id] {
+                LocalClipProgressOverlay(progress: progress)
+            } else if drawing {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(.white).accessibilityHidden(true)
                     Text(studio.progressText[shot.id] ?? "Generating media…")

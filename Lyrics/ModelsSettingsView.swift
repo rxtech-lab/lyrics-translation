@@ -23,8 +23,11 @@ private struct RecommendedModel: Identifiable, Hashable {
     var variant: String?
     var id: String { repo }
 
+    static let miniMaxH3 = Self(repo: LocalModelPlanner.miniMaxH3GGUFRepository, title: "MiniMax H3 · Quantized",
+                                group: .video, variant: LocalModelPlanner.miniMaxH3Variant)
+
     static let presets: [Self] = [
-        .init(repo: "MiniMaxAI/MiniMax-H3", title: "MiniMax H3", group: .video, variant: "FL2VA"),
+        miniMaxH3,
         .init(repo: "Wan-AI/Wan2.1-T2V-1.3B", title: "Wan 2.1 T2V · 1.3B", group: .video),
         .init(repo: "Lightricks/LTX-Video", title: "LTX-Video", group: .video, variant: "ltxv-2b-0.9.8-distilled.safetensors"),
         .init(repo: "black-forest-labs/FLUX.1-schnell", title: "FLUX.1 schnell", group: .image),
@@ -138,7 +141,10 @@ struct ModelsSettingsView: View {
                     switch item {
                     case .library(let id):
                         if let record = library.record(id: id) {
-                            InstalledModelDetail(record: record).navigationTitle(record.title)
+                            InstalledModelDetail(record: record) { package in
+                                selection = package.map { .library($0.id) } ?? .recommended(.miniMaxH3)
+                            }
+                            .navigationTitle(record.title)
                         } else {
                             ContentUnavailableView("Model Removed", systemImage: "trash")
                         }
@@ -171,7 +177,10 @@ struct ModelsSettingsView: View {
 
     @ViewBuilder private func recommendations(for group: LocalModelGroup) -> some View {
         let presets = RecommendedModel.presets.filter { preset in
-            preset.group == group && !library.records.contains { $0.installed && $0.ref.repo.caseInsensitiveCompare(preset.repo) == .orderedSame }
+            preset.group == group && !library.records.contains { record in
+                record.installed && record.ref.repo.caseInsensitiveCompare(preset.repo) == .orderedSame
+                    && (preset.variant == nil || record.ref.variant == preset.variant)
+            }
         }
         if !presets.isEmpty {
             Section(group == .video ? "Recommended Video Models" : "Recommended Image Models") {
@@ -239,7 +248,12 @@ struct ModelsSettingsView: View {
         if record.integrityProblem != nil, !record.installed { return "Needs repair" }
         if record.downloadProblem != nil { return "Download stopped" }
         guard record.installed else { return "Not downloaded" }
-        guard let mapping = record.mapping else { return "Installed · needs engine settings" }
+        guard let mapping = record.mapping else {
+            if LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files) {
+                return library.miniMaxH3Package?.installed == true ? "Installed · quantized weights downloaded" : "Installed · requires compatible weights"
+            }
+            return "Installed · needs engine settings"
+        }
         let ready = mapping.operations.filter { library.isReady(record, $0) }.count
         return ready == mapping.operations.count ? "Installed · Ready" : "Installed · \(ready) of \(mapping.operations.count) ready"
     }
@@ -380,6 +394,7 @@ struct HubModelDetail: View {
             if tab == .downloads, let repository, let selected = plans.first(where: { $0.name == plan }) {
                 let ref = LocalModelRef(repo: repository.id, revision: repository.revision, variant: selected.name)
                 let existing = library.record(ref)
+                let filesOnDisk = !selected.files.isEmpty && selected.files.allSatisfy(library.hasDownloaded)
                 VStack(spacing: 0) {
                     Divider()
                     HStack {
@@ -389,7 +404,7 @@ struct HubModelDetail: View {
                             Button {
                                 added(existing)
                             } label: {
-                                Label("Manage Download…", systemImage: "ellipsis.circle")
+                                Label(existing.installed ? "Open Downloaded Model…" : "Manage Download…", systemImage: "ellipsis.circle")
                             }
                             .buttonStyle(.bordered)
                         } else {
@@ -397,7 +412,7 @@ struct HubModelDetail: View {
                                 AppNotifications.prepare()
                                 added(library.add(repository, plan: selected, group: group))
                             } label: {
-                                Label("Download", systemImage: "arrow.down.circle")
+                                Label(filesOnDisk ? "Use Downloaded Files" : "Download", systemImage: filesOnDisk ? "checkmark.circle" : "arrow.down.circle")
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(selected.files.isEmpty)
@@ -432,9 +447,13 @@ struct HubModelDetail: View {
                         Label("Restricted repository: accept its terms on Hugging Face and sign in under Settings → Models to download it.", systemImage: "lock.fill")
                             .foregroundStyle(.secondary)
                     }
-                    Picker("Kind", selection: $group) {
-                        Text(LocalModelGroup.image.title).tag(LocalModelGroup.image)
-                        Text(LocalModelGroup.video.title).tag(LocalModelGroup.video)
+                    if let mapping = plans.first(where: { $0.name == plan })?.mapping {
+                        LabeledContent("Kind", value: mapping.isVideo ? LocalModelGroup.video.title : LocalModelGroup.image.title)
+                    } else {
+                        Picker("Kind", selection: $group) {
+                            Text(LocalModelGroup.image.title).tag(LocalModelGroup.image)
+                            Text(LocalModelGroup.video.title).tag(LocalModelGroup.video)
+                        }
                     }
                 }
                 Section {
@@ -448,11 +467,19 @@ struct HubModelDetail: View {
                             LabeledContent("Download size", value: LocalModelLibrary.size(selected.bytes) + (unknown ? " + files of unknown size" : ""))
                             LabeledContent("Still to download", value: LocalModelLibrary.size(library.remainingBytes(selected.files)))
                             LabeledContent("Available on this Mac", value: library.availableBytes.map(LocalModelLibrary.size) ?? "Unknown")
-                            LabeledContent("Engine settings", value: selected.mapping?.originDescription ?? "None built in · map with an agent after download")
+                            if selected.mapping == nil,
+                               LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repository.id, files: selected.files) {
+                                MiniMaxH3CompatibilityNotice(package: library.miniMaxH3Package, open: added)
+                            } else {
+                                LabeledContent("Engine settings", value: selected.mapping?.originDescription ?? "None built in · map with an agent after download")
+                            }
                             LabeledContent("Tested on this Mac", value: measured ?? "Untested configuration · memory and clip limits are unverified")
                             DisclosureGroup("\(selected.files.count) files") {
                                 ForEach(selected.files, id: \.path) { file in
-                                    LabeledContent(file.path, value: file.size.map(LocalModelLibrary.size) ?? "Unknown size")
+                                    LabeledContent(file.path) {
+                                        if library.hasDownloaded(file) { Label("Downloaded", systemImage: "checkmark.circle") }
+                                        Text(file.size.map(LocalModelLibrary.size) ?? "Unknown size")
+                                    }
                                         .font(.caption)
                                 }
                             }
@@ -482,9 +509,12 @@ struct HubModelDetail: View {
             let repository = try await HuggingFaceHub.repository(repo, revision: revision)
             self.repository = repository
             plans = LocalModelPlanner.variants(of: repository)
-            plan = plans.first(where: { $0.name == preferredVariant })?.name ?? plans.first?.name ?? ""
-            group = LocalModelGroup.from(pipelineTag: repository.pipelineTag, tags: repository.tags) ?? (plans.first?.mapping?.isVideo == true ? .video : .image)
             library.refresh()
+            let downloaded = plans.first { variant in
+                library.record(LocalModelRef(repo: repository.id, revision: repository.revision, variant: variant.name))?.installed == true
+            }
+            plan = plans.first(where: { $0.name == preferredVariant })?.name ?? downloaded?.name ?? plans.first?.name ?? ""
+            group = LocalModelGroup.from(pipelineTag: repository.pipelineTag, tags: repository.tags) ?? (plans.first?.mapping?.isVideo == true ? .video : .image)
         } catch {
             failure = error.localizedDescription
         }
@@ -495,6 +525,7 @@ struct HubModelDetail: View {
 
 struct InstalledModelDetail: View {
     let record: LocalModelRecord
+    let showCompatibleMiniMax: (LocalModelRecord?) -> Void
     @State private var library = LocalModelLibrary.shared
     @State private var confirmingDelete = false
     @State private var showingMapper = false
@@ -577,8 +608,10 @@ struct InstalledModelDetail: View {
     }
 
     @ViewBuilder private var compatibility: some View {
+        let needsMiniMaxH3Pipeline = record.mapping == nil
+            && LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files)
         Section {
-            if LocalEngine.cli() == nil {
+            if LocalEngine.cli() == nil, !needsMiniMaxH3Pipeline {
                 Label("Install the \(StableDiffusionBuild.title) engine (Engine in the list) to run this model.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             }
@@ -595,9 +628,14 @@ struct InstalledModelDetail: View {
                     Spacer()
                     if case .agent = mapping.origin { Button("Map Again…") { showingMapper = true } }
                 }
+            } else if needsMiniMaxH3Pipeline {
+                MiniMaxH3CompatibilityNotice(package: library.miniMaxH3Package) { showCompatibleMiniMax($0) }
+                if library.miniMaxH3Package == nil {
+                    Button("Get Compatible Weights…", systemImage: "arrow.down.circle") { showCompatibleMiniMax(nil) }
+                }
             } else {
                 if let blocker = record.mappingBlocker {
-                    Label("Cannot run in \(StableDiffusionBuild.title): \(blocker)", systemImage: "xmark.octagon").foregroundStyle(.orange)
+                    Label("The agent could not map this download. \(blocker)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 } else {
                     Label("No built-in engine settings for this model.", systemImage: "questionmark.circle").foregroundStyle(.secondary)
                 }
@@ -607,8 +645,25 @@ struct InstalledModelDetail: View {
         } header: {
             Text("Compatibility on this Mac")
         } footer: {
-            Text("An operation is Ready after a small offline job through the same engine Generate uses produces output that decodes and passes its check.")
+            if !needsMiniMaxH3Pipeline {
+                Text("An operation is Ready after a small offline job through the same engine Generate uses produces output that decodes and passes its check.")
+            }
         }
+    }
+}
+
+private struct MiniMaxH3CompatibilityNotice: View {
+    let package: LocalModelRecord?
+    let open: (LocalModelRecord) -> Void
+
+    var body: some View {
+        Text("This is the original Diffusers checkpoint. On this Mac, text-to-video and first-frame-to-video both use the MiniMax H3 quantized package.")
+        if let package {
+            LabeledContent("Quantized weights", value: package.installed ? "Downloaded" : "Download incomplete")
+            Button(package.installed ? "Open Quantized Model…" : "Manage Quantized Download…") { open(package) }
+        }
+        Link("MiniMax H3 engine requirements",
+             destination: URL(string: "https://github.com/leejet/stable-diffusion.cpp/blob/\(StableDiffusionBuild.version)/docs/models/minimax_h3.md")!)
     }
 }
 

@@ -15,6 +15,7 @@ import SwiftUI
     /// Why a picture could not be drawn, by shot id or cast name.
     private(set) var failures: [String: String] = [:]
     private(set) var progressText: [String: String] = [:]
+    private(set) var localClipProgress: [String: LocalClipProgress] = [:]
     private(set) var drawingDesign: String?
     private(set) var referenceProgress: (completed: Int, total: Int)?
     var error: String?
@@ -1440,15 +1441,21 @@ import SwiftUI
                 continue
             }
             drawing.insert(shot.id)
-            defer { drawing.remove(shot.id); progressText[shot.id] = nil }
+            defer {
+                drawing.remove(shot.id)
+                progressText[shot.id] = nil
+                localClipProgress[shot.id] = nil
+            }
             do {
                 let fps = LocalModelLibrary.shared.record(model)?.mapping?.settings.fps ?? 16
                 // Measured clip limits are not known for every model; five seconds is the longest the built-in Wan mapping is tested at.
                 let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
                 let id = shot.id
                 let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480, frames: frames, fps: fps,
-                                                           startFrame: startsFromFrame && board.drawsFrames ? shot.frame : nil) { message in
-                    Task { @MainActor in self.progressText[id] = message }
+                                                           startFrame: startsFromFrame && board.drawsFrames ? shot.frame : nil,
+                                                           showPreview: true) { update in
+                    self.progressText[id] = update.label
+                    self.localClipProgress[id] = update
                 }
                 try Task.checkCancellation()
                 guard !closed, syncSavedBoard(),

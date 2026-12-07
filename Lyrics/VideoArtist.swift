@@ -220,7 +220,6 @@ struct VideoArtist: Sendable {
                 return VideoStoryboard.Placed(file: file, aspect: (layer.aspect * 1000).rounded() / 1000, edges: layer.edges)
             }
         }
-        guard assets.values.reduce(0, { $0 + $1.count }) <= 256_000_000 else { throw ArtworkError("The scene pictures exceed 256 MB. Ask for fewer layers.") }
         return (assets, placed)
     }
 }

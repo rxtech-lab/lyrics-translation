@@ -302,54 +302,114 @@ struct MediaModelMenu: View {
     let requirement: MediaRequirement
     @Binding var selection: MediaSelection
     var pin: StoryboardImageModel? = nil
-    @State private var choosing = false
-    /// The entry waiting for consent, kept as chosen (System Settings, Last Used or a specific model).
-    @State private var consent: (selection: MediaSelection, choice: MediaChoice)?
+    var submenuPresentation: MediaModelMenuPresentation? = nil
+    @State private var standalonePresentation = MediaModelMenuPresentation()
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppSettingsView.tabKey) private var settingsTab = "storage"
     private var choices: MediaChoices { .shared }
 
+    @ViewBuilder
     var body: some View {
         let resolution = choices.resolve(selection, requirement, pin: pin)
-        Menu {
-            ForEach(choices.entries(requirement, pin: pin), id: \.self) { entry in
-                Button(entry.label) { apply(entry.selection, entry.choice) }.disabled(entry.disabled)
+        if let submenuPresentation {
+            Menu {
+                Text(resolution.label)
+                Divider()
+                items(presentation: submenuPresentation)
+            } label: {
+                Label(title, systemImage: requirement.operation == .video ? "film" : "photo")
             }
-            Divider()
-            Button("Choose Model…") { choosing = true }
-            Button("Model Settings…") {
-                settingsTab = requirement.operation == .video ? AppSettingsView.videoTab : AppSettingsView.imageTab
-                openSettings()
+        } else {
+            Menu {
+                items(presentation: standalonePresentation)
+            } label: {
+                Label(resolution.label, systemImage: resolution.choice == nil ? "exclamationmark.triangle" : (resolution.choice?.isLocal == true ? "desktopcomputer" : "cloud"))
             }
-        } label: {
-            Label(resolution.label, systemImage: resolution.choice == nil ? "exclamationmark.triangle" : (resolution.choice?.isLocal == true ? "desktopcomputer" : "cloud"))
-        }
-        .menuStyle(.button)
-        .fixedSize()
-        .help("\(title): the model this job runs with")
-        .accessibilityLabel("\(title) model: \(resolution.label)")
-        .task { await choices.refreshAvailability() }
-        .sheet(isPresented: $choosing) {
-            ChooseModelSheet(requirement: requirement) { choice in apply(.specific(choice), choice) }
-        }
-        .confirmationDialog("Send project media to \(consent.map { choices.source($0.choice) } ?? "a remote provider")?",
-                            isPresented: Binding(get: { consent != nil }, set: { if !$0 { consent = nil } }), titleVisibility: .visible) {
-            Button("Use \(consent.map { choices.name($0.choice) } ?? "Remote Model")") {
-                if let consent { selection = consent.selection }
-                consent = nil
-            }
-            Button("Cancel", role: .cancel) { consent = nil }
-        } message: {
-            Text("The last local \(requirement.operation.title.lowercased()) job failed on this Mac. This job's prompts and pictures will be uploaded to the provider.")
+            .menuStyle(.button)
+            .fixedSize()
+            .help("\(title): the model this job runs with")
+            .accessibilityLabel("\(title) model: \(resolution.label)")
+            .modifier(MediaModelMenuPresenter(presentation: standalonePresentation))
         }
     }
 
-    private func apply(_ entry: MediaSelection, _ choice: MediaChoice?) {
-        if let choice, choices.needsRemoteConsent(choice, requirement) {
-            consent = (entry, choice)
+    @ViewBuilder
+    private func items(presentation: MediaModelMenuPresentation) -> some View {
+        let selection = $selection
+        ForEach(choices.entries(requirement, pin: pin), id: \.self) { entry in
+            Button(entry.label) {
+                presentation.apply(entry.selection, choice: entry.choice, requirement: requirement, selection: selection)
+            }
+            .disabled(entry.disabled)
+        }
+        Divider()
+        Button("Choose Model…") {
+            presentation.picker = .init(requirement: requirement) { [weak presentation, requirement] choice in
+                presentation?.apply(.specific(choice), choice: choice, requirement: requirement, selection: selection)
+            }
+        }
+        Button("Model Settings…") {
+            settingsTab = requirement.operation == .video ? AppSettingsView.videoTab : AppSettingsView.imageTab
+            openSettings()
+        }
+    }
+
+}
+
+@MainActor
+@Observable
+final class MediaModelMenuPresentation {
+    struct Picker: Identifiable {
+        let id = UUID()
+        let requirement: MediaRequirement
+        let choose: (MediaChoice) -> Void
+    }
+
+    struct Consent {
+        let requirement: MediaRequirement
+        let choice: MediaChoice
+        let confirm: () -> Void
+    }
+
+    var picker: Picker?
+    var consent: Consent?
+
+    func apply(_ entry: MediaSelection, choice: MediaChoice?, requirement: MediaRequirement, selection: Binding<MediaSelection>) {
+        if let choice, MediaChoices.shared.needsRemoteConsent(choice, requirement) {
+            consent = .init(requirement: requirement, choice: choice) { selection.wrappedValue = entry }
             return
         }
-        selection = entry
+        selection.wrappedValue = entry
+    }
+}
+
+/// Presents sheets and confirmations from the visible control, including for nested menu items.
+struct MediaModelMenuPresenter: ViewModifier {
+    @Bindable var presentation: MediaModelMenuPresentation
+
+    func body(content: Content) -> some View {
+        let choices = MediaChoices.shared
+        let consent = presentation.consent
+        let showingConsent = Binding(
+            get: { presentation.consent != nil },
+            set: { if !$0 { presentation.consent = nil } }
+        )
+        content
+            .task { await choices.refreshAvailability() }
+            .sheet(item: $presentation.picker) { picker in
+                ChooseModelSheet(requirement: picker.requirement, choose: picker.choose)
+            }
+            .confirmationDialog("Send project media to \(consent.map { choices.source($0.choice) } ?? "a remote provider")?",
+                                isPresented: showingConsent, titleVisibility: .visible) {
+                Button("Use \(consent.map { choices.name($0.choice) } ?? "Remote Model")") {
+                    consent?.confirm()
+                    presentation.consent = nil
+                }
+                Button("Cancel", role: .cancel) { presentation.consent = nil }
+            } message: {
+                let job = consent?.requirement.operation.title.lowercased() ?? "media"
+                Text("The last local \(job) job failed on this Mac. This job's prompts and pictures will be uploaded to the provider.")
+            }
     }
 }
 

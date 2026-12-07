@@ -129,23 +129,37 @@ enum LocalFrames {
     }
 }
 
-/// sd.cpp writes video as MJPEG AVI. The app stores and plays H.264 MP4.
+/// sd.cpp writes MJPEG and optional PCM in AVI. The app stores H.264 and AAC in MP4.
 enum EngineVideo {
-    struct Contents { var fps: Double = 16; var width = 0; var height = 0; var frames: [Data] = [] }
+    struct Soundtrack {
+        var sampleRate: Int
+        var channels: Int
+        var pcm: Data = Data()
+        var bytesPerFrame: Int { channels * MemoryLayout<Int16>.size }
+    }
+
+    struct Contents {
+        var fps: Double = 16
+        var width = 0
+        var height = 0
+        var frames: [Data] = []
+        var soundtrack: Soundtrack?
+    }
 
     static func parse(_ data: Data) throws -> Contents {
         let bytes = [UInt8](data)
         func fourCC(_ at: Int) -> String { String(decoding: bytes[at..<at + 4], as: UTF8.self) }
+        func u16(_ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
         func u32(_ at: Int) -> UInt32 { UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16 | UInt32(bytes[at + 3]) << 24 }
         guard bytes.count >= 12, fourCC(0) == "RIFF", fourCC(8) == "AVI " else { throw LocalModelError("The engine output is not an AVI video.") }
         var contents = Contents()
         var kinds: [String] = []
-        func walk(_ start: Int, _ end: Int) {
+        func walk(_ start: Int, _ end: Int) throws {
             var offset = start
             while offset + 8 <= end {
                 let id = fourCC(offset), size = Int(u32(offset + 4)), body = offset + 8
                 guard body + size <= end else { return }
-                if id == "LIST" || id == "RIFF" { walk(body + 4, body + size) }
+                if id == "LIST" || id == "RIFF" { try walk(body + 4, body + size) }
                 else if id == "strh", size >= 32 {
                     kinds.append(fourCC(body))
                     let scale = Double(u32(body + 20)), rate = Double(u32(body + 24))
@@ -153,23 +167,57 @@ enum EngineVideo {
                 } else if id == "strf", kinds.last == "vids", size >= 12 {
                     contents.width = Int(Int32(bitPattern: u32(body + 4)))
                     contents.height = abs(Int(Int32(bitPattern: u32(body + 8))))
-                } else if let stream = Int(id.prefix(2)), stream < kinds.count, kinds[stream] == "vids", id.hasSuffix("dc") || id.hasSuffix("db") {
+                } else if id == "strf", kinds.last == "auds" {
+                    guard size >= 16, u16(body) == 1, u16(body + 14) == 16 else {
+                        throw LocalModelError("The generated soundtrack is not 16-bit PCM.")
+                    }
+                    let track = Soundtrack(sampleRate: Int(u32(body + 4)), channels: u16(body + 2))
+                    guard track.sampleRate > 0, track.sampleRate <= Int(Int32.max), (1...2).contains(track.channels),
+                          u16(body + 12) == track.bytesPerFrame else {
+                        throw LocalModelError("The generated soundtrack format is invalid.")
+                    }
+                    contents.soundtrack = track
+                } else if let stream = Int(id.prefix(2)), kinds.indices.contains(stream), kinds[stream] == "vids", id.hasSuffix("dc") || id.hasSuffix("db") {
                     contents.frames.append(Data(bytes[body..<body + size]))
+                } else if let stream = Int(id.prefix(2)), kinds.indices.contains(stream), kinds[stream] == "auds", id.hasSuffix("wb") {
+                    contents.soundtrack?.pcm.append(contentsOf: bytes[body..<body + size])
                 }
                 offset = body + size + (size & 1)
             }
         }
-        walk(12, bytes.count)
+        try walk(12, bytes.count)
         guard !contents.frames.isEmpty else { throw LocalModelError("The generated video has no frames.") }
+        if let track = contents.soundtrack, track.pcm.isEmpty || track.pcm.count % track.bytesPerFrame != 0 {
+            throw LocalModelError("The generated soundtrack is missing or incomplete.")
+        }
         return contents
     }
 
-    static func convert(avi: URL, to mp4: URL, fps: Int) async throws {
-        let contents = try parse(Data(contentsOf: avi, options: .mappedIfSafe))
-        try await Task.detached(priority: .userInitiated) { try write(contents, fps: Double(fps), to: mp4) }.value
+    /// The CLI writes a small MJPEG preview or, for a single image, appends .png to the requested path.
+    static func previewFrame(at url: URL, previous: Data?) async -> Data? {
+        // sd-cli prints the step before replacing the preview file. Read on the display task so the pipe keeps draining.
+        for _ in 0..<8 {
+            guard !Task.isCancelled else { break }
+            let picture: Data?
+            if let data = try? Data(contentsOf: url), let preview = try? parse(data) {
+                picture = preview.frames[preview.frames.count / 2]
+            } else {
+                picture = try? Data(contentsOf: url.appendingPathExtension("png"))
+            }
+            if let picture, !picture.isEmpty, picture != previous { return picture }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return previous
     }
 
-    static func write(_ contents: Contents, fps: Double, to url: URL) throws {
+    typealias FrameProgress = @Sendable (_ written: Int, _ total: Int, _ frame: Data) -> Void
+
+    static func convert(avi: URL, to mp4: URL, fps: Int, progress: @escaping FrameProgress) async throws {
+        let contents = try parse(Data(contentsOf: avi, options: .mappedIfSafe))
+        try await Task.detached(priority: .userInitiated) { try write(contents, fps: Double(fps), to: mp4, progress: progress) }.value
+    }
+
+    static func write(_ contents: Contents, fps: Double, to url: URL, progress: FrameProgress = { _, _, _ in }) throws {
         try? FileManager.default.removeItem(at: url)
         let images = try contents.frames.enumerated().map { index, data -> CGImage in
             guard let source = CGImageSourceCreateWithData(data as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -184,11 +232,30 @@ enum EngineVideo {
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
         writer.add(input)
+        let audio = try contents.soundtrack.map { track in
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(track.sampleRate),
+                                             channels: AVAudioChannelCount(track.channels), interleaved: true) else {
+                throw LocalModelError("Could not read the generated soundtrack.")
+            }
+            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: track.sampleRate,
+                AVNumberOfChannelsKey: track.channels, AVEncoderBitRateKey: 64_000 * track.channels
+            ], sourceFormatHint: format.formatDescription)
+            guard writer.canAdd(audioInput) else { throw LocalModelError("Could not add the soundtrack to the MP4.") }
+            writer.add(audioInput)
+            return (track: track, input: audioInput, format: format.formatDescription)
+        }
         guard writer.startWriting() else { throw LocalModelError("Could not write the MP4: \(writer.error?.localizedDescription ?? "")") }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
         writer.startSession(atSourceTime: .zero)
         let duration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps.rounded())))
-        for (index, image) in images.enumerated() {
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+        let audioFrames = audio.map {
+            min($0.track.pcm.count / $0.track.bytesPerFrame, images.count * $0.track.sampleRate / Int(duration.timescale))
+        } ?? 0
+        if audioFrames == 0 { audio?.input.markAsFinished() }
+        var videoPosition = 0
+        var audioPosition = 0
+        func appendFrame(_ index: Int) throws {
             guard let pool = adaptor.pixelBufferPool else { throw LocalModelError("Could not write the MP4.") }
             var buffer: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { throw LocalModelError("Could not write the MP4.") }
@@ -196,18 +263,62 @@ enum EngineVideo {
             let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height, bitsPerComponent: 8,
                                     bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
                                     bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-            context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            context?.draw(images[index], in: CGRect(x: 0, y: 0, width: width, height: height))
             CVPixelBufferUnlockBaseAddress(buffer, [])
             guard adaptor.append(buffer, withPresentationTime: CMTimeMultiply(duration, multiplier: Int32(index))) else {
                 throw LocalModelError("Could not write the MP4: \(writer.error?.localizedDescription ?? "")")
             }
         }
-        input.markAsFinished()
+        // A writer may wait for the other track before accepting more samples. Keep feeding either input that is ready.
+        while videoPosition < images.count || audioPosition < audioFrames {
+            guard writer.status == .writing else { throw LocalModelError("Could not write the MP4: \(writer.error?.localizedDescription ?? "")") }
+            var madeProgress = false
+            if videoPosition < images.count, input.isReadyForMoreMediaData {
+                try appendFrame(videoPosition)
+                videoPosition += 1
+                progress(videoPosition, images.count, contents.frames[videoPosition - 1])
+                if videoPosition == images.count { input.markAsFinished() }
+                madeProgress = true
+            }
+            if let audio, audioPosition < audioFrames, audio.input.isReadyForMoreMediaData {
+                let end = min(audioFrames, audioPosition + 1024)
+                let samples = try audioBuffer(audio.track, format: audio.format, frames: audioPosition..<end)
+                guard audio.input.append(samples) else {
+                    throw LocalModelError("Could not write the soundtrack: \(writer.error?.localizedDescription ?? "")")
+                }
+                audioPosition = end
+                if audioPosition == audioFrames { audio.input.markAsFinished() }
+                madeProgress = true
+            }
+            if !madeProgress { Thread.sleep(forTimeInterval: 0.005) }
+        }
         let done = DispatchSemaphore(value: 0)
         writer.endSession(atSourceTime: CMTimeMultiply(duration, multiplier: Int32(images.count)))
         writer.finishWriting { done.signal() }
         done.wait()
         guard writer.status == .completed else { throw LocalModelError("Could not write the MP4: \(writer.error?.localizedDescription ?? "")") }
+    }
+
+    private static func audioBuffer(_ track: Soundtrack, format: CMAudioFormatDescription, frames: Range<Int>) throws -> CMSampleBuffer {
+        let length = frames.count * track.bytesPerFrame
+        var block: CMBlockBuffer?
+        let error = LocalModelError("Could not encode the generated soundtrack.")
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length, blockAllocator: nil,
+                                                customBlockSource: nil, offsetToData: 0, dataLength: length, flags: 0,
+                                                blockBufferOut: &block) == kCMBlockBufferNoErr, let block else { throw error }
+        let status = try track.pcm.withUnsafeBytes { bytes in
+            guard let start = bytes.baseAddress else { throw error }
+            return CMBlockBufferReplaceDataBytes(with: start.advanced(by: frames.lowerBound * track.bytesPerFrame),
+                                                 blockBuffer: block, offsetIntoDestination: 0, dataLength: length)
+        }
+        var sample: CMSampleBuffer?
+        let time = CMTime(value: Int64(frames.lowerBound), timescale: Int32(track.sampleRate))
+        guard status == kCMBlockBufferNoErr,
+              CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: format,
+                                                                 sampleCount: frames.count, presentationTimeStamp: time,
+                                                                 packetDescriptions: nil, sampleBufferOut: &sample) == noErr,
+              let sample else { throw error }
+        return sample
     }
 
     /// What the app reads back from a clip: decoded size, frame count, rate, and samples of its frames.
@@ -216,6 +327,7 @@ enum EngineVideo {
         var first: LocalFrames.Samples; var last: LocalFrames.Samples
         /// The largest change between neighbouring frames, 0–1.
         var largestStep: Double
+        var hasAudio = false
         /// How far the last frame moved from the first, 0–1.
         var span: Double { first.difference(last) }
     }
@@ -237,6 +349,7 @@ enum EngineVideo {
         defer { try? FileManager.default.removeItem(at: url) }
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw LocalModelError("The clip has no video track.") }
+        let hasAudio = try await !asset.loadTracks(withMediaType: .audio).isEmpty
         let size = try await track.load(.naturalSize)
         let rate = Double(try await track.load(.nominalFrameRate))
         let reader = try AVAssetReader(asset: asset)
@@ -255,7 +368,8 @@ enum EngineVideo {
             previous = samples
         }
         guard let first, let last = previous else { throw LocalModelError("The clip's frames could not be decoded.") }
-        return Inspection(width: Int(size.width), height: Int(size.height), frames: count, fps: rate, first: first, last: last, largestStep: largestStep)
+        return Inspection(width: Int(size.width), height: Int(size.height), frames: count, fps: rate, first: first, last: last,
+                          largestStep: largestStep, hasAudio: hasAudio)
     }
 
     private static func image(_ buffer: CVPixelBuffer) -> CGImage? {
@@ -271,7 +385,7 @@ enum EngineVideo {
 /// Small offline jobs through the same engine path Generate uses. An operation is Ready only after its job's output decodes and passes.
 @MainActor enum LocalReadinessCheck {
     static let seed = 1234
-    /// The checks run at the sizes of the plan's trials: a 512 × 512 still and an 832 × 480, 33-frame clip.
+    /// Default check sizes for images and video.
     static let imageSize = 512
     static let clipSize = (width: 832, height: 480)
     static let clipFrames = 33
@@ -296,13 +410,21 @@ enum EngineVideo {
         case .refineFrame:
             return try await refinement(record, status: status)
         case .video:
-            let fps = record.mapping?.settings.fps ?? 16
-            let frames = LocalGeneration.frameCount(clipFrames, step: record.mapping?.settings.frameStep ?? 1)
-            let clip = try await LocalGeneration.video(record.ref, prompt: "a red ball rolling across a white table", width: clipSize.width,
-                                                       height: clipSize.height, frames: frames, fps: fps, seed: seed, checking: true, status: status)
+            guard let mapping = record.mapping else { throw LocalModelError("The model has no engine settings.") }
+            let isMiniMax = mapping.videoFormat == .miniMaxH3
+            let (width, height, frames) = isMiniMax ? (384, 224, 22) : (clipSize.width, clipSize.height, clipFrames)
+            let size = mapping.videoParameters(width: width, height: height, frames: frames, fps: nil)
+            let prompt = isMiniMax
+                ? "A bright red ball rolls across a white table, making a soft rolling sound. Static camera."
+                : "a red ball rolling across a white table"
+            let clip = try await LocalGeneration.video(record.ref, prompt: prompt, width: width, height: height,
+                                                       frames: frames, seed: seed, checking: true) { status($0.label) }
             let inspection = try await EngineVideo.inspect(clip.mp4)
-            if let problem = EngineVideo.problem(inspection, width: clipSize.width, height: clipSize.height, frames: frames, fps: fps) {
+            if let problem = EngineVideo.problem(inspection, width: size.width, height: size.height, frames: size.frames, fps: size.fps) {
                 throw LocalModelError(problem)
+            }
+            if isMiniMax, !inspection.hasAudio {
+                throw LocalModelError("The test clip is missing its generated soundtrack.")
             }
             guard inspection.first.dominance(0) > 0.002 || inspection.last.dominance(0) > 0.002 else {
                 throw LocalModelError("The test clip does not show the requested red subject.")

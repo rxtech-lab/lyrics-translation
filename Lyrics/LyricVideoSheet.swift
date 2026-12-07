@@ -70,6 +70,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
     @State private var importing = false
     @State private var previewDesignDraft: VideoStoryboard?
     @State private var previewChat = PreviewRefinementChat()
+    @State private var localClipProgress: LocalClipProgress?
     @State private var previewScenes: [PreviewScene] = []
     @State private var selectedScene: PreviewScene?
     @State private var playerSceneEdit: PlayerSceneEdit?
@@ -737,6 +738,14 @@ struct LyricVideoView: DocumentWorkspaceContent {
             } menuItems: { scene in
                 playerSceneMenu(scene)
             }
+            .overlay(alignment: .bottomTrailing) {
+                if let localClipProgress {
+                    LocalClipProgressOverlay(progress: localClipProgress)
+                        .frame(width: 192, height: 108)
+                        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+                        .clipShape(RoundedRectangle(cornerRadius: 8)).padding(8)
+                }
+            }
             .padding(.horizontal, 24)
             .padding(.bottom, 12)
             if !previewScenes.isEmpty {
@@ -1109,7 +1118,8 @@ struct LyricVideoView: DocumentWorkspaceContent {
             workspace.onClipProgress = { previewChat.updateConversion(of: $0, percent: $1) }
             if case .revise(_, let shots, _, _) = request, let current, files["storyboard.ts"] != nil {
                 workspace.sceneMedia = PreviewSceneMedia(video: current, board: workspace.characterBoard, videoChoice: editorMedia?.video,
-                                                         onMediaBlocked: { previewChat.mediaNotice = $0 })
+                                                         onMediaBlocked: { previewChat.mediaNotice = $0 },
+                                                         onLocalClipProgress: { localClipProgress = $0 })
                 workspace.expectedMedia = Dictionary(uniqueKeysWithValues: shots.filter(\.changesMedium).map { ($0.id, $0.medium) })
             }
             if case .create = request {} else { board = nil }

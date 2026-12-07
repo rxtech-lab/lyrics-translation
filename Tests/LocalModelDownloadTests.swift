@@ -94,6 +94,48 @@ final class LocalModelDownloadTests: XCTestCase {
         }
     }
 
+    func testReopeningMiniMaxUpgradesEncoderAndLinksExistingWeights() throws {
+        let file = LocalModelFile(path: "weights.gguf", size: 4, sha256: sha(Data("test".utf8)))
+        let repository = LocalModelPlanner.miniMaxH3GGUFRepository
+        let ref = LocalModelRef(repo: repository, revision: "installed", variant: LocalModelPlanner.miniMaxH3Variant)
+        let mapping = EngineMapping(components: [.init(flag: .diffusionModel, file: file.path)], settings: .init(steps: 20, cfgScale: 1),
+                                    operations: [.video], inputs: [.startFrame], origin: .builtIn("MiniMax H3 FL2VA"), videoFormat: .miniMaxH3)
+        let legacy = LocalModelRecord(ref: ref, group: .video, title: "MiniMax", gated: false, files: [file], hasCard: false, mapping: mapping,
+                                      readiness: [.video: .init(state: .failed, key: "previous", reason: "signal 10")])
+        var partial = legacy
+        partial.ref.revision = "newer"
+        partial.added.addTimeInterval(100)
+        partial.files.append(.init(path: "extra.gguf", size: 10))
+        var unrelated = legacy
+        unrelated.ref.variant = "standalone"
+        unrelated.mapping?.origin = .agent("custom", Date())
+        let index = root.appending(path: "library.json")
+        let library = library()
+        try FileManager.default.createDirectory(at: library.blobs, withIntermediateDirectories: true)
+        let temp = root.appending(path: "fixture")
+        try Data("test".utf8).write(to: temp)
+        try LocalModelLibrary.install(file, from: temp, to: library.blobURL(file))
+        try JSONEncoder().encode([legacy, partial, unrelated]).write(to: index)
+
+        let reopened = LocalModelLibrary(root: root)
+        let linked = try XCTUnwrap(reopened.miniMaxH3Package)
+        XCTAssertEqual(linked.ref, ref)
+        XCTAssertTrue(linked.installed)
+        XCTAssertTrue(ModelCategory.textToVideo.includes(linked))
+        XCTAssertTrue(ModelCategory.imageToVideo.includes(linked))
+        XCTAssertFalse(ModelCategory.textToImage.includes(linked))
+        XCTAssertEqual(linked.mapping?.settings.clipOnCPU, true)
+        XCTAssertTrue(linked.readiness.isEmpty)
+        let saved = try JSONDecoder().decode([LocalModelRecord].self, from: Data(contentsOf: index))
+        XCTAssertEqual(saved.first?.mapping?.settings.clipOnCPU, true)
+        XCTAssertEqual(reopened.record(unrelated.ref)?.mapping, unrelated.mapping)
+        try reopened.remove(linked.id)
+        XCTAssertEqual(reopened.miniMaxH3Package?.ref, partial.ref)
+        XCTAssertEqual(reopened.miniMaxH3Package?.installed, false)
+        try reopened.remove(partial.id)
+        XCTAssertNil(reopened.miniMaxH3Package)
+    }
+
     func testTransferRateExcludesResumedBytesAndResetsAfterRestart() {
         var rate = TransferRate()
         let start = ContinuousClock.now
@@ -159,6 +201,8 @@ final class LocalModelDownloadTests: XCTestCase {
 
         // A now needs only its own file; exactly that much space is enough.
         let recordA = try XCTUnwrap(library.record(id: a.id))
+        XCTAssertTrue(library.hasDownloaded(recordA.files[0]), "The other variant shows its shared encoder as downloaded")
+        XCTAssertFalse(library.hasDownloaded(recordA.files[1]))
         XCTAssertEqual(library.remainingBytes(recordA.files), Int64(first.count) - library.partialBytes(recordA.files[1]))
         library.spaceProvider = { library.requiredSpace(recordA) }
         library.download(a.id)
@@ -282,10 +326,23 @@ final class LocalModelDownloadTests: XCTestCase {
 
     // MARK: Clip checks
 
+    func testSamplingReportsARepaintBeforeTheNextStep() {
+        let updates = expectation(description: "Single sampling update")
+        let log = EngineProcess.Log { step in
+            XCTAssertEqual(step, .init(done: 3, total: 20, rate: "12.34s/it"))
+            updates.fulfill()
+        }
+        log.consume(Data("\r|######| 4/4 - 1.23GB/s\u{1b}[K\r|==>  | 3/".utf8))
+        log.consume(Data("20 - 12.34s/it - ETA 03:45\u{1b}[".utf8))
+        log.consume(Data("K".utf8))
+        wait(for: [updates], timeout: 1)
+    }
+
     func testClipChecksRequireExactFramesRateAndMovement() async throws {
         let moving = try await clip(frames: 33, fps: 16) { $0 % 2 }
         let inspection = try await EngineVideo.inspect(moving)
         XCTAssertEqual(inspection.frames, 33)
+        XCTAssertFalse(inspection.hasAudio)
         XCTAssertEqual(inspection.fps, 16, accuracy: 0.5)
         XCTAssertNil(EngineVideo.problem(inspection, width: 320, height: 192, frames: 33, fps: 16))
         XCTAssertEqual(EngineVideo.problem(inspection, width: 320, height: 192, frames: 9, fps: 16), "The clip has 33 frames instead of 9.")
@@ -296,10 +353,22 @@ final class LocalModelDownloadTests: XCTestCase {
         XCTAssertEqual(EngineVideo.problem(frozen, width: 320, height: 192, frames: 33, fps: 16), "The clip does not move: its frames are nearly identical.")
     }
 
-    private func clip(frames: Int, fps: Int, layout: (Int) -> Int) async throws -> Data {
+    func testClipExportKeepsStereoSoundtrack() async throws {
+        let sampleRate = 32_000
+        let frameCount = 90
+        let soundtrack = EngineVideo.Soundtrack(sampleRate: sampleRate, channels: 2,
+                                                pcm: Data(count: frameCount * sampleRate / 24 * 2 * 2))
+        let video = try await clip(frames: frameCount, fps: 24, soundtrack: soundtrack) { $0 % 2 }
+        let inspection = try await EngineVideo.inspect(video)
+        XCTAssertEqual(inspection.frames, frameCount)
+        XCTAssertTrue(inspection.hasAudio)
+    }
+
+    private func clip(frames: Int, fps: Int, soundtrack: EngineVideo.Soundtrack? = nil, layout: (Int) -> Int) async throws -> Data {
         let pictures = try (0..<frames).map { try LocalFrames.syntheticFrame(layout: layout($0), width: 320, height: 192) }
         let url = root.appending(path: "clip-\(UUID().uuidString).mp4")
-        try EngineVideo.write(EngineVideo.Contents(fps: Double(fps), width: 320, height: 192, frames: pictures), fps: Double(fps), to: url)
+        let contents = EngineVideo.Contents(fps: Double(fps), width: 320, height: 192, frames: pictures, soundtrack: soundtrack)
+        try EngineVideo.write(contents, fps: Double(fps), to: url)
         return try Data(contentsOf: url)
     }
 }

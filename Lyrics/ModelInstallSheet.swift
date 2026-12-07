@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The Hub's pipeline tags for the generation tasks supported by this library.
-private enum ModelCategory: String, CaseIterable, Identifiable {
+enum ModelCategory: String, CaseIterable, Identifiable {
     case textToImage = "text-to-image", imageToImage = "image-to-image"
     case textToVideo = "text-to-video", imageToVideo = "image-to-video"
 
@@ -13,6 +13,16 @@ private enum ModelCategory: String, CaseIterable, Identifiable {
         case .imageToImage: "Image-to-Image"
         case .textToVideo: "Text-to-Video"
         case .imageToVideo: "Image-to-Video"
+        }
+    }
+
+    func includes(_ record: LocalModelRecord) -> Bool {
+        guard let mapping = record.mapping else { return record.pipelineTag == rawValue }
+        switch self {
+        case .textToImage: return mapping.operations.contains(.textToImage)
+        case .imageToImage: return !mapping.operations.isDisjoint(with: [.referenceImage, .refineFrame])
+        case .textToVideo: return mapping.isVideo
+        case .imageToVideo: return mapping.isVideo && mapping.inputs.contains(.startFrame)
         }
     }
 }
@@ -31,6 +41,8 @@ struct ModelInstallSheet: View {
     @State private var catalog = CatalogState.loading
     @State private var retry = 0
     @State private var download: String?
+    @State private var showingCompatibleMiniMax = false
+    @State private var library = LocalModelLibrary.shared
 
     private struct Filter: Equatable {
         let category: ModelCategory
@@ -93,18 +105,41 @@ struct ModelInstallSheet: View {
         }
         .frame(width: 920, height: 590)
         .task(id: filter) { [filter] in await browse(filter) }
-        .sheet(isPresented: Binding(get: { download != nil }, set: { if !$0 { download = nil } })) {
-            let record = download.flatMap { LocalModelLibrary.shared.record(id: $0) }
+        .sheet(isPresented: Binding(get: { download != nil }, set: { if !$0 { closeDownload() } })) {
+            let record = download.flatMap { library.record(id: $0) }
             NavigationStack {
                 Group {
-                    if let record {
-                        InstalledModelDetail(record: record).navigationTitle(record.title)
+                    if showingCompatibleMiniMax {
+                        HubModelDetail(repo: LocalModelPlanner.miniMaxH3GGUFRepository, revision: nil, showDownloads: true,
+                                       preferredVariant: LocalModelPlanner.miniMaxH3Variant) { record in
+                            download = record.id
+                            showingCompatibleMiniMax = false
+                        }
+                        .navigationTitle("MiniMax H3 · Quantized")
+                    } else if let record {
+                        InstalledModelDetail(record: record) { package in
+                            if let package { download = package.id }
+                            else { showingCompatibleMiniMax = true }
+                        }
+                        .navigationTitle(record.title)
                     } else { ContentUnavailableView("Model Removed", systemImage: "trash") }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { download = nil } } }
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", action: closeDownload) } }
             }
-            .frame(width: 640, height: record?.installed == true ? 560 : 390)
+            .frame(width: 640, height: showingCompatibleMiniMax || record?.installed == true ? 560 : 390)
+        }
+    }
+
+    private func closeDownload() {
+        download = nil
+        showingCompatibleMiniMax = false
+    }
+
+    private var downloadedMatches: [LocalModelRecord] {
+        library.records.filter {
+            $0.installed && category.includes($0) && !library.pendingRemoval.contains($0.id)
+                && (filter.query.isEmpty || $0.ref.repo.localizedCaseInsensitiveContains(filter.query) || $0.title.localizedCaseInsensitiveContains(filter.query))
         }
     }
 
@@ -115,21 +150,44 @@ struct ModelInstallSheet: View {
             }
             .listStyle(.sidebar)
         } else {
-            switch catalog {
-            case .loading:
-                ProgressView("Loading models…").controlSize(.small)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .failed(let message):
-                ContentUnavailableView {
-                    Label("Couldn’t Load Models", systemImage: "wifi.exclamationmark")
-                } description: { Text(message) } actions: { Button("Retry") { retry += 1 } }
-            case .loaded(let models) where models.isEmpty:
-                ContentUnavailableView("No Matching Models", systemImage: "magnifyingglass",
-                                       description: Text("Try another search or category."))
-            case .loaded(let models):
-                List(models, selection: $selection) { model in hubRow(model).tag(model.id) }
-                    .listStyle(.sidebar)
+            let downloaded = downloadedMatches
+            List(selection: $selection) {
+                if !downloaded.isEmpty {
+                    Section("Downloaded") {
+                        ForEach(downloaded) { record in
+                            Button { download = record.id } label: {
+                                Label(record.title, systemImage: "checkmark.circle")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Section {
+                    if case .loaded(let models) = catalog {
+                        ForEach(models) { model in hubRow(model).tag(model.id) }
+                    }
+                    if !downloaded.isEmpty { catalogStatus }
+                } header: {
+                    if !downloaded.isEmpty { Text("Hugging Face") }
+                }
             }
+            .listStyle(.sidebar)
+            .overlay { if downloaded.isEmpty { catalogStatus } }
+        }
+    }
+
+    @ViewBuilder private var catalogStatus: some View {
+        switch catalog {
+        case .loading:
+            ProgressView("Loading models…").controlSize(.small)
+        case .failed(let message):
+            ContentUnavailableView {
+                Label("Couldn’t Load Models", systemImage: "wifi.exclamationmark")
+            } description: { Text(message) } actions: { Button("Retry") { retry += 1 } }
+        case .loaded(let models) where models.isEmpty:
+            ContentUnavailableView("No Matching Models", systemImage: "magnifyingglass",
+                                   description: Text("Try another search or category."))
+        case .loaded: EmptyView()
         }
     }
 

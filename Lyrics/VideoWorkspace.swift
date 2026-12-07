@@ -135,6 +135,10 @@ import RxAgentSDK
         return resolved
     }
 
+    private func assetExists(_ name: String) throws -> Bool {
+        FileManager.default.fileExists(atPath: try assetURL(named: name).path)
+    }
+
     func assets() throws -> [String: Data] {
         guard FileManager.default.fileExists(atPath: assetDirectory.path) else { return [:] }
         var result: [String: Data] = [:]
@@ -197,11 +201,7 @@ import RxAgentSDK
                   CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
                 return .error("The generated file is not a supported still image.")
             }
-            let saved = try assets()
-            guard saved[name] == nil else { return .error("That layer already exists. Import a new version with a different filename.") }
-            guard saved.count < 80, saved.values.reduce(data.count, { $0 + $1.count }) <= 256_000_000 else {
-                return .error("Scene artwork is limited to 80 layers and 256 MB per video; reuse existing layers.")
-            }
+            guard try !assetExists(name) else { return .error("That layer already exists. Import a new version with a different filename.") }
             onActivity?("Saving scene layer \(name)")
             try Self.writeAssets([name: data], to: root)
             return .text("Saved public/scenes/\(name). Render with <Img src={staticFile('scenes/\(name)')} /> from remotion. The app preserves this layer for reopening, revisions and export.")
@@ -219,17 +219,20 @@ import RxAgentSDK
         generatingImage = true
         defer { generatingImage = false }
         do {
-            let saved = try assets()
-            guard saved[name] == nil, saved.count < 80 else { throw ArtworkError("Use a new layer filename; at most 80 layers are allowed.") }
-            var reference: Data?
-            if let name = arguments["reference_name"]?.stringValue {
-                reference = refinementReferences[name] ?? (name.lowercased().hasSuffix(".mp4") ? nil : saved[name])
-                guard reference != nil else { throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.") }
+            guard try !assetExists(name) else { throw ArtworkError("That layer already exists. Generate a new version with a different filename.") }
+            let referenceName = arguments["reference_name"]?.stringValue
+            var reference = referenceName.flatMap { refinementReferences[$0] }
+            let usesPastedReference = reference != nil
+            if let referenceName, reference == nil {
+                guard Self.validAssetName(referenceName), !referenceName.lowercased().hasSuffix(".mp4"), try assetExists(referenceName) else {
+                    throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.")
+                }
+                reference = try Data(contentsOf: assetURL(named: referenceName))
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
             // A saved scene layer as the reference edits that frame; a pasted reference guides a new picture.
             let operation: MediaOperation = reference == nil ? .textToImage
-                : (arguments["reference_name"]?.stringValue).map { refinementReferences[$0] != nil } == true ? .referenceImage : .refineFrame
+                : usesPastedReference ? .referenceImage : .refineFrame
             var artist = artist
             var choice: StoryboardImageModel?
             if let imageChoices {
@@ -257,9 +260,7 @@ import RxAgentSDK
             if let choice { MediaChoices.shared.recordSuccess(.image(choice), operation) }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
-            let latest = try assets()
-            guard latest[name] == nil, latest.count < 80,
-                  latest.values.reduce(png.count, { $0 + $1.count }) <= 256_000_000 else { throw ArtworkError("Scene artwork exceeds the video's asset limit.") }
+            guard try !assetExists(name) else { throw ArtworkError("That layer already exists. Generate a new version with a different filename.") }
             try Self.writeAssets([name: png], to: root)
             onActivity?("Saved scene layer \(name)")
             return .text("Saved public/scenes/\(name). Background: \(transparent ? "transparent alpha" : "opaque"). Use <Img src={staticFile('scenes/\(name)')} />. The layer is already imported and preserved for preview, revisions and export.")

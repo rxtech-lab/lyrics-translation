@@ -362,6 +362,7 @@ struct PreviewDirectorChat: View {
     @Environment(\.agentTheme) private var theme
     @State private var focusTrigger: UUID?
     @State private var editingShotID: String?
+    @State private var mediaModelPresentation = MediaModelMenuPresentation()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -417,19 +418,15 @@ struct PreviewDirectorChat: View {
                         if chat.canSend { send() }
                     }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    LabeledContent("Images") {
-                        MediaModelMenu(title: "Images", requirement: chat.imageRequirement, selection: $chat.imageSelection, pin: designBoard?.imageModel)
-                    }
-                    LabeledContent("Clips") {
-                        MediaModelMenu(title: "Clips", requirement: .video(startsFromFrame: startsFromFrame), selection: $chat.videoSelection)
-                    }
-                }
-                .font(.caption).controlSize(.small).disabled(isRefining)
-                .accessibilityElement(children: .contain).accessibilityLabel("Media models")
                 HStack {
-                    Text("Director").font(.caption).foregroundStyle(.secondary)
-                    DirectorModelMenu(setting: $setting).disabled(isRefining)
+                    DirectorModelMenu(setting: $setting) {
+                        MediaModelMenu(title: "Images", requirement: chat.imageRequirement, selection: $chat.imageSelection,
+                                       pin: designBoard?.imageModel, submenuPresentation: mediaModelPresentation)
+                        MediaModelMenu(title: "Clips", requirement: .video(startsFromFrame: startsFromFrame), selection: $chat.videoSelection,
+                                       submenuPresentation: mediaModelPresentation)
+                    }
+                    .disabled(isRefining)
+                    .modifier(MediaModelMenuPresenter(presentation: mediaModelPresentation))
                     Spacer()
                     if isRefining {
                         Button(cancelling ? "Cancelling…" : "Stop Refinement", systemImage: "stop.circle.fill", action: cancel)

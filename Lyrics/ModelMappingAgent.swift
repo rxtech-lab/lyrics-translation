@@ -5,17 +5,18 @@ import Foundation
 @MainActor enum ModelMappingAgent {
     static let cardLimit = 12_000
 
-    /// The agent found no way to run the model in the engine.
+    /// The agent could not find a mapping with the app's supported options and installed files.
     struct Unsupported: LocalizedError, Equatable {
         let reason: String
-        var errorDescription: String? { "This model cannot run in \(StableDiffusionBuild.title): \(reason)" }
+        var errorDescription: String? { "The agent could not map this download. \(reason)" }
     }
 
     static func prompt(_ record: LocalModelRecord, card: String?, configuration: String?, rejection: String? = nil) -> String {
         let files = record.files.map { "- \($0.path) (\($0.size.map(LocalModelLibrary.size) ?? "unknown size"))" }.joined(separator: "\n")
         let documentation = card.map { String(HuggingFaceHub.cardBody($0).prefix(cardLimit)) } ?? "(This repository has no model card.)"
         return """
-        Map an installed Hugging Face model to the stable-diffusion.cpp engine (sd-cli). Reply with one JSON object only.
+        Map an installed Hugging Face model to Lyric Studio's stable-diffusion.cpp engine (sd-cli, build \(StableDiffusionBuild.version)).
+        Reply with one JSON object only.
 
         Model: \(record.ref.repo) at revision \(record.ref.revision)
         Group: \(record.group.title)
@@ -31,7 +32,7 @@ import Foundation
         \(documentation)
         </model_card>
 
-        The engine accepts these inputs and nothing else:
+        Lyric Studio's mapping accepts these inputs:
         - components: [{"flag": one of \(EngineMapping.Flag.allCases.map(\.rawValue)), "file": a verified path or a preparation output, "prepared": bool}]
           One component must use "diffusion-model" (or "model" for an all-in-one checkpoint).
         - preparations: [{"kind": one of \(EngineMapping.PreparationKind.allCases.map(\.rawValue)), "inputs": [verified paths], "output": "name.safetensors"}]
@@ -42,8 +43,8 @@ import Foundation
         - operations: subset of \(record.group == .video ? "[\"video\"]" : "[\"textToImage\", \"referenceImage\", \"refineFrame\"]")
         - inputs: subset of ["referenceImage", "startFrame"]. referenceImage is an init image (img2img). startFrame is the first frame of an image-to-video model.
         Only list operations and inputs the model card or configuration supports. Omit unknown values rather than guessing.
-        If the engine cannot run this model (an unsupported architecture, or required files that are not part of the installation),
-        reply with {"unsupported": "one sentence naming what is missing"} instead of a mapping.
+        If these mapping options or installed files are insufficient, reply with {"unsupported": "one sentence naming what is missing"}.
+        State which files or options you need. Only claim the engine build does not support an architecture if the supplied evidence establishes it.
         \(rejection.map { "\nYour previous answer was rejected: \($0)\nFix it and answer again." } ?? "")
         """
     }

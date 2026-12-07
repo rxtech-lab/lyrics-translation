@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MLX
 
-/// stable-diffusion.cpp's `sd-cli`: one native Metal engine for FLUX image models and Wan video models.
+/// stable-diffusion.cpp's `sd-cli`: one native Metal engine for local image and video models.
 /// It is a separate download, pinned to one release and verified by its SHA-256. It is never shipped in the app.
 enum StableDiffusionBuild {
     static let version = "master-1203-da1c031"
@@ -109,6 +109,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
     enum Flag: String, Codable, CaseIterable, Sendable {
         case model, diffusionModel = "diffusion-model", highNoiseDiffusionModel = "high-noise-diffusion-model"
         case vae, clipL = "clip_l", clipG = "clip_g", t5xxl, llm, clipVision = "clip_vision"
+        case audioVAE = "audio-vae"
     }
 
     struct Component: Codable, Hashable, Sendable {
@@ -179,6 +180,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
     }
 
     enum Origin: Codable, Hashable, Sendable { case builtIn(String), agent(String, Date) }
+    enum VideoFormat: String, Codable, Sendable { case miniMaxH3 }
 
     var engine = Engine.stableDiffusion
     var components: [Component]
@@ -187,8 +189,19 @@ struct EngineMapping: Codable, Hashable, Sendable {
     var operations: Set<MediaOperation>
     var inputs: Set<MediaInput>
     var origin: Origin
+    var videoFormat: VideoFormat?
 
     var isVideo: Bool { operations.contains(.video) }
+
+    func videoParameters(width: Int, height: Int, frames: Int, fps: Int?) -> (width: Int, height: Int, frames: Int, fps: Int) {
+        if videoFormat == .miniMaxH3 {
+            // H3 generates on a 32-pixel grid at 24 fps with 17n + 5 frames.
+            return (max(64, (width + 31) / 32 * 32), max(64, (height + 31) / 32 * 32),
+                    (max(0, frames - 5) + 16) / 17 * 17 + 5, 24)
+        }
+        return (max(64, width / 16 * 16), max(64, height / 16 * 16),
+                LocalGeneration.frameCount(frames, step: settings.frameStep ?? 1), fps ?? settings.fps ?? 16)
+    }
 
     var fingerprint: String {
         let encoder = JSONEncoder()
@@ -402,10 +415,36 @@ enum SafetensorsFile {
 
 // MARK: Running
 
+/// Denoising advances the entire clip together. Frame counts become available during export.
+struct LocalClipProgress: Sendable {
+    enum Phase: Sendable {
+        case preparing(steps: Int), sampling(done: Int, total: Int), decoding, saving(done: Int), finishing
+    }
+    var phase: Phase
+    var frames: Int
+    var picture: Data?
+
+    var label: String {
+        switch phase {
+        case let .preparing(steps): "Preparing \(frames) frames · 0/\(steps) steps"
+        case let .sampling(done, total): "Denoising \(done * 100 / total)% · Step \(done)/\(total) · \(frames) frames"
+        case .decoding: "Decoding \(frames) frames"
+        case let .saving(done): "Saving frame \(done)/\(frames)"
+        case .finishing: "Finalizing \(frames)-frame clip"
+        }
+    }
+}
+
 /// One `sd-cli` run. Progress lines become status text; peak memory is sampled while it runs.
 enum EngineProcess {
+    struct Step: Equatable, Sendable {
+        let done: Int
+        let total: Int
+        let rate: String
+    }
     struct Failure: LocalizedError {
         let status: Int32
+        let wasSignaled: Bool
         let log: String
         var errorDescription: String? {
             let lower = log.lowercased()
@@ -415,7 +454,8 @@ enum EngineProcess {
             if lower.contains("unknown tensor") || lower.contains("get tensor") || lower.contains("load tensors") {
                 return "The engine could not load this model's files with the current mapping.\n\(log)"
             }
-            return "\(StableDiffusionBuild.title) stopped with status \(status).\n\(log)"
+            let reason = wasSignaled ? "signal" : "status"
+            return "\(StableDiffusionBuild.title) stopped with \(reason) \(status).\n\(log)"
         }
     }
 
@@ -424,18 +464,20 @@ enum EngineProcess {
         private var buffer = ""
         private var lines: [String] = []
         private var peak: UInt64 = 0
-        let status: @Sendable (String) -> Void
-        init(status: @escaping @Sendable (String) -> Void) { self.status = status }
+        let status: @Sendable (Step) -> Void
+        init(status: @escaping @Sendable (Step) -> Void) { self.status = status }
         var tail: String { lock.withLock { lines.suffix(12).joined(separator: "\n") } }
         var peakMemory: UInt64 { lock.withLock { peak } }
         func sample(_ bytes: UInt64) { lock.withLock { peak = max(peak, bytes) } }
 
         func consume(_ data: Data) {
-            let updates: [String] = lock.withLock {
+            let updates: [Step] = lock.withLock {
                 buffer += String(decoding: data, as: UTF8.self)
+                // The CLI repaints the current row. ESC[K ends an update, often minutes before the next CR.
+                buffer = buffer.replacingOccurrences(of: "\u{1b}[K", with: "\n")
                 var parts = buffer.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
                 buffer = parts.removeLast()
-                var updates: [String] = []
+                var updates: [Step] = []
                 for part in parts where !part.trimmingCharacters(in: .whitespaces).isEmpty {
                     lines.append(part)
                     if lines.count > 200 { lines.removeFirst(lines.count - 200) }
@@ -446,17 +488,16 @@ enum EngineProcess {
             updates.forEach(status)
         }
 
-        /// `|====>   | 3/4 - 12.34s/it` → "Step 3 of 4".
-        static func step(_ line: String) -> String? {
+        static func step(_ line: String) -> Step? {
             guard let match = line.firstMatch(of: #/(\d+)/(\d+)\s*-\s*([0-9.]+)\s*(s/it|it/s)/#),
                   let done = Int(match.1), let total = Int(match.2), total > 0, done <= total else { return nil }
-            return "Step \(done) of \(total) · \(match.3)\(match.4)"
+            return Step(done: done, total: total, rate: "\(match.3)\(match.4)")
         }
     }
 
     /// Returns the peak physical memory of the engine process in bytes.
     @discardableResult
-    static func run(_ cli: URL, arguments: [String], status: @escaping @Sendable (String) -> Void) async throws -> UInt64 {
+    static func run(_ cli: URL, arguments: [String], status: @escaping @Sendable (Step) -> Void) async throws -> UInt64 {
         let process = Process()
         process.executableURL = cli
         process.arguments = arguments
@@ -485,27 +526,31 @@ enum EngineProcess {
             }
         }
         defer { sampler.cancel() }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, Error>, Never>) in
                 process.terminationHandler = { process in
                     pipe.fileHandleForReading.readabilityHandler = nil
                     log.consume(pipe.fileHandleForReading.readDataToEndOfFile())
-                    if process.terminationStatus == 0 { continuation.resume() }
-                    else if process.terminationReason == .uncaughtSignal { continuation.resume(throwing: CancellationError()) }
-                    else { continuation.resume(throwing: Failure(status: process.terminationStatus, log: log.tail)) }
+                    if process.terminationStatus == 0 {
+                        continuation.resume(returning: .success(()))
+                    } else {
+                        continuation.resume(returning: .failure(Failure(status: process.terminationStatus,
+                                                                        wasSignaled: process.terminationReason == .uncaughtSignal, log: log.tail)))
+                    }
                 }
                 do {
                     try process.run()
                     if Task.isCancelled { process.terminate() }
                 } catch {
                     process.terminationHandler = nil
-                    continuation.resume(throwing: error)
+                    continuation.resume(returning: .failure(error))
                 }
             }
         } onCancel: {
             if process.isRunning { process.terminate() }
         }
         try Task.checkCancellation()
+        try result.get()
         return log.peakMemory
     }
 }
@@ -525,7 +570,12 @@ enum EngineProcess {
         guard let record = library.record(ref) else { return "\(ref.repo) was deleted. Choose another model." }
         guard record.installed else { return "\(record.title) is not fully downloaded. Finish the download in Settings → Models." }
         guard !library.pendingRemoval.contains(record.id) else { return "\(record.title) is being removed." }
-        guard let mapping = record.mapping else { return "\(record.title) has no engine settings yet. Map it with an agent in Settings → Models." }
+        guard let mapping = record.mapping else {
+            if LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files) {
+                return "Open Settings → Models and choose the compatible MiniMax H3 download."
+            }
+            return "\(record.title) has no engine settings yet. Map it with an agent in Settings → Models."
+        }
         guard mapping.operations.contains(operation) else { return "\(record.title): \(operation.inability.lowercased())." }
         if let missing = inputs.subtracting(mapping.inputs).first {
             return missing == .startFrame ? "\(record.title) cannot start a clip from a picture." : "\(record.title) cannot use reference pictures."
@@ -587,7 +637,9 @@ enum EngineProcess {
             arguments += ["--init-img", source.path, "--strength", String(strength)]
         }
         if width * height > 1024 * 1024 { arguments.append("--vae-tiling") }
-        let peak = try await EngineProcess.run(cli, arguments: arguments, status: status)
+        let peak = try await EngineProcess.run(cli, arguments: arguments) { step in
+            status("Step \(step.done) of \(step.total) · \(step.rate)")
+        }
         let png = try Data(contentsOf: work.appending(path: "out.png"))
         try LocalFrames.checkImage(png, width: width, height: height)
         if !checking {
@@ -605,13 +657,12 @@ enum EngineProcess {
     }
 
     static func video(_ ref: LocalModelRef, prompt: String, width: Int, height: Int, frames: Int, fps: Int? = nil, seed: Int = 42,
-                      startFrame: Data? = nil, checking: Bool = false, status: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Clip {
+                      startFrame: Data? = nil, checking: Bool = false, showPreview: Bool = false,
+                      progress: @escaping @MainActor (LocalClipProgress) -> Void = { _ in }) async throws -> Clip {
         if let problem = blocker(ref, .video, inputs: startFrame == nil ? [] : [.startFrame], checking: checking) { throw LocalModelError(problem) }
         let library = LocalModelLibrary.shared
         guard let record = library.record(ref), let mapping = record.mapping, let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
-        let width = max(64, width / 16 * 16), height = max(64, height / 16 * 16)
-        let frames = frameCount(frames, step: mapping.settings.frameStep ?? 1)
-        let fps = fps ?? mapping.settings.fps ?? 16
+        let (width, height, frames, fps) = mapping.videoParameters(width: width, height: height, frames: frames, fps: fps)
         let key = cacheKey([ref.id, StableDiffusionBuild.version, mapping.fingerprint, "video", prompt, "\(width)x\(height)",
                             String(frames), String(fps), String(seed), startFrame.map { VideoStoryboard.hash($0) } ?? ""])
         let cached = cacheDirectory.appending(path: key + ".mp4")
@@ -629,16 +680,49 @@ enum EngineProcess {
         if let sampler = mapping.settings.sampler { arguments += ["--sampling-method", sampler] }
         if let shift = mapping.settings.flowShift { arguments += ["--flow-shift", String(shift)] }
         if let negative = mapping.settings.negativePrompt, !negative.isEmpty { arguments += ["-n", negative] }
+        if mapping.settings.clipOnCPU { arguments += ["--backend", "te=cpu"] }
         if mapping.settings.offloadToCPU { arguments.append("--offload-to-cpu") }
+        if mapping.videoFormat == .miniMaxH3 { arguments += ["--rng", "cpu"] }
         if let startFrame {
             let source = work.appending(path: "start.png")
             try LocalFrames.fitted(startFrame, width: width, height: height).write(to: source)
             arguments += ["--init-img", source.path]
         }
-        let peak = try await EngineProcess.run(cli, arguments: arguments, status: status)
+        let preview = work.appending(path: "preview.avi")
+        if showPreview {
+            arguments += ["--preview", "proj", "--preview-path", preview.path]
+        }
+        progress(.init(phase: .preparing(steps: mapping.settings.steps), frames: frames))
+        let (updates, channel) = AsyncStream<LocalClipProgress>.makeStream()
+        let display = Task { @MainActor in
+            var picture: Data?
+            for await var update in updates {
+                if showPreview {
+                    switch update.phase {
+                    case .sampling: picture = await EngineVideo.previewFrame(at: preview, previous: picture)
+                    case .decoding: break
+                    default: picture = update.picture
+                    }
+                    update.picture = picture
+                }
+                if !Task.isCancelled { progress(update) }
+            }
+        }
+        defer { channel.finish(); display.cancel() }
+        let peak = try await EngineProcess.run(cli, arguments: arguments) { step in
+            channel.yield(.init(phase: .sampling(done: step.done, total: step.total), frames: frames))
+            if step.done == step.total {
+                channel.yield(.init(phase: .decoding, frames: frames))
+            }
+        }
         let mp4 = work.appending(path: "out.mp4")
-        status("Saving the clip…")
-        try await EngineVideo.convert(avi: avi, to: mp4, fps: fps)
+        try await EngineVideo.convert(avi: avi, to: mp4, fps: fps) { done, total, frame in
+            channel.yield(.init(phase: .saving(done: done), frames: total, picture: showPreview ? frame : nil))
+            if done == total { channel.yield(.init(phase: .finishing, frames: total, picture: showPreview ? frame : nil)) }
+        }
+        channel.finish()
+        await display.value
+        try Task.checkCancellation()
         let data = try Data(contentsOf: mp4)
         if !checking {
             try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
