@@ -3,9 +3,9 @@ import SwiftUI
 typealias KaraokeWindow = DocumentWorkspaceWindow<KaraokeView>
 
 extension DocumentWorkspaceWindow where Content == KaraokeView {
-    func open(song: Binding<Song>, title: String) {
+    func open(song: Binding<Song>, title: String, canEditLines: @escaping () -> Bool = { true }) {
         show(title: title, size: NSSize(width: 1080, height: 780)) { _ in
-            KaraokeView(song: song, title: title)
+            KaraokeView(song: trackingDocumentChanges(to: song), canEditLines: canEditLines, title: title)
         }
     }
 }
@@ -14,7 +14,8 @@ extension DocumentWorkspaceWindow where Content == KaraokeView {
 /// and navigates to song search and word timing.
 struct KaraokeView: DocumentWorkspaceContent {
     static let windowName = "Karaoke"
-    @Binding var song: Song
+    @WorkspaceDocumentBinding var song: Song
+    let canEditLines: () -> Bool
     /// Document title, used as the Apple Music search term.
     var title = ""
     @State private var playback = MusicPlayback.shared
@@ -74,7 +75,7 @@ struct KaraokeView: DocumentWorkspaceContent {
                         ForEach(LyricDisplay.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.menu).help("Which lyrics appear on the karaoke stage")
-                    Button("Auto-Detect", systemImage: "wand.and.stars") { detecting = true }.disabled(song.appleMusic == nil)
+                    Button("Auto-Detect", systemImage: "wand.and.stars") { detecting = true }.disabled(song.lines.isEmpty)
                     Button("Time Words", systemImage: "metronome") { path.append(.timing) }.disabled(song.appleMusic == nil)
                     Menu("More", systemImage: "ellipsis") {
                         Button(song.appleMusic == nil ? "Choose Song…" : "Change Song…", systemImage: "magnifyingglass") { path.append(.search) }
@@ -95,7 +96,7 @@ struct KaraokeView: DocumentWorkspaceContent {
                         report("Linked “\(music.title)”")
                     }
                 case .timing:
-                    KaraokeTimingView(song: $song, track: $track, playback: playback, report: report)
+                    KaraokeTimingView(song: $song, track: $track, playback: playback, canEditLines: canEditLines, report: report)
                 }
             }
         }
@@ -114,7 +115,7 @@ struct KaraokeView: DocumentWorkspaceContent {
         .sheet(isPresented: $detecting) {
             AutoTimingSheet(lines: song.lines.map { $0.words(track) }, trackName: track.rawValue,
                             sampleText: song.lines.prefix(20).map { $0.text(track) }.joined(separator: "\n"),
-                            appleMusicDuration: song.appleMusic?.duration, playback: playback) { lines in
+                            appleMusicDuration: song.appleMusic?.duration, playback: playback, musicID: $song.storyboardMusicID) { lines in
                 song.checkpoint("Before detecting \(track.rawValue.lowercased()) timings")
                 for index in song.lines.indices where lines.indices.contains(index) { song.lines[index].setWords(lines[index], track) }
                 report("Detected timings applied")
@@ -670,6 +671,8 @@ private struct KaraokeTimingView: View {
     @Binding var song: Song
     @Binding var track: KaraokeTrack
     let playback: MusicPlayback
+    let canEditLines: () -> Bool
+    @State private var lineEdit: LineEditRequest?
     var report: (String) -> Void
     @State private var cursor = Cursor(line: 0, word: 0)
     @State private var holding: Cursor?
@@ -783,9 +786,7 @@ private struct KaraokeTimingView: View {
             editingLine = min(cursor.line, song.lines.count - 1); return .handled
         }
         .navigationDestination(item: $editingLine) { line in
-            let lines = song.lines
-            WordTimingEditor(lineCount: lines.count,
-                             text: { lines.indices.contains($0) ? (lines[$0].text(track), lines[$0].tag) : ("", nil) },
+            WordTimingEditor(song: $song, track: track, canEditLines: canEditLines, didInsert: insertedLine,
                              load: { words($0) },
                              readings: readings,
                              save: { commit($0, $1, immediately: true) },
@@ -794,11 +795,15 @@ private struct KaraokeTimingView: View {
                              report: report,
                              line: line)
         }
+        .sheet(item: $lineEdit) { request in
+            LineEditingSheet(song: $song, request: request, didInsert: insertedLine, report: report)
+                .disabled(!canEditLines())
+        }
         .onChange(of: editingLine) { _, line in if line == nil { reloadDraft(); focused = true } }
         .sheet(isPresented: $detecting) {
             AutoTimingSheet(lines: song.lines.indices.map(words), trackName: track.rawValue,
                             sampleText: song.lines.prefix(20).map { $0.text(track) }.joined(separator: "\n"),
-                            appleMusicDuration: song.appleMusic?.duration, playback: playback) { lines in
+                            appleMusicDuration: song.appleMusic?.duration, playback: playback, musicID: $song.storyboardMusicID) { lines in
                 flush()
                 song.checkpoint("Before detecting \(track.rawValue.lowercased()) timings")
                 apply(lines)
@@ -866,6 +871,23 @@ private struct KaraokeTimingView: View {
                          onPlay: { words in Task { do { try await playback.playLine(words) } catch { report("!" + error.localizedDescription) } } },
                          onEdit: { finishHold(); editingLine = index })
             .equatable()
+            .contextMenu {
+                LineEditActions(lineID: line.id) { request in
+                    finishHold()
+                    flush()
+                    lineEdit = request
+                }
+                .disabled(!canEditLines())
+            }
+    }
+
+    /// Rebuild the index-based draft before the precise editor opens the inserted line.
+    private func insertedLine(_ id: UUID) {
+        guard let index = song.lines.firstIndex(where: { $0.id == id }) else { return }
+        flush()
+        reloadDraft()
+        timingHistory = timingHistory.map { Cursor(line: $0.line < index ? $0.line : $0.line + 1, word: $0.word) }
+        cursor = Cursor(line: index, word: 0)
     }
 
     // MARK: Actions

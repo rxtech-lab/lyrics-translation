@@ -10,6 +10,9 @@ options:
   deploymentTarget:
     macOS: '26.0'
 packages:
+  SwiftCMark:
+    url: https://github.com/swiftlang/swift-cmark.git
+    exactVersion: 0.9.0
   MLXSwift:
     url: https://github.com/ml-explore/mlx-swift
     exactVersion: 0.32.3
@@ -33,6 +36,8 @@ targets:
       - path: icon.icon
         buildPhase: resources
     dependencies:
+      - package: SwiftCMark
+        product: cmark-gfm-extensions
       - package: MLXSwift
         product: MLX
       - package: Sparkle
@@ -85,6 +90,10 @@ targets:
             CFBundleTypeIconFile: LyricDocument
             LSHandlerRank: Owner
             LSItemContentTypes: [app.rxlab.lyric-document]
+          - CFBundleTypeName: Lyric Studio Character Designs
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes: [app.rxlab.lyric-cast]
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: app.rxlab.lyric-document
             UTTypeConformsTo: [public.data, public.content]
@@ -92,12 +101,19 @@ targets:
             UTTypeIconFile: LyricDocument.icns
             UTTypeTagSpecification:
               public.filename-extension: [lyricstudio]
+          - UTTypeIdentifier: app.rxlab.lyric-cast
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeDescription: Lyric Studio Character Designs
+            UTTypeTagSpecification:
+              public.filename-extension: [lyriccast]
   LyricPreview:
     type: app-extension
     platform: macOS
     sources:
       - path: QuickLook/Shared
       - path: QuickLook/Preview
+      - path: Lyrics/CharacterDesignFile.swift
+      - path: Lyrics/CharacterDesignPreview.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.LyricStudio.LyricPreview
@@ -112,13 +128,14 @@ targets:
           NSExtensionPointIdentifier: com.apple.quicklook.preview
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewViewController
           NSExtensionAttributes:
-            QLSupportedContentTypes: [app.rxlab.lyric-document]
+            QLSupportedContentTypes: [app.rxlab.lyric-document, app.rxlab.lyric-cast]
   LyricThumbnail:
     type: app-extension
     platform: macOS
     sources:
       - path: QuickLook/Shared
       - path: QuickLook/Thumbnail
+      - path: Lyrics/CharacterDesignFile.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.LyricStudio.LyricThumbnail
@@ -133,7 +150,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.quicklook.thumbnail
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ThumbnailProvider
           NSExtensionAttributes:
-            QLSupportedContentTypes: [app.rxlab.lyric-document]
+            QLSupportedContentTypes: [app.rxlab.lyric-document, app.rxlab.lyric-cast]
             QLThumbnailMinimumDimension: 0
   LyricStudioTests:
     type: bundle.unit-test

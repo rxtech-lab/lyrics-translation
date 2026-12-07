@@ -7,7 +7,7 @@ import RxAgentSDK
 /// Layout: `src/index.tsx` (app entry) and `src/song.json` (timings) belong to the app; everything else under
 /// `src/` belongs to the agent, with `src/video.tsx` exporting the root `Video` component.
 @MainActor final class VideoWorkspace {
-    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]
+    nonisolated static let toolNames: Set<String> = Set(["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]).union(CharacterDesignTools.names)
     static let reserved: Set<String> = ["index.tsx", "song.json"]
     static let extensions: Set<String> = ["tsx", "ts", "jsx", "js", "css"]
     private static let maxFileSize = 200_000, maxFiles = 24
@@ -29,6 +29,23 @@ import RxAgentSDK
     private let drawsArtwork: Bool
     private let artist: VideoArtist
     var sceneMedia: PreviewSceneMedia?
+    /// Image models captured when the refinement started, per operation. Nil keeps the video's own artwork settings.
+    var imageChoices: [MediaOperation: StoryboardImageModel]?
+    /// Called when a media tool cannot run because no compatible model is chosen.
+    var onMediaBlocked: ((String) -> Void)?
+    var characterBoard: VideoStoryboard?
+    private(set) var designEdits: [VideoStoryboard.CharacterDesignEdit] = []
+    var onDesignChange: ((VideoStoryboard) -> Void)?
+
+    func stageCharacterDesign(_ edit: VideoStoryboard.CharacterDesignEdit) throws {
+        guard !closed, var board = characterBoard else { throw ArtworkError("No storyboard designs are available.") }
+        try board.applyCharacterDesign(edit)
+        characterBoard = board
+        sceneMedia?.board = board
+        designEdits.append(edit)
+        onDesignChange?(board)
+    }
+
     struct PreviewLyrics {
         let document: () -> Song
         let mode: VideoLyricMode
@@ -210,12 +227,34 @@ import RxAgentSDK
                 guard reference != nil else { throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.") }
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
-            onActivity?("Generating \(name) with \(artist.configuration.provider.rawValue)…")
-            let artist = artist, source = reference
-            let generation = Task<Data, Error> { try await artist.draw(prompt, transparent: transparent, reference: source) }
+            // A saved scene layer as the reference edits that frame; a pasted reference guides a new picture.
+            let operation: MediaOperation = reference == nil ? .textToImage
+                : (arguments["reference_name"]?.stringValue).map { refinementReferences[$0] != nil } == true ? .referenceImage : .refineFrame
+            var artist = artist
+            var choice: StoryboardImageModel?
+            if let imageChoices {
+                guard let captured = imageChoices[operation] else {
+                    let message = "No image model that can \(operation.title.lowercased()) is chosen in the editor's Images menu."
+                    onMediaBlocked?(message)
+                    throw ArtworkError(message + " The scene is unchanged. Tell the user to choose a compatible model and send the request again.")
+                }
+                choice = captured
+                artist = VideoArtist(captured.configuration)
+            }
+            let modelName = choice.map { MediaChoices.shared.name(.image($0)) } ?? artist.configuration.provider.rawValue
+            onActivity?("Generating \(name) with \(modelName)…")
+            let source = reference
+            let generation = Task<Data, Error> { [artist] in try await artist.draw(prompt, transparent: transparent, reference: source, operation: operation) }
             imageTask = generation
             defer { imageTask = nil }
-            let png = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
+            let png: Data
+            do {
+                png = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
+            } catch {
+                if let choice, !(error is CancellationError) { MediaChoices.shared.recordFailure(.image(choice), operation) }
+                throw error
+            }
+            if let choice { MediaChoices.shared.recordSuccess(.image(choice), operation) }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
             let latest = try assets()
@@ -371,6 +410,12 @@ import RxAgentSDK
                 inputSchema: ["type": "object", "properties": [:]]) { [self] _, _ in
                     await self.refreshVideoLyrics()
                 })
+        }
+        if characterBoard != nil {
+            all += CharacterDesignTools.tools(read: { [weak self] in self?.characterBoard }, save: { [weak self] edit in
+                guard let self else { throw ArtworkError("The video is closed.") }
+                try stageCharacterDesign(edit)
+            })
         }
         if sceneMedia != nil {
             all.append(.dynamic(name: "set_scene_medium",

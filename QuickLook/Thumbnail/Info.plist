@@ -25,6 +25,7 @@
 			<key>QLSupportedContentTypes</key>
 			<array>
 				<string>app.rxlab.lyric-document</string>
+				<string>app.rxlab.lyric-cast</string>
 			</array>
 			<key>QLThumbnailMinimumDimension</key>
 			<integer>0</integer>

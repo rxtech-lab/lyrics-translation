@@ -12,6 +12,8 @@ struct AutoTimingSheet: View {
     let sampleText: String
     let appleMusicDuration: Double?
     let playback: MusicPlayback
+    @Binding var musicID: UUID?
+    var musicStore = StoryboardMusicStore()
     var onApply: ([[TimedWord]]) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -20,7 +22,9 @@ struct AutoTimingSheet: View {
     @State private var capture: SystemAudioCapture?
     @State private var heardCount = 0
     @State private var listenEnd = 0.0
-    @State private var file: URL?
+    @State private var recording: StoryboardMusicStore.Selection?
+    private var file: URL? { recording.map(musicStore.file(for:)) }
+    @State private var musicError: String?
     @State private var fileDuration: Double?
     @State private var importing = false
     @State private var locale = Locale(identifier: "en")
@@ -77,14 +81,28 @@ struct AutoTimingSheet: View {
             locales = supported.sorted { name($0) < name($1) }
             if let match = await SpeechTranscriber.supportedLocale(equivalentTo: locale) { locale = match }
         }
-        .onAppear { if appleMusicDuration == nil { source = .file } }
+        .onChange(of: musicID, initial: true) { restoreMusic() }
+        .onReceive(NotificationCenter.default.publisher(for: StoryboardMusicStore.didChange)) { change in
+            if let id = change.object as? UUID, id == musicID { restoreMusic() }
+        }
+        .task(id: file) {
+            fileDuration = nil
+            if let file, let duration = try? await AVURLAsset(url: file).load(.duration), !Task.isCancelled {
+                fileDuration = duration.seconds
+            }
+        }
+        .alert("Recording", isPresented: Binding(get: { musicError != nil }, set: { if !$0 { musicError = nil } })) {
+            Button("OK") { musicError = nil }
+        } message: { Text(musicError ?? "") }
         .onDisappear { cancel() }
     }
 
     var setup: some View {
         Form {
             Section {
-                Picker("Listen to", selection: $source) { ForEach(Source.allCases) { Text($0.rawValue).tag($0) } }
+                Picker("Listen to", selection: Binding(get: { source }, set: selectSource)) {
+                    ForEach(Source.allCases) { Text($0.rawValue).tag($0).disabled($0 == .appleMusic && appleMusicDuration == nil) }
+                }
                     .pickerStyle(.segmented)
             } footer: {
                 Text(source == .appleMusic
@@ -117,7 +135,7 @@ struct AutoTimingSheet: View {
             Section {
                 LabeledContent("Recording") {
                     HStack {
-                        Text(file?.lastPathComponent ?? "None").foregroundStyle(file == nil ? .secondary : .primary).lineLimit(1).truncationMode(.middle)
+                        Text(recording?.name ?? "None").foregroundStyle(file == nil ? .secondary : .primary).lineLimit(1).truncationMode(.middle)
                         Button(file == nil ? "Choose…" : "Change…") { importing = true }
                     }
                 }
@@ -197,9 +215,22 @@ struct AutoTimingSheet: View {
 
     func name(_ locale: Locale) -> String { Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier }
 
+    private func restoreMusic() {
+        recording = musicStore.load(for: musicID)
+        source = recording?.usesLocal == true || appleMusicDuration == nil ? .file : .appleMusic
+    }
+
+    private func selectSource(_ choice: Source) {
+        do {
+            try musicStore.setUsesLocal(choice == .file, for: musicID)
+            source = choice
+        } catch { musicError = error.localizedDescription }
+    }
+
     func choose(_ url: URL) {
-        file = url
-        fileDuration = (try? AVAudioFile(forReading: url)).map { Double($0.length) / $0.processingFormat.sampleRate }
+        do {
+            try musicStore.importRecording(url, for: &musicID)
+        } catch { musicError = error.localizedDescription }
     }
 
     /// Unique lyric words, passed to the recogniser as vocabulary hints.

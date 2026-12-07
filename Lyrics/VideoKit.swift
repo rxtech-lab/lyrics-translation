@@ -21,7 +21,9 @@ enum VideoKit {
     export type Layer = {src: string; role: 'background' | 'midground' | 'subject' | 'foreground'; motion: string; x: number; y: number; height: number;
       aspect: number; edges: string}; // edges: sides where the artwork itself is cropped, e.g. "b" or "lb"
     export type Shot = {id: string; start: number; end: number; title: string; camera: string; transition: string; energy: number;
-      effects: readonly string[]; lyrics: string; layers: readonly Layer[]; clip?: string};
+      effects: readonly string[]; lyrics: string; layers: readonly Layer[]; clip?: string;
+      /** A singing still: copies of its frame with its mouths painted, and one base-36 digit per frame from `start` saying which shows. */
+      mouths?: {files: readonly string[]; fps: number; start: number; track: string}};
     /** p: progress through the shot (0–1). pulse: 0–1, jumps on each sung word and decays. */
     export type Cue = {t: number; p: number; shot: Shot; pulse: number};
 
@@ -426,6 +428,14 @@ enum VideoKit {
 
     // ---- Shots and cuts ----
 
+    /** The painted mouth of a singing still at song time t; the closed mouth outside its track. */
+    const mouthAt = (shot: Shot, t: number) => {
+      const m = shot.mouths;
+      if (!m || !m.files.length) return null;
+      const i = Math.floor((t - m.start) * m.fps), k = i >= 0 && i < m.track.length ? parseInt(m.track[i], 36) || 0 : 0;
+      return m.files[Math.max(0, Math.min(m.files.length - 1, k))];
+    };
+
     export type Overlays = Record<string, (cue: Cue) => React.ReactNode>;
     // During a transition hold the boundary frame outside the shot. Both players
     // decode the same song-relative source frame, even while scrubbing backwards.
@@ -451,10 +461,10 @@ enum VideoKit {
       if (shot.clip) return <AbsoluteFill style={frameStyle}>
         <Clip shot={shot} file={shot.clip}/>{overlays?.[shot.id]?.(cue)}
       </AbsoluteFill>;
-      const plate = shot.layers.find(l => l.role === 'background'), subjects = shot.layers.filter(l => l.role === 'subject');
+      const plate = shot.layers.find(l => l.role === 'background'), subjects = shot.layers.filter(l => l.role === 'subject'), mouth = mouthAt(shot, t);
       const draw = (role: string) => shot.layers.map((l, i) => l.role === role ? <Cutout key={i} layer={l} shot={shot} p={p} t={t} pulse={pulse} seed={i}/> : null);
       return <AbsoluteFill style={frameStyle}>
-        {plate ? <Plate layer={plate} shot={shot} p={p} t={t}/> : <Backdrop t={t} index={shots.indexOf(shot)}/>}
+        {plate ? <Plate layer={mouth ? {...plate, src: mouth} : plate} shot={shot} p={p} t={t}/> : <Backdrop t={t} index={shots.indexOf(shot)}/>}
         {draw('midground')}
         {shot.effects.map(kind => <Behind key={kind} kind={kind} {...cue}/>)}
         {shot.effects.includes('echo') ? subjects.map((l, i) => [2, 1].map(k => <Cutout key={i + '-' + k} layer={l} shot={shot} p={p} t={t - 0.09 * k} pulse={pulse} seed={i}

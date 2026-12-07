@@ -152,19 +152,30 @@ final class FlowcyTranslationTests: XCTestCase {
         XCTAssertEqual(studio.failedClipIDs, ["first", "second"])
         XCTAssertEqual(try journal.records().count, 2)
 
-        studio.regenerateFailedClips(only: "first")
-        studio.regenerateFailedClips(only: "first") // A second click during submission.
+        defaults.set("different-setting", forKey: FlowcyCapability.video.key)
+        XCTAssertEqual(studio.retryVideoModelID, "video")
+        let alternate = "bytedance/seedance-2.5-flash"
+        studio.regenerateFailedClips(only: "first", video: .flowcy(alternate))
+        studio.regenerateFailedClips(only: "first", video: .flowcy("video")) // A second click during submission.
         await studio.waitForMedia()
         let firstRetry = try XCTUnwrap(journal.records().first)
         XCTAssertEqual(firstRetry.scenes.first?.id, "first")
         XCTAssertEqual(firstRetry.jobID, firstRetry.id.uuidString)
+        func submittedModel(_ request: FlowcyMediaRequest) throws -> String? {
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            return body["model"] as? String
+        }
+        XCTAssertEqual(try submittedModel(firstRetry), alternate)
+        XCTAssertEqual(FlowcyClient(storage: storage, defaults: defaults).retryVideoModelID(), alternate)
+        XCTAssertEqual(defaults.string(forKey: FlowcyCapability.video.key), "different-setting")
         XCTAssertNotNil(firstRetry.failure)
         XCTAssertEqual(try journal.records().count, 3)
 
-        studio.regenerateFailedClips()
+        studio.regenerateFailedClips(video: .flowcy(studio.retryVideoModelID))
         await studio.waitForMedia()
         let records = try journal.records()
         XCTAssertEqual(records.count, 5)
+        XCTAssertEqual(try records.prefix(2).map(submittedModel), [alternate, alternate])
         XCTAssertEqual(Set(records.prefix(2).compactMap { $0.scenes.first?.id }), ["first", "second"])
         XCTAssertEqual(Set(records.compactMap(\.jobID)).count, 3)
         XCTAssertEqual(studio.failedClipIDs, ["first", "second"])

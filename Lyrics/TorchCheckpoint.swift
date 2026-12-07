@@ -54,6 +54,15 @@ struct TorchCheckpoint {
         return array.asType(type)
     }
 
+    /// The stored bytes of one tensor, for rewriting a checkpoint without converting its values.
+    func raw(_ name: String) throws -> (dtype: DType, shape: [Int], bytes: Data) {
+        guard let tensor = tensors[name], let range = entries[prefix + "data/" + tensor.storage] else { throw Failure("missing \(name)") }
+        let length = tensor.shape.reduce(1, *) * tensor.dtype.size
+        let start = range.lowerBound + tensor.offset * tensor.dtype.size
+        guard start + length <= range.upperBound else { throw Failure("truncated \(name)") }
+        return (tensor.dtype, tensor.shape, archive[start ..< start + length])
+    }
+
     // MARK: Zip
 
     private static func zipEntries(_ data: Data) throws -> [String: Range<Int>] {

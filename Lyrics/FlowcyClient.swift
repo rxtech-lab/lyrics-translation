@@ -160,6 +160,18 @@ final class FlowcyAPIRedirectPolicy: NSObject, URLSessionTaskDelegate {
         models(for: capability).first { $0.id == defaults.string(forKey: capability.key) }
     }
 
+    private static let lastVideoModelKey = "flowcy.lastVideoModel"
+
+    func retryVideoModelID(previousRequest: String? = nil) -> String {
+        defaults.string(forKey: Self.lastVideoModelKey) ?? previousRequest ?? defaults.string(forKey: FlowcyCapability.video.key) ?? ""
+    }
+
+    func videoGenerationModel(id: String? = nil) async throws -> FlowcyModel {
+        let model = try await selectedModel(.video, id: id)
+        defaults.set(model.id, forKey: Self.lastVideoModelKey)
+        return model
+    }
+
     func accountID() async throws -> String { try await credentials().user.id }
 
     private func credentials() async throws -> (token: String, user: User) {

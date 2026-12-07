@@ -2,9 +2,25 @@ import CryptoKit
 import Foundation
 
 /// A storyboard can pin a provider and model. Endpoint addresses and credentials come from this Mac.
-struct StoryboardImageModel: Codable, Equatable, Sendable {
+struct StoryboardImageModel: Codable, Hashable, Sendable {
     var provider: ArtworkConfiguration.Provider
     var model: ArtworkModel?
+    /// The installed model, when the provider is on this Mac.
+    var localModel: LocalModelRef?
+
+    /// This Mac's configuration with the provider and model replaced. Endpoint addresses and credentials stay local.
+    var configuration: ArtworkConfiguration {
+        var config = ArtworkConfiguration.load()
+        config.provider = provider
+        config.model = model
+        config.localModel = localModel
+        return config
+    }
+
+    /// Identifies the model in cache keys and footage records, including a local model's revision.
+    var identity: String {
+        [provider.rawValue, model?.id ?? "", localModel?.id ?? ""].joined(separator: "|")
+    }
 }
 
 struct StoryboardImageGeneration: Codable, Equatable, Sendable {
@@ -79,6 +95,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var clipKey: String?
         var clipRequestID: UUID?
         var cast: [String] = []
+        var appearances: [String: [String]]?
         var setting: String?
         var camera = "push-in"
         var transition = "cut"
@@ -100,6 +117,53 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var frameTakeID: UUID?
         /// The take a refined frame is redrawn from.
         var refinedTake: UUID?
+        /// Lyric speakers whose lines move the mouth in lip sync, "" for lines without a speaker. Nil follows the cast.
+        var lipSyncSingers: [String]?
+        /// Mouth shapes painted on the still frame, so the picture sings.
+        var mouthSync: MouthSync?
+        /// Which face in the still sings each lyric speaker's lines.
+        var singingFaces: SingingFaces?
+        /// Links on the first frame of the original clip.
+        var clipSingingFaces: SingingFaces?
+    }
+
+    /// The faces of a still's singers, chosen in lip sync. They belong to one picture; another picture forgets them.
+    struct SingingFaces: Codable, Hashable {
+        var frameTakeID: UUID
+        /// Lyric speaker to the face that sings their lines; `LipSyncSingers.unnamed` for lines without a speaker,
+        /// or for the whole vocal when the words are not timed.
+        var faces: [String: FaceBox]
+    }
+
+    /// A face's box in a picture's top-left pixels.
+    struct FaceBox: Codable, Hashable {
+        var x: Double, y: Double, width: Double, height: Double
+        init(_ rect: CGRect) { x = rect.minX; y = rect.minY; width = rect.width; height = rect.height }
+        var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+    }
+
+    /// A singing still: copies of the frame with the mouth closed, half open and open, and which one shows when.
+    struct MouthSync: Codable, Hashable {
+        /// The picture the mouths were painted on. Another picture makes them outdated.
+        var frameTakeID: UUID
+        /// JPEG copies of the frame, from closed to wide open.
+        var mouths: [Data]
+        /// Frames per second of `track`.
+        var fps: Double
+        /// Song time of the first frame of `track`.
+        var start: Double
+        /// One base-36 digit per frame: the index of the mouth that shows. Before and after it the mouth is closed.
+        /// With several singing faces each copy is one mix of their mouths, the first with every mouth closed.
+        var track: String
+        var singers: [String]
+
+        /// The mouth that shows at song time `time`.
+        func mouth(at time: Double) -> Int {
+            let frame = Int(((time - start) * fps).rounded(.down))
+            guard frame >= 0, frame < track.count else { return 0 }
+            let digit = Int(String(track[track.index(track.startIndex, offsetBy: frame)]), radix: 36) ?? 0
+            return min(max(0, digit), mouths.count - 1)
+        }
     }
     struct Character: Codable, Hashable, Identifiable {
         var name: String
@@ -113,7 +177,11 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         /// Set when the character came from a character file. Its sheets are reused as drawn,
         /// so the character looks the same across songs, until its description or the art style changes.
         var imported: ImportedSheets?
+        var appearances: [CharacterAppearance]?
         var id: String { name }
+
+        /// The most recent drawing can guide a new turnaround even when its outfit is outdated.
+        var importedReference: Data? { imported == nil ? nil : portrait ?? detailSheet }
     }
 
     struct ImportedSheets: Codable, Hashable {
@@ -121,6 +189,8 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var look: String
         /// `VideoStyle` raw value the sheets were drawn in.
         var style: String
+        /// After a revision each new sheet must match its own generation key.
+        var adapted: Bool?
     }
 
     struct SceneDesign: Codable, Hashable, Identifiable {
@@ -167,14 +237,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     var layerCount: Int { imageShots.reduce(0) { $0 + $1.layers.count } }
     var thumbnail: Data? { shots.lazy.compactMap(\.frame).first }
 
-    var artworkConfiguration: ArtworkConfiguration {
-        var config = ArtworkConfiguration.load()
-        if let imageModel {
-            config.provider = imageModel.provider
-            config.model = imageModel.model
-        }
-        return config
-    }
+    var artworkConfiguration: ArtworkConfiguration { imageModel?.configuration ?? ArtworkConfiguration.load() }
 
     var flowcyImageModelID: String? {
         imageModel?.provider == .flowcy ? imageModel?.model?.id : nil
@@ -196,6 +259,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             var title: String?, action: String?, picture: String?
             var medium: StoryboardMedium?, movement: String?
             var cast: [String]?
+            var appearances: [String: [String]]?
             var setting: String?
             var camera: String?, transition: String?
             var effects: [String]?
@@ -203,7 +267,8 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             var lyrics: String?
             var layers: [Layer]?
         }
-        struct Character: Decodable { var name: String; var look: String }
+        struct Appearance: Codable { var name: String; var age: String?; var look: String }
+        struct Character: Decodable { var name: String; var look: String; var appearances: [Appearance]? }
         var title: String?, concept: String?
         var palette: [String]?
         var cast: [Character]?
@@ -235,18 +300,35 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
                 throw PipelineError.invalid("Give each design a distinct name and a visual description.")
             }
         }
+        let imported = cast.filter { $0.imported != nil }
+        for item in proposal.cast {
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let person = imported.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }),
+               item.look.trimmingCharacters(in: .whitespacesAndNewlines) != person.look {
+                throw PipelineError.invalid("Keep \(person.name)’s current look in propose_designs. To adapt existing designs to the lyrics, use adapt_designs_to_lyrics during design review.")
+            }
+        }
+        var revised = proposal.cast.map { item in
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let person = imported.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) { return person }
+            let previous = cast.first { $0.name == name }
+            if let previous, previous.look == item.look { return previous }
+            return Character(name: name, look: item.look, appearances: previous?.appearances)
+        }
+        revised += imported.filter { person in !revised.contains { $0.name == person.name } }
+        var draft = self
+        draft.cast = revised
+        for person in proposal.cast {
+            let name = person.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            for appearance in person.appearances ?? [] {
+                try draft.applyCharacterDesign(.init(action: .saveAppearance, name: name, appearance: appearance.name,
+                                                     age: appearance.age, look: appearance.look))
+            }
+        }
         title = proposal.title
         concept = proposal.concept
         palette = proposal.palette
-        // Characters the user imported are kept exactly as they are, even if the director redescribes or omits them.
-        let imported = cast.filter { $0.imported != nil }
-        var revised = proposal.cast.map { item in
-            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return imported.first { $0.name.lowercased() == name.lowercased() }
-                ?? cast.first { $0.name == name && $0.look == item.look } ?? Character(name: name, look: item.look)
-        }
-        revised += imported.filter { person in !revised.contains { $0.name == person.name } }
-        cast = revised
+        cast = draft.cast
         sceneDesigns = proposal.scenes.map { item in
             let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return sceneDesigns?.first { $0.name == name && $0.look == item.look } ?? SceneDesign(name: name, look: item.look)
@@ -254,7 +336,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         designsConfirmed = false
     }
 
-    enum DesignKind: Hashable { case character, scene }
+    enum DesignKind: String, Decodable, Hashable { case character, scene }
 
     /// Renames or redescribes one character or scene design. Shots that use it follow the new name,
     /// and their pictures become outdated because the description is part of every prompt that uses it.
@@ -270,9 +352,19 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         case .character:
             guard let index = cast.firstIndex(where: { $0.name == old }) else { throw PipelineError.invalid("“\(old)” is no longer in the cast.") }
             cast[index].name = name
+            if cast[index].imported != nil, cast[index].look != look {
+                cast[index].imported?.adapted = true
+                cast[index].turnaroundInstructions = nil
+                cast[index].detailInstructions = nil
+            }
             cast[index].look = look
             if name != old {
-                for shot in shots.indices { shots[shot].cast = shots[shot].cast.map { $0 == old ? name : $0 } }
+                for shot in shots.indices {
+                    shots[shot].cast = shots[shot].cast.map { $0 == old ? name : $0 }
+                    if let selection = shots[shot].appearances?.removeValue(forKey: old) {
+                        shots[shot].appearances?[name] = selection
+                    }
+                }
             }
         case .scene:
             guard let index = sceneDesigns?.firstIndex(where: { $0.name == old }) else { throw PipelineError.invalid("“\(old)” is no longer a scene design.") }
@@ -281,6 +373,81 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             if name != old {
                 for shot in shots.indices where shots[shot].setting == old { shots[shot].setting = name }
             }
+        }
+    }
+
+    struct CharacterDesignEdit: Decodable {
+        enum Action: String, Decodable, CaseIterable {
+            case updateDefault, saveAppearance, removeAppearance, assignAppearances
+        }
+        var action: Action
+        var name: String
+        var appearance: String?
+        var age: String?
+        var look: String?
+        var shotID: String?
+        var appearances: [String]?
+    }
+
+    private func assign(_ labels: [String], to name: String, in shot: inout Shot) throws {
+        guard let person = cast.first(where: { $0.name == name }), shot.cast.contains(name) else {
+            throw PipelineError.invalid("Choose a character in this shot’s cast.")
+        }
+        let allowed = Set((person.appearances ?? []).map(\.name) + [CharacterAppearance.defaultName])
+        guard Set(labels).isSubset(of: allowed), Set(labels).count == labels.count else {
+            throw PipelineError.invalid("Choose each appearance once, using its saved name.")
+        }
+        var selected = shot.appearances ?? [:]
+        selected[name] = labels.isEmpty || labels == [CharacterAppearance.defaultName] ? nil : labels
+        shot.appearances = selected.isEmpty ? nil : selected
+    }
+
+    mutating func applyCharacterDesign(_ edit: CharacterDesignEdit) throws {
+        guard let index = cast.firstIndex(where: { $0.name == edit.name }) else {
+            throw PipelineError.invalid("Read the cast and choose an existing character.")
+        }
+        let previous = self
+        let cleanLook = edit.look?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch edit.action {
+        case .updateDefault:
+            try reviseDesign(.character, named: edit.name, name: edit.name, look: cleanLook)
+        case .assignAppearances:
+            guard let position = shots.firstIndex(where: { $0.id == edit.shotID }), let labels = edit.appearances else {
+                throw PipelineError.invalid("Provide a shot ID and its complete list of appearances for this character.")
+            }
+            var shot = shots[position]
+            try assign(labels, to: edit.name, in: &shot)
+            shots[position] = shot
+        case .saveAppearance, .removeAppearance:
+            let label = edit.appearance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !label.isEmpty, label.caseInsensitiveCompare(CharacterAppearance.defaultName) != .orderedSame else {
+                throw PipelineError.invalid("Give the appearance a distinct name. Default is reserved for the main design.")
+            }
+            var variants = cast[index].appearances ?? []
+            let existing = variants.firstIndex { $0.name.caseInsensitiveCompare(label) == .orderedSame }
+            if edit.action == .removeAppearance {
+                guard let existing else { throw PipelineError.invalid("The appearance no longer exists.") }
+                let removed = variants.remove(at: existing)
+                for position in shots.indices {
+                    guard let labels = shots[position].appearances?[edit.name], labels.contains(removed.name) else { continue }
+                    var shot = shots[position]
+                    try assign(labels.filter { $0 != removed.name }, to: edit.name, in: &shot)
+                    shots[position] = shot
+                }
+            } else {
+                guard !cleanLook.isEmpty else { throw PipelineError.invalid("Describe this appearance’s look.") }
+                if let existing {
+                    variants[existing].look = cleanLook
+                    if let age = edit.age { variants[existing].age = age.trimmingCharacters(in: .whitespacesAndNewlines) }
+                } else {
+                    variants.append(.init(name: label, age: edit.age?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", look: cleanLook))
+                }
+            }
+            cast[index].appearances = variants.isEmpty ? nil : variants
+        }
+        for position in shots.indices where shots[position].refinedTake != nil &&
+            previous.people(previous.shots[position]) != people(shots[position]) {
+            shots[position].refinedTake = nil
         }
     }
 
@@ -321,7 +488,11 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             guard known != nil || item.start != nil else { throw PipelineError.invalid("Shot \(item.id) is new, so it needs a start time.") }
             // An existing ID carries both prompts, manual choices and attached media across full rewrites.
             var shot = next.shots.first { $0.id == item.id } ?? known ?? Shot(id: item.id, start: item.start ?? 0)
-            if let proposal = item.medium { shot.proposedMedium = planningMode == .imagesOnly ? .image : proposal }
+            // Images-only planning defaults new scenes to stills. A later plan edit keeps
+            // any existing scene the user asked the director to switch to video.
+            if let proposal = item.medium {
+                shot.proposedMedium = planningMode == .imagesOnly ? (known?.proposedMedium ?? .image) : proposal
+            }
             let preserveImageStaging = shot.mediumLocked && shot.medium == .image && item.medium == .video
             if let prompt = item.movement, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 shot.movement = prompt
@@ -334,7 +505,14 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
                 if value != shot.picture { shot.refinedTake = nil }
                 shot.picture = value
             }
-            if let value = item.cast { shot.cast = value }
+            if let value = item.cast {
+                shot.cast = value
+                shot.appearances = shot.appearances?.filter { value.contains($0.key) }
+            }
+            if let selections = item.appearances {
+                for (name, labels) in selections { try next.assign(labels, to: name, in: &shot) }
+            }
+            if shot.refinedTake != nil, let known, people(known) != next.people(shot) { shot.refinedTake = nil }
             if let value = item.setting { shot.setting = value }
             if let value = item.camera, !preserveImageStaging { shot.camera = value }
             if let value = item.transition { shot.transition = value }
@@ -429,12 +607,21 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     /// Compact form for the agent.
     var report: String {
         struct Out: Encodable {
-            struct Shot: Encodable { var id: String, scene: Int, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], setting: String?, camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
-            var title: String, concept: String, palette: [String], cast: [[String: String]], scenes: [[String: String]]?, shots: [Shot]
+            struct Shot: Encodable { var id: String, scene: Int, medium: StoryboardMedium, mediumLocked: Bool, movement: String, start: Double, end: Double, title: String, action: String, picture: String, cast: [String], appearances: [String: [String]]?, setting: String?, camera: String, transition: String, effects: [String], energy: Double, lyrics: String, layers: [Layer] }
+            struct Person: Encodable {
+                var name: String, look: String, revision: String, importedLook: String?, appearances: [Edit.Appearance]?
+            }
+            var title: String, concept: String, palette: [String], cast: [Person], scenes: [[String: String]]?, shots: [Shot]
         }
-        let out = Out(title: title, concept: concept, palette: palette, cast: cast.map { ["name": $0.name, "look": $0.look] }, scenes: sceneDesigns?.map { ["name": $0.name, "look": $0.look] }, shots: shots.enumerated().map { number, shot in
+        let castDescriptions = cast.map { person in
+            Out.Person(name: person.name, look: person.look, revision: Self.hash(person.look), importedLook: person.imported?.look,
+                       appearances: person.appearances?.map { .init(name: $0.name, age: $0.age, look: $0.look) })
+        }
+        let out = Out(title: title, concept: concept, palette: palette, cast: castDescriptions, scenes: sceneDesigns?.map {
+            ["name": $0.name, "look": $0.look, "revision": Self.hash($0.look)]
+        }, shots: shots.enumerated().map { number, shot in
             .init(id: shot.id, scene: number + 1, medium: shot.medium, mediumLocked: shot.mediumLocked, movement: shot.movement, start: shot.start, end: shot.end, title: shot.title, action: shot.action,
-                  picture: shot.picture, cast: shot.cast, setting: shot.setting, camera: shot.camera,
+                  picture: shot.picture, cast: shot.cast, appearances: shot.appearances, setting: shot.setting, camera: shot.camera,
                   transition: shot.transition, effects: shot.effects, energy: shot.energy, lyrics: shot.lyrics, layers: shot.layers)
         })
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -445,7 +632,17 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     // MARK: Pictures
 
     private func people(_ shot: Shot) -> String {
-        shot.cast.compactMap { name in cast.first { $0.name == name }.map { "\($0.name): \($0.look)" } }.joined(separator: "\n")
+        shot.cast.compactMap { name -> String? in
+            guard let person = cast.first(where: { $0.name == name }) else { return nil }
+            let base = "\(person.name): \(person.look)"
+            guard let labels = shot.appearances?[name], !labels.isEmpty else { return base }
+            let looks = labels.compactMap { label -> String? in
+                if label == CharacterAppearance.defaultName { return "Default: \(person.look)" }
+                return person.appearances?.first { $0.name == label }.map { "\($0.name): \($0.description)" }
+            }
+            let staging = looks.count > 1 ? "Show these \(looks.count) versions of the same person together." : "Show this version."
+            return "\(base) (identity reference). \(staging) Use the age and styling specified for each appearance:\n" + looks.joined(separator: "\n")
+        }.joined(separator: "\n")
     }
     /// Shared by every picture so the video reads as one production.
     private var treatment: String {
@@ -457,12 +654,15 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
 
     func portraitPrompt(_ character: Character, details: Bool = false) -> String {
         let instructions = details ? character.detailInstructions : character.turnaroundInstructions
+        let identity = character.imported.flatMap { source in
+            source.look == character.look ? nil : "Imported design: \(source.look)\nPreserve the character’s identity. Use the current model-sheet description below for all changes.\n"
+        } ?? ""
         let layout = details
             ? "Expression and detail sheet. Show consistent close-ups of the same face neutral, smiling, sad, surprised and singing. Show the eyes, hair construction from behind, hands, outfit layers, seams, accessories and footwear in separate readable detail views."
             : "Full-body turnaround on one sheet: front, three-quarter, side and back at the same scale, head to toe. Include a large face close-up. Show the silhouette, proportions, hairstyle, clothing layers, materials, colours, accessories and shoes consistently from every angle."
         return """
         \(treatment)
-        Character model sheet for \(character.name): \(character.look)
+        \(identity)Character model sheet for \(character.name): \(character.look)
         Show the design as a dimensional 3D character model with clear volume in the selected art style. Use neutral studio lighting and a plain background.
         \(layout)\(instructions.map { "\nRefinement instructions: \($0)" } ?? "")
         \(Self.noText)
@@ -479,14 +679,41 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
 
     /// Imported sheets stay valid while the character keeps its imported description and the video keeps a compatible style.
     func keepsImportedSheets(_ person: Character) -> Bool {
-        guard let imported = person.imported, imported.look == person.look else { return false }
+        guard let imported = person.imported, imported.adapted != true, imported.look == person.look else { return false }
         return look.style == .auto || imported.style == VideoStyle.auto.rawValue || imported.style == look.style.rawValue
     }
 
+    func appearanceModel(_ appearance: CharacterAppearance, of person: Character) -> Character {
+        Character(name: "\(person.name) (\(appearance.name))",
+                  look: "Identity reference: \(person.look)\nShow this appearance with its specified age and styling: \(appearance.description)")
+    }
+
+    func currentSheet(_ appearance: CharacterAppearance, of person: Character) -> Data? {
+        let model = appearanceModel(appearance, of: person)
+        if appearance.sheetKey == portraitKey(model) { return appearance.sheet }
+        guard keepsImportedSheets(person), appearance.sheetKey == portableSheetKey(appearance, of: person) else { return nil }
+        return appearance.sheet
+    }
+
+    fileprivate func portableSheetKey(_ appearance: CharacterAppearance, of person: Character) -> String {
+        let model = appearanceModel(appearance, of: person)
+        return "import:" + Self.hash(model.name + "\n" + model.look)
+    }
+
     func characterReferences(for shot: Shot) -> [Data] {
-        shot.cast.compactMap { name in cast.first { $0.name == name } }.flatMap { person in
-            [currentPortrait(person), currentDetails(person)].compactMap { $0 }
+        shot.cast.compactMap { name in cast.first { $0.name == name } }.flatMap { references(for: $0, in: shot) }
+    }
+
+    func references(for person: Character, in shot: Shot) -> [Data] {
+        let base = [currentPortrait(person), currentDetails(person)].compactMap { $0 }
+        guard let labels = shot.appearances?[person.name], !labels.isEmpty else { return base }
+        let sheets = labels.flatMap { label -> [Data] in
+            if label == CharacterAppearance.defaultName { return base }
+            guard let appearance = person.appearances?.first(where: { $0.name == label }),
+                  let sheet = currentSheet(appearance, of: person) else { return [] }
+            return [sheet]
         }
+        return sheets.isEmpty ? base : sheets
     }
 
     func sceneDesignPrompt(_ scene: SceneDesign) -> String {
@@ -543,6 +770,11 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     /// Every scene of an illustrated video has a picture. A video scene's clip starts from it.
     var drawsFrames: Bool { look.style.usesArtwork }
     func hasCurrentFrame(_ shot: Shot) -> Bool { shot.frame != nil && shot.frameKey == frameKey(shot) }
+    /// A still whose painted mouths belong to the picture it shows now.
+    func hasCurrentMouthSync(_ shot: Shot) -> Bool {
+        guard shot.medium == .image, drawsFrames, let sync = shot.mouthSync, !sync.mouths.isEmpty else { return false }
+        return sync.frameTakeID == shot.frameTakeID && hasCurrentFrame(shot)
+    }
     func hasCurrentClip(_ shot: Shot) -> Bool {
         guard shot.clip != nil, shot.clipKey == clipKey(shot) else { return false }
         guard let source = shot.clipFrameTakeID else { return true }
@@ -556,28 +788,40 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         let prompt = medium == .image ? framePrompt(shot) : clipGenerationPrompt(shot)
         var fields = [medium.rawValue, String(shot.start), String(shot.end), "16:9", look.rawValue, prompt]
         fields += referenceKeys(for: shot)
-        if medium == .image, let imageModel { fields += [imageModel.provider.rawValue, imageModel.model?.id ?? ""] }
+        if medium == .image, let imageModel {
+            fields += [imageModel.provider.rawValue, imageModel.model?.id ?? ""]
+            if let local = imageModel.localModel { fields.append(local.id) }
+        }
         return Self.hash((try? JSONEncoder().encode(fields)) ?? Data())
     }
     func clipKey(_ shot: Shot) -> String { mediaRevision(shot, .video) }
 
     private func imageKey(_ prompt: String) -> String {
         guard let imageModel else { return Self.hash(prompt) }
-        return Self.hash([imageModel.provider.rawValue, imageModel.model?.id ?? "", prompt].joined(separator: "\u{1F}"))
+        return Self.hash(([imageModel.provider.rawValue, imageModel.model?.id ?? ""] + (imageModel.localModel.map { [$0.id] } ?? []) + [prompt])
+            .joined(separator: "\u{1F}"))
     }
 
     func portraitKey(_ character: Character, details: Bool = false) -> String { imageKey(portraitPrompt(character, details: details)) }
     func sceneDesignKey(_ scene: SceneDesign) -> String { imageKey(sceneDesignPrompt(scene)) }
     // Supplemental sheets can be drawn after the shots were planned. A newly available
     // sheet changes the opening frame, and therefore the clip composed from that frame.
+    /// A drawn frame follows the model that drew it; a frame still to draw follows the default.
     private func referenceKeys(for shot: Shot) -> [String] {
-        guard artworkConfiguration.provider != .flowcy else { return [] }
+        let flowcy = shot.frame != nil ? shot.frameProvider == ArtworkConfiguration.Provider.flowcy.rawValue : artworkConfiguration.provider == .flowcy
+        guard !flowcy else { return [] }
         if let scene = sceneDesigns?.first(where: { $0.name == shot.setting }), scene.referenceInstructions != nil,
            currentSceneReference(scene) != nil, let key = scene.referenceKey, characterReferences(for: shot).isEmpty {
             return [key]
         }
         return shot.cast.compactMap { name in cast.first { $0.name == name } }.flatMap { person in
-            [person.turnaroundInstructions != nil && currentPortrait(person) != nil ? person.portraitKey : nil,
+            let keys = shot.appearances?[person.name]?.compactMap { label -> String? in
+                guard let appearance = person.appearances?.first(where: { $0.name == label }),
+                      currentSheet(appearance, of: person) != nil else { return nil }
+                return appearance.sheetKey
+            } ?? []
+            if !keys.isEmpty, shot.appearances?[person.name]?.contains(CharacterAppearance.defaultName) != true { return keys }
+            return keys + [person.turnaroundInstructions != nil && currentPortrait(person) != nil ? person.portraitKey : nil,
              currentDetails(person) != nil ? person.detailSheetKey : nil].compactMap { $0 }
         }
     }
@@ -591,7 +835,28 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     // MARK: Motion kit data
 
     /// A painted layer's file and how it sits in its own image.
-    struct Placed { var file: String; var aspect: Double; var edges: String; var isCompleteFrame = false }
+    struct Placed {
+        var file: String; var aspect: Double; var edges: String; var isCompleteFrame = false
+        /// Files of a singing still's mouths, closed to open, on the complete frame.
+        var mouths: [String]? = nil
+    }
+
+    /// A singing still in src/storyboard.ts: the kit swaps the plate for `files[track[frame]]`.
+    struct StagedMouths: Encodable {
+        var files: [String], fps: Double, start: Double, track: String
+    }
+
+    static func mouthFilename(index: Int, mouth: Int) -> String { "shot-\(index + 1)-mouth-\(mouth + 1).jpg" }
+    static func frameFilename(index: Int) -> String { "shot-\(index + 1)-frame.jpg" }
+
+    /// Assets and placement of a lip-synced still. It plays as its complete frame, so the mouths line up with it.
+    func singingStill(_ shot: Shot, index: Int) -> (assets: [String: Data], placed: Placed)? {
+        guard hasCurrentMouthSync(shot), let frame = shot.frame, let sync = shot.mouthSync else { return nil }
+        var assets = [Self.frameFilename(index: index): frame]
+        let names = sync.mouths.indices.map { Self.mouthFilename(index: index, mouth: $0) }
+        for (name, data) in zip(names, sync.mouths) { assets[name] = data }
+        return (assets, Placed(file: Self.frameFilename(index: index), aspect: 16.0 / 9.0, edges: "", isCompleteFrame: true, mouths: names))
+    }
 
     /// Filenames use the shot's position so planner-provided IDs never become paths.
     static func clipFilename(index: Int) -> String { "shot-\(index + 1)-clip.mp4" }
@@ -609,7 +874,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     func source(_ art: [String: [Placed]]) throws -> String {
         struct Out: Encodable {
             struct Layer: Encodable { var src: String, role: String, motion: String, x: Double, y: Double, height: Double, aspect: Double, edges: String }
-            struct Shot: Encodable { var id: String, start: Double, end: Double, title: String, camera: String, transition: String, energy: Double, effects: [String], lyrics: String, layers: [Layer], clip: String? }
+            struct Shot: Encodable { var id: String, start: Double, end: Double, title: String, camera: String, transition: String, energy: Double, effects: [String], lyrics: String, layers: [Layer], clip: String?, mouths: StagedMouths? }
             var title: String, palette: [String], shots: [Shot]
         }
         let out = Out(title: title, palette: palette, shots: shots.enumerated().map { index, shot in
@@ -620,7 +885,10 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
             return .init(id: shot.id, start: shot.start, end: shot.end, title: shot.title, camera: shot.camera, transition: shot.transition, energy: shot.energy,
                          effects: shot.effects, lyrics: shot.lyrics, layers: zip(layers, placed).map { layer, image in
                 .init(src: image.file, role: layer.role, motion: layer.motion, x: layer.x, y: layer.y, height: layer.height, aspect: image.aspect, edges: image.edges)
-            }, clip: shot.medium == .video ? Self.clipFilename(index: index) : nil)
+            }, clip: shot.medium == .video ? Self.clipFilename(index: index) : nil,
+                         mouths: placed.first?.mouths.flatMap { files in
+                shot.mouthSync.map { StagedMouths(files: files, fps: $0.fps, start: $0.start, track: $0.track) }
+            })
         })
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return "// The approved storyboard. The motion kit stages each shot from these values.\nexport const storyboard = \(String(decoding: try encoder.encode(out), as: UTF8.self));\n"
@@ -629,51 +897,21 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
 
 // MARK: Character files
 
-/// Characters saved to disk with their model sheets, so another song's storyboard can reuse them.
-struct CharacterDesignFile: Codable {
-    static let format = "com.lyricstudio.characters"
-    static let fileExtension = "lyriccast.json"
-
-    struct Entry: Codable, Hashable {
-        var name: String
-        var look: String
-        var style: String
-        var turnaround: Data?
-        var details: Data?
-        var turnaroundInstructions: String?
-        var detailInstructions: String?
-    }
-
-    var format = Self.format
-    var version = 1
-    var exported = Date()
-    var characters: [Entry]
-
+extension CharacterDesignFile {
     init(_ characters: [VideoStoryboard.Character], from board: VideoStoryboard) {
         self.characters = characters.map { person in
             Entry(name: person.name, look: person.look,
                   // Sheets drawn for this board use its style. Sheets carried over keep the style they were drawn in.
                   style: board.keepsImportedSheets(person) ? person.imported?.style ?? board.look.style.rawValue : board.look.style.rawValue,
                   turnaround: board.currentPortrait(person), details: board.currentDetails(person),
-                  turnaroundInstructions: person.turnaroundInstructions, detailInstructions: person.detailInstructions)
+                  turnaroundInstructions: person.turnaroundInstructions, detailInstructions: person.detailInstructions,
+                  appearances: person.appearances?.map { appearance in
+                      var exported = appearance
+                      exported.sheet = board.currentSheet(appearance, of: person)
+                      exported.sheetKey = exported.sheet == nil ? nil : board.portableSheetKey(appearance, of: person)
+                      return exported
+                  })
         }
-    }
-
-    init(data: Data) throws {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let file = try? decoder.decode(Self.self, from: data), file.format == Self.format else {
-            throw PipelineError.invalid("This file is not a Lyric Studio character file.")
-        }
-        guard file.version <= 1 else { throw PipelineError.invalid("This character file was saved by a newer version of Lyric Studio.") }
-        self = file
-    }
-
-    func encoded() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(self)
     }
 
     /// Characters ready to seed a new storyboard. Their sheets count as drawn while they keep this description.
@@ -687,7 +925,7 @@ struct CharacterDesignFile: Codable {
                 portrait: entry.turnaround, portraitKey: entry.turnaround.map(VideoStoryboard.hash),
                 detailSheet: entry.details, detailSheetKey: entry.details.map(VideoStoryboard.hash),
                 turnaroundInstructions: entry.turnaroundInstructions, detailInstructions: entry.detailInstructions,
-                imported: .init(look: look, style: entry.style))
+                imported: .init(look: look, style: entry.style), appearances: entry.appearances)
         }
     }
 

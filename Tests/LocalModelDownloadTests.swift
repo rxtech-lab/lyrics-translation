@@ -1,0 +1,322 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import LyricStudio
+
+/// Downloads, disk space and file integrity, with the Hub replaced by an in-memory server.
+@MainActor
+final class LocalModelDownloadTests: XCTestCase {
+    /// Serves files from memory in chunks, resuming from a partial file like a range request.
+    final class FakeHub: @unchecked Sendable {
+        private let lock = NSLock()
+        private var contents: [String: Data] = [:]
+        private(set) var requests: [String: Int] = [:]
+        private var active: [String: Int] = [:]
+        private(set) var mostConcurrent: [String: Int] = [:]
+        var chunk = 20_000
+        var delay: Duration = .milliseconds(5)
+
+        func serve(_ name: String, _ data: Data) { lock.withLock { contents[name] = data } }
+        func count(_ name: String) -> Int { lock.withLock { requests[name, default: 0] } }
+        func concurrency(_ name: String) -> Int { lock.withLock { mostConcurrent[name, default: 0] } }
+
+        func fetch(_ url: URL, _ destination: URL, _ progress: @escaping @Sendable (Int64) -> Void) async throws {
+            let data: Data = try lock.withLock {
+                guard let name = contents.keys.first(where: { url.path.hasSuffix("/" + $0) }), let data = contents[name] else {
+                    throw LocalModelError("404 \(url.path)")
+                }
+                requests[name, default: 0] += 1
+                active[name, default: 0] += 1
+                mostConcurrent[name] = max(mostConcurrent[name, default: 0], active[name, default: 0])
+                return data
+            }
+            let name = lock.withLock { contents.keys.first { url.path.hasSuffix("/" + $0) } ?? "" }
+            defer { lock.withLock { active[name, default: 0] -= 1 } }
+            let manager = FileManager.default
+            if !manager.fileExists(atPath: destination.path) { manager.createFile(atPath: destination.path, contents: nil) }
+            let handle = try FileHandle(forWritingTo: destination)
+            defer { try? handle.close() }
+            var offset = Int(try handle.seekToEnd())
+            progress(Int64(offset))
+            while offset < data.count {
+                try Task.checkCancellation()
+                try await Task.sleep(for: delay)
+                let end = min(data.count, offset + chunk)
+                try handle.write(contentsOf: data[offset..<end])
+                offset = end
+                progress(Int64(offset))
+            }
+        }
+    }
+
+    private var root: URL!
+    private let hub = FakeHub()
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appending(path: "download-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: root) }
+
+    private func library() -> LocalModelLibrary {
+        let library = LocalModelLibrary(root: root)
+        let hub = hub
+        library.fetcher = { url, _, destination, progress in try await hub.fetch(url, destination, progress) }
+        return library
+    }
+
+    private func sha(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+
+    private func bytes(_ count: Int, seed: UInt8) -> Data { Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31) ^ seed }) }
+
+    private func hubFile(_ name: String, _ data: Data) -> HubFile {
+        hub.serve(name, data)
+        return HubFile(path: name, size: Int64(data.count), sha256: sha(data))
+    }
+
+    private func repository(_ files: [HubFile]) -> HubRepository {
+        HubRepository(id: "test/model", revision: String(repeating: "a", count: 40), pipelineTag: "text-to-image", gated: false,
+                      libraryName: nil, tags: [], files: files, card: nil, configuration: nil)
+    }
+
+    private func plan(_ name: String, _ repository: HubRepository, _ paths: [String], mapping: EngineMapping? = nil) -> LocalModelPlan {
+        LocalModelPlan(name: name, files: repository.files.filter { paths.contains($0.path) }.map {
+            LocalModelFile(path: $0.path, size: $0.size, sha256: $0.sha256, origin: "\(repository.id)@\(repository.revision)")
+        }, mapping: mapping)
+    }
+
+    private func wait(timeout: Double = 20, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("Timed out") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testTransferRateExcludesResumedBytesAndResetsAfterRestart() {
+        var rate = TransferRate()
+        let start = ContinuousClock.now
+        rate.record(500_000, at: start)
+        rate.record(540_000, at: start + .milliseconds(250))
+        XCTAssertNil(rate.bytesPerSecond)
+
+        rate.record(600_000, at: start + .milliseconds(500))
+        XCTAssertEqual(rate.bytesPerSecond, 200_000)
+
+        rate.record(0, at: start + .milliseconds(750))
+        XCTAssertNil(rate.bytesPerSecond)
+        XCTAssertFalse(rate.record(630_000, at: start + .milliseconds(700)))
+        rate.record(50_000, at: start + .milliseconds(1250))
+        XCTAssertEqual(rate.bytesPerSecond, 100_000)
+    }
+
+    func testVerificationReportsBytesBeforeInstallingTheFile() throws {
+        let data = Data(repeating: 0x44, count: 17 << 20)
+        let partial = root.appending(path: "weights.part")
+        let destination = root.appending(path: "weights")
+        try data.write(to: partial)
+        let file = LocalModelFile(path: "weights", size: Int64(data.count), sha256: sha(data))
+        var checked: [Int64] = []
+
+        try LocalModelLibrary.install(file, from: partial, to: destination) { bytes in
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            checked.append(bytes)
+        }
+
+        let first = try XCTUnwrap(checked.first)
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertLessThan(first, Int64(data.count))
+        XCTAssertEqual(checked.last, Int64(data.count))
+        XCTAssertTrue(IntegrityMarker.matches(destination, key: file.integrityKey, expectedSize: file.size))
+    }
+
+    // MARK: Shared files
+
+    func testVariantsSharingAFileUseOneTransferAndCancellingOneKeepsTheOther() async throws {
+        let shared = bytes(400_000, seed: 1), first = bytes(60_000, seed: 2), second = bytes(80_000, seed: 3)
+        let repo = repository([hubFile("encoder.bin", shared), hubFile("a.bin", first), hubFile("b.bin", second)])
+        let library = library()
+        library.spaceProvider = { 10_000_000 }
+        let a = library.add(repo, plan: plan("A", repo, ["encoder.bin", "a.bin"]), group: .image)
+        let b = library.add(repo, plan: plan("B", repo, ["encoder.bin", "b.bin"]), group: .image)
+
+        try await wait { if case .downloading(_, let received, _, _)? = library.activity[a.id] { received > 40_000 } else { false } }
+        library.cancel(a.id)
+        try await wait { library.record(id: b.id)?.installed == true }
+        try await wait { library.activity[a.id] == nil }
+
+        XCTAssertEqual(hub.concurrency("encoder.bin"), 1, "One writer per shared file")
+        XCTAssertEqual(hub.count("encoder.bin"), 1, "The shared file is fetched once")
+        XCTAssertTrue(library.record(id: a.id)?.downloadProblem?.hasPrefix("Download cancelled") == true)
+        XCTAssertNil(library.record(id: b.id)?.downloadProblem)
+        let encoder = try XCTUnwrap(library.record(id: b.id)?.files.first { $0.path == "encoder.bin" })
+        XCTAssertTrue(library.verified(encoder))
+        XCTAssertEqual(try Data(contentsOf: library.blobURL(encoder)), shared, "The published checksum passed")
+        let installedB = try XCTUnwrap(library.record(id: b.id))
+        XCTAssertEqual(library.reclaimableBytes(installedB), library.installedBytes(installedB) - (library.blobBytes[encoder.blob] ?? 0),
+                       "A still lists the encoder, so deleting B keeps it")
+
+        // A now needs only its own file; exactly that much space is enough.
+        let recordA = try XCTUnwrap(library.record(id: a.id))
+        XCTAssertEqual(library.remainingBytes(recordA.files), Int64(first.count) - library.partialBytes(recordA.files[1]))
+        library.spaceProvider = { library.requiredSpace(recordA) }
+        library.download(a.id)
+        try await wait { library.record(id: a.id)?.installed == true }
+        XCTAssertEqual(hub.count("encoder.bin"), 1)
+    }
+
+    func testPreflightCountsResumedBytesAndPreparationSpace() async throws {
+        let shardA = SafetensorsFixture.shard(tensor: "a.weight", bytes: [UInt8](repeating: 1, count: 30_000))
+        let shardB = SafetensorsFixture.shard(tensor: "b.weight", bytes: [UInt8](repeating: 2, count: 30_000))
+        let unet = bytes(100_000, seed: 9)
+        let repo = repository([hubFile("unet.safetensors", unet), hubFile("t5/one.safetensors", shardA), hubFile("t5/two.safetensors", shardB)])
+        let mapping = SafetensorsFixture.mapping()
+        let library = library()
+        library.spaceProvider = { 0 }
+        let record = library.add(repo, plan: plan("Prepared", repo, ["unet.safetensors", "t5/one.safetensors", "t5/two.safetensors"], mapping: mapping),
+                                 group: .image)
+        XCTAssertTrue(library.record(id: record.id)?.downloadProblem?.contains("to prepare") == true)
+
+        // A cancelled download left 40 000 bytes of the unet.
+        let unetFile = try XCTUnwrap(record.files.first { $0.path == "unet.safetensors" })
+        try FileManager.default.createDirectory(at: library.blobs, withIntermediateDirectories: true)
+        try unet.prefix(40_000).write(to: library.blobURL(unetFile).appendingPathExtension("part"))
+        let total = Int64(unet.count + shardA.count + shardB.count)
+        XCTAssertEqual(library.remainingBytes(record.files), total - 40_000)
+        XCTAssertEqual(library.preparationBytes(record), Int64(shardA.count + shardB.count))
+
+        let needed = library.requiredSpace(record)
+        library.spaceProvider = { needed - 1 }
+        library.download(record.id)
+        XCTAssertTrue(library.record(id: record.id)?.downloadProblem?.hasPrefix("Not enough space") == true)
+        library.spaceProvider = { needed }
+        library.download(record.id)
+        try await wait { library.record(id: record.id)?.installed == true }
+        XCTAssertEqual(hub.count("unet.safetensors"), 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: library.preparedURL("t5xxl.safetensors", record).path))
+        XCTAssertEqual(library.preparationBytes(record), 0)
+    }
+
+    // MARK: Integrity
+
+    private func readyRecord() async throws -> (LocalModelLibrary, LocalModelRecord) {
+        let shardA = SafetensorsFixture.shard(tensor: "a.weight", bytes: [UInt8](repeating: 1, count: 3000))
+        let shardB = SafetensorsFixture.shard(tensor: "b.weight", bytes: [UInt8](repeating: 2, count: 3000))
+        let repo = repository([hubFile("unet.safetensors", bytes(50_000, seed: 4)), hubFile("t5/one.safetensors", shardA),
+                               hubFile("t5/two.safetensors", shardB)])
+        let library = library()
+        library.spaceProvider = { 10_000_000 }
+        let record = library.add(repo, plan: plan("Prepared", repo, ["unet.safetensors", "t5/one.safetensors", "t5/two.safetensors"],
+                                                  mapping: SafetensorsFixture.mapping()), group: .image)
+        try await wait { library.record(id: record.id)?.installed == true && library.activity[record.id] == nil }
+        let installed = try XCTUnwrap(library.record(id: record.id))
+        library.update(record.id) {
+            $0.readiness[.textToImage] = OperationReadiness(state: .ready, key: library.readinessKey(installed, .textToImage), seconds: 3)
+        }
+        XCTAssertTrue(library.isReady(try XCTUnwrap(library.record(id: record.id)), .textToImage))
+        return (library, try XCTUnwrap(library.record(id: record.id)))
+    }
+
+    func testTruncatedFileClearsReadinessAcrossRelaunchUntilRepaired() async throws {
+        let (library, record) = try await readyRecord()
+        let unet = try XCTUnwrap(record.files.first { $0.path == "unet.safetensors" })
+        let handle = try FileHandle(forWritingTo: library.blobURL(unet))
+        try handle.truncate(atOffset: 1000)
+        try handle.close()
+
+        library.refresh()
+        var current = try XCTUnwrap(library.record(id: record.id))
+        XCTAssertFalse(current.installed)
+        XCTAssertFalse(library.isReady(current, .textToImage))
+        XCTAssertTrue(current.readiness.isEmpty, "Results for the old files are cleared")
+        XCTAssertEqual(current.integrityProblem, "unet.safetensors changed on disk since it was verified.")
+        let local = MediaChoice.image(StoryboardImageModel(provider: .local, model: nil, localModel: record.ref))
+        XCTAssertEqual(MediaChoices(defaults: UserDefaults(suiteName: "probe-\(UUID())")!, library: library).problem(local, .textToImage), "Needs repair",
+                       "The operation is unavailable and points at the repair")
+
+        // Relaunch offline: the problem is still reported.
+        let relaunched = LocalModelLibrary(root: root)
+        relaunched.fetcher = library.fetcher
+        relaunched.spaceProvider = { 10_000_000 }
+        current = try XCTUnwrap(relaunched.record(id: record.id))
+        XCTAssertFalse(current.installed)
+        XCTAssertNotNil(current.integrityProblem)
+
+        relaunched.download(record.id)
+        try await wait { relaunched.record(id: record.id)?.installed == true && relaunched.activity[record.id] == nil }
+        current = try XCTUnwrap(relaunched.record(id: record.id))
+        XCTAssertNil(current.integrityProblem)
+        XCTAssertFalse(relaunched.isReady(current, .textToImage), "The check has to run again")
+        XCTAssertEqual(hub.count("unet.safetensors"), 2, "Only the changed file was fetched again")
+        XCTAssertEqual(hub.count("t5/one.safetensors"), 1)
+    }
+
+    func testTouchedButUnchangedFileIsReverifiedWithoutDownloading() async throws {
+        let (library, record) = try await readyRecord()
+        let unet = try XCTUnwrap(record.files.first { $0.path == "unet.safetensors" })
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: library.blobURL(unet).path)
+        library.refresh()
+        XCTAssertFalse(try XCTUnwrap(library.record(id: record.id)).installed)
+        library.download(record.id)
+        try await wait { library.record(id: record.id)?.installed == true && library.activity[record.id] == nil }
+        XCTAssertEqual(hub.count("unet.safetensors"), 1, "The checksum still matched")
+    }
+
+    func testDeletedPreparedFileIsRecreatedByRepair() async throws {
+        let (library, record) = try await readyRecord()
+        let output = library.preparedURL("t5xxl.safetensors", record)
+        try FileManager.default.removeItem(at: output)
+        library.refresh()
+        let current = try XCTUnwrap(library.record(id: record.id))
+        XCTAssertFalse(current.installed)
+        XCTAssertEqual(current.integrityProblem, "The prepared file t5xxl.safetensors is missing or changed.")
+        XCTAssertFalse(library.isReady(current, .textToImage))
+
+        library.download(record.id)
+        try await wait { library.record(id: record.id)?.installed == true && library.activity[record.id] == nil }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+        XCTAssertEqual(try SafetensorsFile.entries(output).map(\.name).sorted(), ["a.weight", "b.weight"])
+        XCTAssertEqual(hub.count("unet.safetensors"), 1, "Nothing was downloaded again")
+    }
+
+    // MARK: Clip checks
+
+    func testClipChecksRequireExactFramesRateAndMovement() async throws {
+        let moving = try await clip(frames: 33, fps: 16) { $0 % 2 }
+        let inspection = try await EngineVideo.inspect(moving)
+        XCTAssertEqual(inspection.frames, 33)
+        XCTAssertEqual(inspection.fps, 16, accuracy: 0.5)
+        XCTAssertNil(EngineVideo.problem(inspection, width: 320, height: 192, frames: 33, fps: 16))
+        XCTAssertEqual(EngineVideo.problem(inspection, width: 320, height: 192, frames: 9, fps: 16), "The clip has 33 frames instead of 9.")
+        XCTAssertEqual(EngineVideo.problem(inspection, width: 320, height: 192, frames: 33, fps: 24), "The clip plays at 16.0 fps instead of 24.")
+        XCTAssertNotNil(EngineVideo.problem(inspection, width: 832, height: 480, frames: 33, fps: 16))
+
+        let frozen = try await EngineVideo.inspect(try await clip(frames: 33, fps: 16) { _ in 0 })
+        XCTAssertEqual(EngineVideo.problem(frozen, width: 320, height: 192, frames: 33, fps: 16), "The clip does not move: its frames are nearly identical.")
+    }
+
+    private func clip(frames: Int, fps: Int, layout: (Int) -> Int) async throws -> Data {
+        let pictures = try (0..<frames).map { try LocalFrames.syntheticFrame(layout: layout($0), width: 320, height: 192) }
+        let url = root.appending(path: "clip-\(UUID().uuidString).mp4")
+        try EngineVideo.write(EngineVideo.Contents(fps: Double(fps), width: 320, height: 192, frames: pictures), fps: Double(fps), to: url)
+        return try Data(contentsOf: url)
+    }
+}
+
+enum SafetensorsFixture {
+    static func shard(tensor: String, bytes: [UInt8]) -> Data {
+        let header = try! JSONSerialization.data(withJSONObject: [tensor: ["dtype": "U8", "shape": [bytes.count], "data_offsets": [0, bytes.count]]])
+        var count = UInt64(header.count).littleEndian
+        var data = Data(bytes: &count, count: 8)
+        data.append(header)
+        data.append(contentsOf: bytes)
+        return data
+    }
+
+    static func mapping() -> EngineMapping {
+        EngineMapping(components: [.init(flag: .diffusionModel, file: "unet.safetensors"), .init(flag: .t5xxl, file: "t5xxl.safetensors", prepared: true)],
+                      preparations: [.init(kind: .mergeSafetensors, inputs: ["t5/one.safetensors", "t5/two.safetensors"], output: "t5xxl.safetensors")],
+                      settings: .init(steps: 4, cfgScale: 1, sampler: "euler"), operations: [.textToImage], inputs: [], origin: .builtIn("Test"))
+    }
+}

@@ -3,8 +3,13 @@ import SwiftUI
 /// Precise line editing with every timed word in the song on a zoomable timeline: drag words or edges, type exact times,
 /// nudge in milliseconds, set edges at the playhead, and audition a single word or the whole line.
 struct WordTimingEditor: View {
-    let lineCount: Int
-    let text: (Int) -> (text: String, tag: String?)
+    @Binding var song: Song
+    let track: KaraokeTrack
+    let canEditLines: () -> Bool
+    let didInsert: (UUID) -> Void
+    private var lineCount: Int { song.lines.count }
+    private var currentLine: LyricLine? { song.lines.indices.contains(line) ? song.lines[line] : nil }
+    @State private var lineEdit: LineEditRequest?
     let load: (Int) -> [TimedWord]
     let readings: [[String?]]
     let save: (Int, [TimedWord]) -> Void
@@ -56,7 +61,7 @@ struct WordTimingEditor: View {
     @FocusState private var focused: Bool
 
     enum Edge { case start, end, both }
-    struct Snapshot { var line: Int; var words: [TimedWord]; var selection: Int }
+    struct Snapshot { var lineID: UUID; var words: [TimedWord]; var selection: Int }
     /// `start`/`end` are the dragged span: the word for a trim, or the whole group's bounds for a move.
     struct DragState {
         var index: Int; var edge: Edge; var start: Double; var end: Double
@@ -122,6 +127,11 @@ struct WordTimingEditor: View {
                     .disabled(redoStack.isEmpty || drag != nil)
                     .help("Redo (⇧⌘Z)")
                 Menu("More", systemImage: "ellipsis") {
+                    if let currentLine {
+                        LineEditActions(lineID: currentLine.id) { lineEdit = $0 }
+                            .disabled(!canEditLines() || drag != nil)
+                        Divider()
+                    }
                     Button("Fill Untimed Words", systemImage: "wand.and.stars") { fillLine() }
                     Button("Revert Line…", systemImage: "arrow.uturn.backward") { confirmRevert = true }.disabled(words == original)
                     Button("Redraw Waveform", systemImage: "waveform.path") {
@@ -139,16 +149,22 @@ struct WordTimingEditor: View {
         .confirmationDialog("Revert this line to how it was when you opened it?", isPresented: $confirmRevert) {
             Button("Revert Line", role: .destructive) { words = original; commit(); fit(); report("Line reverted") }
         }
+        .sheet(item: $lineEdit) { request in
+            LineEditingSheet(song: $song, request: request, didInsert: { id in
+                didInsert(id)
+                if let index = song.lines.firstIndex(where: { $0.id == id }) { open(index) }
+            }, report: report)
+            .disabled(!canEditLines())
+        }
         .sheet(isPresented: $mergingTracks) { mergeTrackSheet }
     }
 
     // MARK: Sections
 
     var header: some View {
-        let info = text(line)
-        return VStack(alignment: .leading, spacing: 4) {
-            if let tag = info.tag { Text(tag).font(.caption.weight(.semibold)).foregroundStyle(.tint) }
-            Text(info.text).font(.title2.weight(.semibold))
+        VStack(alignment: .leading, spacing: 4) {
+            if let tag = currentLine?.tag { Text(tag).font(.caption.weight(.semibold)).foregroundStyle(.tint) }
+            Text(currentLine?.text(track) ?? "").font(.title2.weight(.semibold))
             Text("Click a word from another line to edit it. Drag a word to move it, drag its edges to trim. Drag the empty track or ⇧/⌘-click to select several; right-click the selection to merge tracks. ← → select · ⌘← ⌘→ previous/next line · [ ] set start/end at playhead · Return plays the word")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -550,8 +566,8 @@ struct WordTimingEditor: View {
 
     /// Saves the line and records the change for undo.
     func commit() {
-        guard words != committed else { return }
-        undoStack.append(Snapshot(line: line, words: committed, selection: selection))
+        guard words != committed, let currentLine else { return }
+        undoStack.append(Snapshot(lineID: currentLine.id, words: committed, selection: selection))
         if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
         committed = words
@@ -561,21 +577,22 @@ struct WordTimingEditor: View {
     }
 
     func undo() {
-        guard let snapshot = undoStack.popLast() else { return }
-        redoStack.append(restore(snapshot))
+        guard let snapshot = undoStack.popLast(), let replaced = restore(snapshot) else { return }
+        redoStack.append(replaced)
         report("Undo")
     }
 
     func redo() {
-        guard let snapshot = redoStack.popLast() else { return }
-        undoStack.append(restore(snapshot))
+        guard let snapshot = redoStack.popLast(), let replaced = restore(snapshot) else { return }
+        undoStack.append(replaced)
         report("Redo")
     }
 
     /// Applies a snapshot (switching lines if needed) and returns the state it replaced.
-    func restore(_ snapshot: Snapshot) -> Snapshot {
-        if snapshot.line != line { open(snapshot.line) }
-        let replaced = Snapshot(line: line, words: words, selection: selection)
+    func restore(_ snapshot: Snapshot) -> Snapshot? {
+        guard let index = song.lines.firstIndex(where: { $0.id == snapshot.lineID }) else { return nil }
+        if index != line { open(index) }
+        let replaced = Snapshot(lineID: snapshot.lineID, words: words, selection: selection)
         words = snapshot.words
         committed = snapshot.words
         selection = words.indices.contains(snapshot.selection) ? snapshot.selection : -1

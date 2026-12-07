@@ -1,8 +1,20 @@
 import Cocoa
 import QuickLookUI
+import SwiftUI
 
 final class PreviewViewController: NSViewController, QLPreviewingController {
     override func loadView() {
+        view = NSView()
+        preferredContentSize = NSSize(width: 760, height: 640)
+    }
+
+    func preparePreviewOfFile(at url: URL) async throws {
+        if url.pathExtension.lowercased() == CharacterDesignFile.fileExtension {
+            let file = try await Task.detached { try CharacterDesignFile.read(url) }.value
+            display(NSHostingView(rootView: CharacterDesignPreview(file: file)))
+            return
+        }
+        let song = try PreviewSong.read(url)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         let text = NSTextView()
@@ -13,13 +25,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         text.isVerticallyResizable = true
         text.textContainer?.widthTracksTextView = true
         scroll.documentView = text
-        view = scroll
-        preferredContentSize = NSSize(width: 760, height: 640)
-    }
-
-    func preparePreviewOfFile(at url: URL) async throws {
-        let song = try PreviewSong.read(url)
-        loadViewIfNeeded()
+        display(scroll)
         let output = NSMutableAttributedString()
         func append(_ string: String, size: CGFloat, color: NSColor, bold: Bool = false) {
             output.append(NSAttributedString(string: string + "\n", attributes: [
@@ -40,9 +46,14 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
             append("", size: 10, color: .labelColor)
         }
         if song.lines.count > 2000 { append("Open in Lyric Studio to read all lines.", size: 13, color: .secondaryLabelColor) }
-        let scroll = view as! NSScrollView
-        let text = scroll.documentView as! NSTextView
         text.frame.size.width = scroll.contentSize.width
         text.textStorage?.setAttributedString(output)
+    }
+
+    private func display(_ content: NSView) {
+        loadViewIfNeeded()
+        content.frame = view.bounds
+        content.autoresizingMask = [.width, .height]
+        view.subviews = [content]
     }
 }

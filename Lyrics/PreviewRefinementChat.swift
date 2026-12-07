@@ -71,6 +71,38 @@ struct RefinementReference {
     }
 
     @ObservationIgnored var onSave: ((Saved) -> Void)?
+    /// The media menus of the editor. They are separate from the Director's model and apply to this editor only.
+    var imageSelection = MediaSelection.automatic
+    /// Why the last run could not generate media; shown above the composer until dismissed.
+    var mediaNotice: String?
+    var videoSelection = MediaSelection.automatic
+    /// The image requirement shown in the media menu. Queued stills are refined from their current frame;
+    /// pasted references need a model that accepts a picture. Editor layers cannot come from Flowcy.
+    var imageRequirement: MediaRequirement {
+        if shots.contains(where: { $0.medium == .image && !$0.changesMedium }) { return MediaRequirement.refine.forEditor }
+        return (!images.isEmpty || shots.contains { !$0.images.isEmpty } ? MediaRequirement.reference : .textToImage).forEditor
+    }
+    /// Scenes queued to become clips.
+    var convertsToVideo: Bool { shots.contains { $0.changesMedium && $0.medium == .video } }
+    /// Queued scenes held back from the running submission because no compatible model was chosen. They stay queued.
+    private(set) var held: Set<String> = []
+
+    /// Queued conversions to clips that cannot run without a clip model.
+    func blockedShots(videoAvailable: Bool) -> Set<String> {
+        videoAvailable ? [] : Set(shots.filter { $0.changesMedium && $0.medium == .video }.map(\.id))
+    }
+    /// Whether anything besides the blocked scenes is left to send: typed edits, pictures or other scenes.
+    func hasWork(excluding blocked: Set<String>) -> Bool {
+        !draftText.isEmpty || !images.isEmpty || shots.contains { !blocked.contains($0.id) }
+    }
+    func instruction(excluding blocked: Set<String>) -> String {
+        let text = (shots.filter { !blocked.contains($0.id) }.map(\.instruction) + [draftText]).filter { !$0.isEmpty }.joined(separator: "\n")
+        return text.isEmpty && !images.isEmpty ? "Refine the video using the attached image references." : text
+    }
+    func references(excluding blocked: Set<String>) -> [RefinementReference] {
+        shots.filter { !blocked.contains($0.id) }.flatMap { item in item.images.compactMap { RefinementReference($0, shot: item.scene) } }
+            + images.compactMap { RefinementReference($0) }
+    }
     private(set) var saved: Saved {
         didSet { onSave?(saved) }
     }
@@ -144,9 +176,10 @@ struct RefinementReference {
     func removeShot(id: String) {
         shots.removeAll { $0.id == id }
     }
-    func beginRefinement(scenes: [PreviewScene] = []) {
-        pendingMessage = Message(id: UUID(), role: .user, text: draftText, context: "User: " + instruction,
-                                 shots: shots, attachments: references.map(\.image))
+    func beginRefinement(scenes: [PreviewScene] = [], holding blocked: Set<String> = []) {
+        held = blocked
+        pendingMessage = Message(id: UUID(), role: .user, text: draftText, context: "User: " + instruction(excluding: blocked),
+                                 shots: shots.filter { !blocked.contains($0.id) }, attachments: references(excluding: blocked).map(\.image))
         self.scenes = scenes
         reply = AgentMessage(role: .assistant)
         turn = 0
@@ -183,6 +216,13 @@ struct RefinementReference {
         default: break
         }
     }
+    var onlyViewedCharacterDesigns: Bool {
+        let calls = reply.toolCalls
+        let reads: Set<String> = ["show_character_design", "list_files", "read_file", "read_latest_lyrics", "check_video"]
+        return calls.contains { Self.toolName($0) == "show_character_design" && $0.isComplete && !$0.isError } &&
+            calls.allSatisfy { reads.contains(Self.toolName($0)) }
+    }
+
     func finishDirectorReply() {
         reply.isStreaming = false
         finishSteps()
@@ -296,7 +336,12 @@ struct RefinementReference {
         updated.messages.append(pendingMessage)
         updated.messages.append(Message(id: reply.id, role: .assistant, text: text, context: "Director: " + text,
                                         blocks: readableBlocks.map(SavedAgentBlock.init)))
-        if succeeded { updated.clearDraft() }
+        if succeeded {
+            let kept = updated.shots.filter { held.contains($0.id) }
+            updated.clearDraft()
+            updated.shots = kept
+        }
+        held = []
         saved = updated
         self.pendingMessage = nil
         reply = AgentMessage(role: .assistant)
@@ -310,16 +355,33 @@ struct PreviewDirectorChat: View {
     let cancelling: Bool
     let cancel: () -> Void
     let send: () -> Void
+    var designBoard: VideoStoryboard?
+    /// Whether clips start from the scene picture.
+    var startsFromFrame = true
+    @State private var selectedCharacter: VideoStoryboard.Character?
     @Environment(\.agentTheme) private var theme
     @State private var focusTrigger: UUID?
     @State private var editingShotID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Director").font(.headline)
-                .padding(.horizontal, 14)
+            HStack {
+                Text("Director").font(.headline)
+                Spacer()
+                CharacterDesignChatMenu(cast: designBoard?.cast ?? []) { selectedCharacter = $0 }
+            }
+            .padding(.horizontal, 14)
             transcript
             VStack(alignment: .leading, spacing: 8) {
+                if let notice = chat.mediaNotice {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(notice + " Choose a model below and send again.").font(.caption).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button("Dismiss", systemImage: "xmark") { chat.mediaNotice = nil }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).controlSize(.small)
+                    }
+                }
                 if !chat.shots.isEmpty, !isRefining {
                     ScrollView(.horizontal) {
                         HStack {
@@ -355,7 +417,18 @@ struct PreviewDirectorChat: View {
                         if chat.canSend { send() }
                     }
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent("Images") {
+                        MediaModelMenu(title: "Images", requirement: chat.imageRequirement, selection: $chat.imageSelection, pin: designBoard?.imageModel)
+                    }
+                    LabeledContent("Clips") {
+                        MediaModelMenu(title: "Clips", requirement: .video(startsFromFrame: startsFromFrame), selection: $chat.videoSelection)
+                    }
+                }
+                .font(.caption).controlSize(.small).disabled(isRefining)
+                .accessibilityElement(children: .contain).accessibilityLabel("Media models")
                 HStack {
+                    Text("Director").font(.caption).foregroundStyle(.secondary)
                     DirectorModelMenu(setting: $setting).disabled(isRefining)
                     Spacer()
                     if isRefining {
@@ -375,6 +448,17 @@ struct PreviewDirectorChat: View {
         }
         .padding(.vertical, 14)
         .background(theme.background)
+        .sheet(item: $selectedCharacter) { selected in
+            NavigationStack {
+                if let board = designBoard, let person = board.cast.first(where: { $0.name == selected.name }) {
+                    CharacterDesignPreview(file: CharacterDesignFile([person], from: board))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .navigationTitle("Character Design")
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { selectedCharacter = nil } } }
+                }
+            }
+            .frame(minWidth: 620, idealWidth: 900, minHeight: 440, idealHeight: 700, maxHeight: .infinity)
+        }
     }
 
     private var transcript: some View {
@@ -409,7 +493,7 @@ struct PreviewDirectorChat: View {
                     if !message.plainText.isEmpty || !message.attachments.isEmpty { AgentMessageRow(item: row) }
                 }
             } else {
-                AgentMessageRow(item: row)
+                CharacterDesignChatRow(item: row, cast: designBoard?.cast ?? []) { selectedCharacter = $0 }
             }
         }
         .background(theme.listBackground)

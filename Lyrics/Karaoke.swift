@@ -34,6 +34,14 @@ enum KaraokeTrack: String, CaseIterable, Identifiable {
         let target = translationTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return self == .translation && ["japanese", "ja", "ja-jp", "日本語"].contains(target) ? .japanese : nil
     }
+
+    func supportsReadings(for text: String, translationTarget: String, trackText: @autoclosure () -> String) -> Bool {
+        let source = text.precomposedStringWithCompatibilityMapping
+        if JapaneseReading.hasKana(source) || source.contains(#/\p{Hangul}/#) { return true }
+        guard source.contains(#/\p{Han}/#) else { return false }
+        return romanizationLanguage(translationTarget: translationTarget) == .japanese ||
+            JapaneseMeter.isJapanese(source, trackText: trackText())
+    }
 }
 
 /// Which lyrics the karaoke stage shows.

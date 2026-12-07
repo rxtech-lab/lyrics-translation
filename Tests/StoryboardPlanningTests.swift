@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import XCTest
+import Vision
 import RxAgentSDK
 @testable import LyricStudio
 
@@ -139,6 +140,47 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertNil(selection)
     }
 
+    @MainActor func testStoryboardCardOpensRefinementForTheClickedScene() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        board.title = "After the Rain"
+        board.concept = "A quiet walk home as the rain clears."
+        board.palette = ["#244563", "#4d8892", "#b9a78a"]
+        board.shots = [
+            .init(id: "rain", start: 0, end: 4, title: "Rain on the platform", action: "Waiting for the rain to stop.", picture: "Rain falls across the platform."),
+            .init(id: "home", start: 4, end: 8, title: "The walk home", action: "Stepping into the street.", picture: "Evening light catches the wet pavement.", camera: "pan-right")
+        ]
+        let studio = StoryboardStudio(board: board, song: .constant(Song()), title: board.title, lines: [], duration: 8)
+        defer { studio.close() }
+        _ = try await openSidebar(studio)
+        XCTAssertFalse(studio.request(.refine("home"), instructions: " \n "))
+        XCTAssertFalse(studio.request(.refine("removed"), instructions: "Warm the light"))
+        let root = StoryboardView(studio: studio, director: .constant(AgentSetting(id: "director"))) {}
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 1000, height: 600))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(350))
+        let y: CGFloat = host.view.isFlipped ? 200 : host.view.bounds.height - 200
+        let menu = try contextualMenu(at: NSPoint(x: 435, y: y), in: host.view, window: window)
+        menu.update()
+        XCTAssertNotNil(menu.item(withTitle: "Copy “Scene 2”"))
+        let refine = try XCTUnwrap(menu.item(withTitle: "Refine Scene…"))
+        XCTAssertTrue(refine.isEnabled)
+        menu.performActionForItem(at: menu.index(of: refine))
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(window.attachedSheet)
+        let popover = try XCTUnwrap(window.childWindows?.first(where: \.isVisible)?.contentView)
+        let bitmap = try XCTUnwrap(popover.bitmapImageRepForCachingDisplay(in: popover.bounds))
+        popover.cacheDisplay(in: popover.bounds, to: bitmap)
+        let screenshot = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])), uniformTypeIdentifier: "public.png")
+        screenshot.name = "Refine Scene.png"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
     @MainActor func testRightClickOnAnotherPlayerSceneTargetsThatChip() async throws {
         let scenes = [
             PreviewScene(VideoStoryboard.Shot(id: "a", start: 0, end: 8, title: "First scene")),
@@ -200,7 +242,8 @@ final class StoryboardPlanningTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         let menu = try contextualMenu(at: NSPoint(x: host.view.bounds.midX, y: host.view.bounds.midY), in: host.view, window: window)
         menu.update()
-        XCTAssertNil(menu.item(withTitle: "Lip Sync…"))
+        // Stills can sing too, so the item is there, disabled while the scene has nothing to sync.
+        XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Lip Sync…")).isEnabled)
         XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Move…")).isEnabled)
         let retime = menu.indexOfItem(withTitle: "Change Duration…")
         XCTAssertGreaterThanOrEqual(retime, 0)
@@ -395,14 +438,16 @@ final class StoryboardPlanningTests: XCTestCase {
         var next = VideoStoryboard(track: "Original", look: VideoLook(theme: .kpop, style: .anime), direction: "A rooftop at dawn")
         next.cast = CharacterDesignFile.merge(file.cast, into: [.init(name: "ari", look: "Old")])
         XCTAssertEqual(next.cast.count, 1, "A same-named character is replaced")
-        let proposal = try JSONDecoder().decode(VideoStoryboard.DesignProposal.self, from: Data("""
+        var proposal = try JSONDecoder().decode(VideoStoryboard.DesignProposal.self, from: Data("""
         {"title":"Dawn","concept":"Two friends meet again.","palette":["#112233","#445566","#778899"],
          "cast":[{"name":"Ari","look":"Short black hair"},{"name":"Mio","look":"Green coat"}],
          "scenes":[{"name":"Rooftop","look":"Pink sky"}]}
         """.utf8))
+        XCTAssertThrowsError(try next.reviseDesigns(proposal), "A bulk proposal must report an attempted imported redesign")
+        proposal.cast[0].look = next.cast[0].look
         try next.reviseDesigns(proposal)
         XCTAssertEqual(next.cast.map(\.name), ["Ari", "Mio"])
-        XCTAssertEqual(next.cast[0].look, "Silver hair, red scarf", "The director cannot redesign an imported character")
+        XCTAssertEqual(next.cast[0].look, "Silver hair, red scarf")
         XCTAssertEqual(next.currentPortrait(next.cast[0]), Data([1, 2, 3]))
         XCTAssertEqual(next.currentDetails(next.cast[0]), Data([4, 5]))
         var shot = VideoStoryboard.Shot(id: "a", start: 0, end: 4, title: "A")
@@ -414,6 +459,193 @@ final class StoryboardPlanningTests: XCTestCase {
         XCTAssertNil(realistic.currentPortrait(realistic.cast[0]), "Sheets in another style are redrawn")
         try next.reviseDesign(.character, named: "Ari", name: "Ari", look: "Silver hair, blue scarf")
         XCTAssertNil(next.currentPortrait(next.cast[0]), "A changed description needs new sheets")
+    }
+
+    @MainActor func testImportedCharacterUpdateUsesExistingDesignAndSurvivesReopening() async throws {
+        let original = "Silver hair, red scarf"
+        let revised = "Silver hair, red scarf tucked into a raincoat"
+        let ari = VideoStoryboard.Character(name: "Ari", look: original, portrait: Data([1]), detailSheet: Data([2]),
+                                            imported: .init(look: original, style: "anime"))
+        let mio = VideoStoryboard.Character(name: "Mio", look: "Black curls")
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.cast = [ari, mio]
+        board.sceneDesigns = [.init(name: "Station", look: "Wet tiles")]
+        var song = Song()
+        song.lines = [.init(original: "I wait in the rain", speaker: "Ari")]
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Rain", lines: [], duration: 8)
+        let edit: JSONValue = ["name": "Ari", "previousLook": .string(original), "look": .string(revised)]
+        XCTAssertEqual(studio.designLyrics, "Ari: I wait in the rain", "Untimed lines can guide a costume update")
+        XCTAssertFalse(studio.updateImportedCharacter(edit).isError)
+        XCTAssertFalse(studio.updateImportedCharacter(edit).isError, "Repeating a saved update is safe")
+        XCTAssertTrue(studio.updateImportedCharacter(["name": "Ari", "previousLook": .string(original), "look": "Different"]).isError)
+        XCTAssertTrue(studio.updateImportedCharacter(["name": "Mio", "previousLook": "Black curls", "look": "Different"]).isError)
+        let saved = try JSONDecoder().decode(VideoStoryboard.self, from: JSONEncoder().encode(XCTUnwrap(song.storyboards.first)))
+        XCTAssertEqual(saved.cast[0].look, revised)
+        XCTAssertEqual(saved.cast[0].imported?.look, original)
+        XCTAssertEqual(saved.cast[1], mio)
+        XCTAssertEqual(saved.sceneDesigns, board.sceneDesigns)
+        XCTAssertTrue(saved.needsDesignReview)
+        XCTAssertNil(saved.currentPortrait(saved.cast[0]))
+        XCTAssertNil(saved.currentDetails(saved.cast[0]))
+        let turnaround = StoryboardStudio.DesignReference.character("Ari", details: false)
+        studio.generateReference(turnaround) { request in
+            XCTAssertEqual(request.reference, ari.portrait)
+            XCTAssertTrue(request.prompt.contains("Imported design: " + original))
+            XCTAssertTrue(request.prompt.contains(revised))
+            return Data([3])
+        }
+        await studio.waitForMedia()
+        let details = StoryboardStudio.DesignReference.character("Ari", details: true)
+        XCTAssertEqual(details.request(in: studio.board)?.reference, Data([3]))
+        XCTAssertEqual(studio.board.currentPortrait(studio.board.cast[0]), Data([3]))
+        XCTAssertNil(studio.board.currentDetails(studio.board.cast[0]))
+        XCTAssertFalse(studio.updateImportedCharacter(["name": "Ari", "previousLook": .string(revised), "look": .string(original)]).isError)
+        XCTAssertNil(studio.board.currentPortrait(studio.board.cast[0]), "Returning to the old description must not present the raincoat as current")
+        studio.confirmDesigns()
+        XCTAssertTrue(studio.updateImportedCharacter(edit).isError)
+    }
+
+    @MainActor private func openSidebar(_ studio: StoryboardStudio) async throws -> URL {
+        studio.open(AgentSetting(id: "director"))
+        for _ in 0..<100 where studio.agent == nil && studio.connectionFailure == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        return try XCTUnwrap(studio.agent?.toolServer, studio.connectionFailure ?? "Missing sidebar tool server").httpURL
+    }
+
+    @MainActor private func rpc(_ url: URL, _ method: String, _ params: JSONValue) async throws -> JSONValue {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: JSONValue = ["jsonrpc": "2.0", "id": 1, "method": .string(method), "params": params]
+        request.httpBody = try JSONEncoder().encode(body)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+
+    @MainActor func testDirectorSwitchesSceneMediaInImagesOnlyPlan() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .typography))
+        board.title = "Concert"
+        board.concept = "The singer arrives."
+        board.palette = ["#000000", "#888888", "#ffffff"]
+        board.shots = [
+            .init(id: "intro", start: 0, end: 4, title: "Intro", action: "Waiting", picture: "Empty stage", userMedium: .image),
+            .init(id: "chorus", start: 4, end: 8, title: "Chorus", action: "Walking", picture: "The singer enters",
+                  camera: "pan-right", frame: Data([1, 2, 3]))
+        ]
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Concert", lines: [], duration: 8)
+        defer { studio.close() }
+        let url = try await openSidebar(studio)
+        func change(_ id: String, _ medium: String, movement: String? = nil) async throws -> JSONValue {
+            var args: [String: JSONValue] = ["id": .string(id), "medium": .string(medium)]
+            if let movement { args["movement"] = .string(movement) }
+            return try await rpc(url, "tools/call", ["name": "set_scene_medium", "arguments": .object(args)])
+        }
+
+        let list = try await rpc(url, "tools/list", [:])
+        XCTAssertTrue(list["result"]?["tools"]?.arrayValue?.contains { $0["name"]?.stringValue == "set_scene_medium" } == true)
+        let movement = "The singer walks to the microphone."
+        let converted = try await change("chorus", "video", movement: movement)
+        XCTAssertEqual(converted["result"]?["content"]?[0]?["text"]?.stringValue, "Scene 2 (chorus) is set to Video in the storyboard.")
+        XCTAssertEqual(song.storyboards[0].planningMode, .imagesOnly)
+        XCTAssertEqual(song.storyboards[0].shots.map(\.medium), [.image, .video])
+        XCTAssertEqual(studio.board.shots[1].movement, movement)
+        XCTAssertFalse(studio.board.shots[1].mediumLocked)
+        XCTAssertEqual(studio.board.shots[1].frame, Data([1, 2, 3]))
+        let rewrite = studio.apply(["shots": [["id": "intro", "medium": "image"], ["id": "chorus", "medium": "image"]]], replacing: true)
+        XCTAssertFalse(rewrite.isError, rewrite.content)
+        XCTAssertEqual(studio.board.clipCount, 1)
+        let locked = try await change("intro", "video")
+        XCTAssertEqual(locked["result"]?["isError"]?.boolValue, true)
+        let unknown = try await change("missing", "video")
+        XCTAssertEqual(unknown["result"]?["isError"]?.boolValue, true)
+        let restored = try await change("chorus", "image")
+        XCTAssertNotEqual(restored["result"]?["isError"]?.boolValue, true)
+        XCTAssertEqual(song.storyboards[0].shots.map(\.medium), [.image, .image])
+        XCTAssertEqual(studio.board.shots[1].movement, movement)
+    }
+
+    @MainActor func testSidebarPublishesAndCallsTheAdaptDesignsTool() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.cast = [.init(name: "Ari", look: "Scarf", imported: .init(look: "Scarf", style: "anime")),
+                      .init(name: "Mio", look: "Boots")]
+        board.sceneDesigns = [.init(name: "Platform", look: "Sunshine")]
+        var song = Song()
+        song.lines = [.init(original: "Waiting in the rain")]
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Rain", lines: [], duration: 8)
+        defer { studio.close() }
+        let url = try await openSidebar(studio)
+        let name = "adapt_designs_to_lyrics"
+        let list = try await rpc(url, "tools/list", [:])
+        XCTAssertTrue(list["result"]?["tools"]?.arrayValue?.contains { $0["name"]?.stringValue == name } == true)
+        let read = try await rpc(url, "tools/call", ["name": "read_storyboard", "arguments": [:]])
+        let report = try XCTUnwrap(read["result"]?["content"]?[0]?["text"]?.stringValue)
+        XCTAssertTrue(report.contains("Waiting in the rain"))
+        XCTAssertTrue(report.contains(VideoStoryboard.hash("Scarf")))
+        let ari: JSONValue = ["kind": "character", "name": "Ari", "revision": .string(VideoStoryboard.hash("Scarf")), "look": "Wet scarf"]
+        let mio: JSONValue = ["kind": "character", "name": "Mio", "revision": .string(VideoStoryboard.hash("Boots")), "look": "Rain boots"]
+        let scene: JSONValue = ["kind": "scene", "name": "Platform", "revision": .string(VideoStoryboard.hash("Sunshine")), "look": "Rain"]
+        func adapt(_ designs: [JSONValue]) async throws -> JSONValue {
+            try await rpc(url, "tools/call", ["name": .string(name), "arguments": ["scope": "all_designs", "designs": .array(designs), "drawReferences": false]])
+        }
+        let incomplete = try await adapt([ari, mio])
+        XCTAssertEqual(incomplete["result"]?["isError"]?.boolValue, true)
+        let stale: JSONValue = ["kind": "scene", "name": "Platform", "revision": "outdated", "look": "Fog"]
+        let rejected = try await adapt([ari, mio, stale])
+        XCTAssertEqual(rejected["result"]?["isError"]?.boolValue, true)
+        XCTAssertEqual(studio.board.cast, board.cast)
+        let complete = try await adapt([ari, mio, scene])
+        XCTAssertNotEqual(complete["result"]?["isError"]?.boolValue, true)
+        XCTAssertEqual(song.storyboards[0].cast.map(\.look), ["Wet scarf", "Rain boots"])
+        XCTAssertEqual(song.storyboards[0].sceneDesigns?.first?.look, "Rain")
+        XCTAssertFalse(studio.isDrawing)
+        XCTAssertTrue(studio.board.needsDesignReview)
+    }
+
+    @MainActor func testAdaptedCastRedrawsOnlyRequestedSheetsAndCanRetry() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.cast = [.init(name: "Ari", look: "Silver hair", portrait: Data([1]), imported: .init(look: "Silver hair", style: "anime")),
+                      .init(name: "Mio", look: "Boots")]
+        board.sceneDesigns = [.init(name: "Platform", look: "Sunshine")]
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }),
+                                      title: "Rain", lines: [], duration: 8)
+        let args: JSONValue = ["scope": "imported_characters", "drawReferences": true, "designs": [
+            ["kind": "character", "name": "Ari", "revision": .string(VideoStoryboard.hash("Silver hair")), "look": "Silver hair, raincoat"]]]
+        var refs: [Data?] = []
+        let started = studio.adaptDesigns(args) { request in
+            XCTAssertEqual(request.name, "Ari")
+            refs.append(request.reference)
+            if refs.count == 2 { throw ArtworkError("Detail sheet failed") }
+            return Data([2])
+        }
+        XCTAssertFalse(started.isError)
+        XCTAssertTrue(studio.isDrawing)
+        XCTAssertTrue(studio.adaptDesigns(args).isError)
+        await studio.waitForMedia()
+        XCTAssertEqual(refs, [Data([1]), Data([2])])
+        XCTAssertTrue(studio.error?.contains("Detail sheet failed") == true)
+        let retried = studio.adaptDesigns(args) { request in
+            XCTAssertEqual(request.reference, Data([2]))
+            return Data([3])
+        }
+        XCTAssertFalse(retried.isError)
+        await studio.waitForMedia()
+        XCTAssertEqual(studio.board.currentDetails(studio.board.cast[0]), Data([3]))
+        XCTAssertEqual(studio.board.cast[1], board.cast[1])
+        XCTAssertEqual(studio.board.sceneDesigns, board.sceneDesigns)
+        XCTAssertTrue(studio.adaptDesigns(args).content.contains("current"))
+        XCTAssertFalse(studio.isDrawing)
+        studio.confirmDesigns()
+        XCTAssertTrue(studio.adaptDesigns(args).isError)
     }
 
     @MainActor func testCharacterSheetsAndTextOnlyClipFollowTheSelectedLook() throws {
@@ -691,5 +923,163 @@ final class StoryboardPlanningTests: XCTestCase {
         legacy["shots"] = legacyShots
         let old = try JSONDecoder().decode(VideoStoryboard.self, from: JSONSerialization.data(withJSONObject: legacy))
         XCTAssertTrue(old.planningMode == .imagesOnly && old.imageShots.count == 2 && old.shots[1].frame == originalFrame)
+    }
+}
+
+extension StoryboardPlanningTests {
+    @MainActor func testMultipleAgesInOneShotAndPortableAppearanceSheets() async throws {
+        var board = VideoStoryboard(track: "Original", look: VideoLook(style: .anime))
+        board.cast = [.init(name: "Ari", look: "Brown eyes and a dark coat")]
+        board.shots = [.init(id: "mirror", start: 0, end: 4, cast: ["Ari"]), .init(id: "walk", start: 4, end: 8, cast: ["Ari"])]
+        var song = Song()
+        song.storyboards = [board]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }), title: "", lines: [], duration: 8)
+        defer { studio.close() }
+        try studio.saveCharacterDesign(.init(action: .saveAppearance, name: "Ari", appearance: "School", age: "8", look: "Yellow raincoat"))
+        try studio.saveCharacterDesign(.init(action: .saveAppearance, name: "Ari", appearance: "Retired", age: "75", look: "Silver braid"))
+        try studio.saveCharacterDesign(.init(action: .assignAppearances, name: "Ari", shotID: "mirror", appearances: ["School", "Retired"]))
+        var saved = try XCTUnwrap(song.storyboards.first)
+        let mirror = saved.shots[0]
+        XCTAssertEqual(saved.version, 4)
+        XCTAssertNil(saved.snapshot(nil)?.cast[0].appearances)
+        for prompt in [saved.framePrompt(mirror), saved.clipGenerationPrompt(mirror), saved.layerPrompt(.init(role: "subject", prompt: "At the mirror"), in: mirror)] {
+            XCTAssertTrue(prompt.contains("Age 8. Yellow raincoat"))
+            XCTAssertTrue(prompt.contains("Age 75. Silver braid"))
+        }
+        XCTAssertTrue(saved.report.contains("Retired"))
+        XCTAssertEqual(saved.frameKey(saved.shots[1]), board.frameKey(board.shots[1]))
+        XCTAssertThrowsError(try studio.saveCharacterDesign(.init(action: .assignAppearances, name: "Ari", shotID: "mirror", appearances: ["Missing"])))
+        XCTAssertEqual(studio.board.version, saved.version)
+        studio.generateReference(.appearance("Ari", "School")) { request in
+            XCTAssertTrue(request.prompt.contains("Age 8. Yellow raincoat"))
+            return Data([8])
+        }
+        await studio.waitForMedia()
+        saved = studio.board
+        XCTAssertEqual(saved.characterReferences(for: mirror), [Data([8])])
+        let imported = try CharacterDesignFile(data: CharacterDesignFile(saved.cast, from: saved).encoded())
+        var next = VideoStoryboard(track: "Original", look: .init(style: .anime), direction: "Different song")
+        next.cast = imported.cast
+        XCTAssertEqual(next.characterReferences(for: mirror), [Data([8])])
+        try next.applyCharacterDesign(.init(action: .saveAppearance, name: "Ari", appearance: "School", look: "Blue coat"))
+        XCTAssertTrue(next.characterReferences(for: mirror).isEmpty)
+        try saved.reviseDesign(.character, named: "Ari", name: "Alex", look: saved.cast[0].look)
+        XCTAssertEqual(saved.shots[0].appearances?["Alex"], ["School", "Retired"])
+        try saved.applyCharacterDesign(.init(action: .removeAppearance, name: "Alex", appearance: "School"))
+        XCTAssertEqual(saved.shots[0].appearances?["Alex"], ["Retired"])
+        try saved.applyCharacterDesign(.init(action: .removeAppearance, name: "Alex", appearance: "Retired"))
+        XCTAssertNil(saved.shots[0].appearances)
+    }
+
+    @MainActor func testBothDirectorToolsSaveDesignsAgainstTheSelectedVersion() async throws {
+        var board = VideoStoryboard(track: "Original", look: .init(style: .typography))
+        board.cast = [.init(name: "Ari", look: "Green coat")]
+        board.shots = [.init(id: "s1", start: 0, end: 5, cast: ["Ari"])]
+        var song = Song()
+        song.storyboards = [board]
+        let video = LyricVideoScript(track: board.track, files: ["storyboard.ts": try board.source([:])],
+                                     style: "Test", agent: "Director", storyboardID: board.id)
+        song.videoHistory = [video]
+        let studio = StoryboardStudio(board: board, song: Binding(get: { song }, set: { song = $0 }), title: "Ari", lines: [], duration: 5)
+        defer { studio.close() }
+        let server = try await openSidebar(studio)
+        let result = try await rpc(server, "tools/call", ["name": "update_character_design", "arguments": [
+            "name": "Ari", "action": "updateDefault", "look": "Red coat"]])
+        XCTAssertNotEqual(result["result"]?["isError"]?.boolValue, true)
+        XCTAssertEqual(studio.board.cast[0].look, "Red coat")
+        let later = studio.board.versionID
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspace = VideoWorkspace(root: directory, probeFrame: 0)
+        defer { workspace.close() }
+        XCTAssertFalse(workspace.tools.contains { $0.name == "update_character_design" })
+        workspace.characterBoard = board
+        let context = AgentToolContext(threadID: .init(), workingDirectory: directory)
+        let read = try XCTUnwrap(workspace.tools.first { $0.name == "show_character_design" })
+        let update = try XCTUnwrap(workspace.tools.first { $0.name == "update_character_design" })
+        let report = await read.call(["name": "Ari"], context: context)
+        XCTAssertTrue(report.content.contains("Green coat"))
+        let change = await update.call(["action": "saveAppearance", "name": "Ari", "appearance": "School", "age": "8", "look": "Yellow raincoat"], context: context)
+        XCTAssertFalse(change.isError, change.content)
+        let assign = await update.call(["action": "assignAppearances", "name": "Ari", "shotID": "s1", "appearances": ["Default", "School"]], context: context)
+        XCTAssertFalse(assign.isError, assign.content)
+        XCTAssertNil(song.storyboards[0].cast[0].appearances)
+        var revised = LyricVideoScript(track: board.track, files: video.files!, style: video.style, agent: video.agent)
+        try song.recordRefinement(&revised, of: video, note: "Add the school-age appearance", designEdits: workspace.designEdits)
+        let reopened = try MediaArchive.decode(Song.self, from: MediaArchive.encode(song))
+        let saved = try XCTUnwrap(reopened.storyboards.first)
+        XCTAssertEqual(saved.versionID, reopened.videoHistory[0].storyboardVersionID)
+        XCTAssertEqual(saved.shots[0].appearances?["Ari"], ["Default", "School"])
+        XCTAssertEqual(saved.cast[0].look, "Green coat")
+        XCTAssertEqual(saved.snapshot(later)?.cast[0].look, "Red coat")
+        XCTAssertNil(saved.snapshot(video.storyboardVersionID)?.cast[0].appearances)
+    }
+}
+
+extension StoryboardPlanningTests {
+    @MainActor func testVideoChatOpensTheSavedCharacterSheet() async throws {
+        var board = VideoStoryboard(track: "Original", look: .init(style: .anime))
+        board.cast = [.init(name: "Ari", look: "Brown eyes, a dark bob and a red wool coat.", appearances: [
+            .init(name: "School days", age: "8", look: "A yellow raincoat and a canvas book bag."),
+            .init(name: "Later years", age: "75", look: "A silver braid and the same red coat, mended at the cuffs.")
+        ])]
+        let chat = PreviewRefinementChat()
+        chat.draft = "Show me Ari’s character design."
+        chat.beginRefinement()
+        chat.beginDirectorReply()
+        chat.apply(.toolCallStarted(id: "read", name: "show_character_design"))
+        chat.apply(.toolCallInput(id: "read", input: ["name": "Ari"]))
+        chat.apply(.toolCallResult(id: "read", content: "Ari", isError: false))
+        XCTAssertTrue(chat.onlyViewedCharacterDesigns)
+        chat.endRefinement(reply: "Ari has two appearances, School days and Later years.", succeeded: true)
+        let root = PreviewDirectorChat(chat: PreviewRefinementChat(saved: chat.saved), setting: .constant(AgentSetting(id: "Director")),
+                                       isRefining: false, cancelling: false, cancel: {}, send: {}, designBoard: board)
+        let host = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 400, height: 600))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        @discardableResult func capture(_ view: NSView, name: String) throws -> CGImage {
+            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: image)
+            let captured = try XCTUnwrap(image.cgImage)
+            let context = try XCTUnwrap(CGContext(data: nil, width: captured.width, height: captured.height, bitsPerComponent: 8,
+                                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            let rect = CGRect(x: 0, y: 0, width: captured.width, height: captured.height)
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+            }
+            context.fill(rect)
+            context.draw(captured, in: rect)
+            let composited = try XCTUnwrap(context.makeImage())
+            let png = try XCTUnwrap(NSBitmapImageRep(cgImage: composited).representation(using: .png, properties: [:]))
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            return composited
+        }
+        // Transcript rows are hosted by an AppKit table. Hit the rendered button in the reopened chat.
+        try await Task.sleep(for: .milliseconds(350))
+        let screenshot = try capture(host.view, name: "Character design in video chat")
+        let text = VNRecognizeTextRequest()
+        text.recognitionLevel = .fast
+        text.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: screenshot).perform([text])
+        let link = try XCTUnwrap(text.results?.first { observation in
+            observation.topCandidates(1).first?.string.hasPrefix("View Ari") == true
+        })
+        let bounds = host.view.bounds
+        let midY = host.view.isFlipped ? 1 - link.boundingBox.midY : link.boundingBox.midY
+        try click(host.view, at: .init(x: link.boundingBox.midX * bounds.width, y: midY * bounds.height), in: window)
+        for _ in 0..<20 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(75)) }
+        let sheet = try XCTUnwrap(window.attachedSheet?.contentView)
+        try await Task.sleep(for: .milliseconds(250))
+        try capture(sheet, name: "Character design appearances")
+        window.endSheet(try XCTUnwrap(window.attachedSheet))
     }
 }
