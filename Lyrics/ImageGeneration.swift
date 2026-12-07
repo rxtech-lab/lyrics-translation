@@ -2,7 +2,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-struct ArtworkModel: Identifiable, Codable, Sendable, Equatable {
+struct ArtworkModel: Identifiable, Codable, Sendable, Hashable {
     let id: String
     let name: String
     let chat: Bool
@@ -34,11 +34,15 @@ struct ArtworkModel: Identifiable, Codable, Sendable, Equatable {
 }
 
 struct ArtworkConfiguration: Codable, Sendable {
-    enum Provider: String, CaseIterable, Codable, Sendable { case codex = "Codex", flowcy = "Flowcy", gateway = "Vercel AI Gateway", endpoint = "OpenAI-compatible" }
+    enum Provider: String, CaseIterable, Codable, Sendable {
+        case codex = "Codex", flowcy = "Flowcy", gateway = "Vercel AI Gateway", endpoint = "OpenAI-compatible", local = "On this Mac"
+    }
     var provider: Provider = .codex
     var usesEndpoint: Bool { provider == .gateway || provider == .endpoint }
     var endpoint = "https://api.openai.com/v1"
     var model: ArtworkModel?
+    /// The installed model used when `provider` is `.local`.
+    var localModel: LocalModelRef?
     var baseURL: String { provider == .gateway ? "https://ai-gateway.vercel.sh/v1" : endpoint }
     static let defaultsKey = "lyricArtworkConfiguration"
     static func load() -> Self {
@@ -74,14 +78,15 @@ struct ArtworkAPI: Sendable {
         return rows.compactMap(ArtworkModel.parse).filter { seen.insert($0.id).inserted }.sorted { $0.name < $1.name }
     }
 
-    func generate(prompt: String, transparent: Bool, reference: Data?) async throws -> Data {
+    /// `plate: false` asks for the picture as described, for edits of a whole frame.
+    func generate(prompt: String, transparent: Bool, reference: Data?, plate: Bool = true) async throws -> Data {
         guard let model = configuration.model else { throw ArtworkError("Choose an image model in Artwork Settings first.") }
         if configuration.provider == .gateway, !model.chat {
-            return try await gatewayImage(model: model, prompt: prompt, transparent: transparent, reference: reference)
+            return try await gatewayImage(model: model, prompt: prompt, transparent: transparent, reference: reference, plate: plate)
         }
         var body: [String: Any] = ["model": model.id]
         let native = model.nativeTransparency
-        let instruction = Self.prompt(prompt, transparent: transparent, native: native)
+        let instruction = Self.prompt(prompt, transparent: transparent, native: native, plate: plate)
         var request: URLRequest
         if model.chat {
             request = try self.request("chat/completions")
@@ -128,7 +133,7 @@ struct ArtworkAPI: Sendable {
     }
 
     /// Gateway image-only models use the AI SDK image protocol, not OpenAI's /images endpoint.
-    private func gatewayImage(model: ArtworkModel, prompt: String, transparent: Bool, reference: Data?) async throws -> Data {
+    private func gatewayImage(model: ArtworkModel, prompt: String, transparent: Bool, reference: Data?, plate: Bool) async throws -> Data {
         var request = try self.request("models")
         request.url = URL(string: "https://ai-gateway.vercel.sh/v4/ai/image-model")!
         request.httpMethod = "POST"
@@ -138,7 +143,7 @@ struct ArtworkAPI: Sendable {
         request.setValue("0.0.1", forHTTPHeaderField: "ai-gateway-protocol-version")
         let hasAPIKey = !key.isEmpty || !(ProcessInfo.processInfo.environment["AI_GATEWAY_API_KEY"] ?? "").isEmpty
         request.setValue(hasAPIKey ? "api-key" : "oidc", forHTTPHeaderField: "ai-gateway-auth-method")
-        var body: [String: Any] = ["prompt": Self.prompt(prompt, transparent: transparent, native: model.nativeTransparency), "n": 1]
+        var body: [String: Any] = ["prompt": Self.prompt(prompt, transparent: transparent, native: model.nativeTransparency, plate: plate), "n": 1]
         // Background plates and frames are widescreen; a square plate loses almost half its pixels to cropping.
         if transparent { body["size"] = "1024x1024" }
         else if model.nativeTransparency { body["size"] = "1536x1024" }
@@ -160,8 +165,8 @@ struct ArtworkAPI: Sendable {
         return image
     }
 
-    static func prompt(_ prompt: String, transparent: Bool, native: Bool) -> String {
-        guard transparent else { return prompt + "\nRender an opaque, full-bleed background plate." }
+    static func prompt(_ prompt: String, transparent: Bool, native: Bool, plate: Bool = true) -> String {
+        guard transparent else { return plate ? prompt + "\nRender an opaque, full-bleed background plate." : prompt }
         return prompt + (native ? "\nUse a genuinely transparent background with alpha. No checkerboard or baked-in shadow."
             : "\nIsolate the subject against a perfectly flat pure #00FF00 green-screen background. No green on the subject, no gradient, shadow, glow or checkerboard. Preserve fine edges; the app will key out green.")
     }

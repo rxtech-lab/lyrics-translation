@@ -165,6 +165,7 @@ struct Revision: Codable, Identifiable {
     var label: String
     var lines: [LyricLine]
     var direction: String
+    var speakerNames: [String]?
 }
 /// Tokens used by one agent call. Prices are not stored; they are applied live from Vercel AI Gateway.
 struct UsageRecord: Codable, Identifiable, Hashable, Sendable {
@@ -208,6 +209,8 @@ struct Song: Codable {
     var target = "English"
     var direction = ""
     var lines: [LyricLine] = []
+    /// Includes speakers with no assigned lines. Older files get their initial names from their lyrics.
+    var speakerNames: [String]?
     var versions: [Revision] = []
     var agents = ["Direction", "Rhythm and rhyme", "Translator", "Reviewer", "Reviser"].map { AgentSetting(id: $0) }
     /// Agent used to clean up pasted lyrics. Optional so older documents still open.
@@ -218,6 +221,8 @@ struct Song: Codable {
     var usageStats: UsageStatsCache?
     /// Apple Music recording used for playback and karaoke timing.
     var appleMusic: AppleMusicTrack?
+    /// Identifies the storyboard soundtrack in this Mac's settings.
+    var storyboardMusicID: UUID?
     /// Seconds added to every Space press to compensate for reaction time.
     var timingOffset: Double?
     /// Translation runs, newest first, so stopped or interrupted ones can be resumed. Optional so older documents still open.
@@ -278,7 +283,53 @@ struct Song: Codable {
         }
         return output.joined(separator: "\n")
     }
-    mutating func checkpoint(_ label: String) { versions.append(Revision(label: label, lines: lines, direction: direction)) }
+    mutating func checkpoint(_ label: String) {
+        versions.append(Revision(label: label, lines: lines, direction: direction, speakerNames: speakerNames))
+    }
+
+    var speakers: [String] {
+        Set((speakerNames ?? []) + lines.compactMap(\.speaker)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    func canNameSpeaker(_ name: String, replacing old: String? = nil) -> Bool {
+        !name.isEmpty && name != old && !speakers.contains { $0 != old && $0.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    @discardableResult mutating func addSpeaker(_ name: String) -> Bool {
+        guard canNameSpeaker(name) else { return false }
+        checkpoint("Before adding speaker")
+        speakerNames = speakers + [name]
+        return true
+    }
+
+    /// A rename follows every current line assigned to that speaker. Removal unassigns those lines.
+    @discardableResult mutating func replaceSpeaker(_ old: String, with name: String?) -> Bool {
+        guard speakers.contains(old), name.map({ canNameSpeaker($0, replacing: old) }) ?? true else { return false }
+        checkpoint(name == nil ? "Before removing speaker" : "Before renaming speaker")
+        speakerNames = speakers.filter { $0 != old } + [name].compactMap { $0 }
+        for index in lines.indices where lines[index].speaker == old { lines[index].speaker = name }
+        return true
+    }
+
+    @discardableResult mutating func assignSpeaker(_ speaker: String?, to id: UUID) -> Bool {
+        guard let index = lines.firstIndex(where: { $0.id == id }), speaker.map(speakers.contains) ?? true else { return false }
+        guard lines[index].speaker != speaker else { return true }
+        checkpoint("Before changing speaker on line \(index + 1)")
+        speakerNames = speakers
+        lines[index].speaker = speaker
+        return true
+    }
+
+    mutating func insertLine(_ original: String, translation: String, speaker: String?, relativeTo id: UUID, after: Bool) -> UUID? {
+        guard let index = lines.firstIndex(where: { $0.id == id }), !original.isEmpty,
+              speaker.map(speakers.contains) ?? true else { return nil }
+        let previousIDs = lines.map(\.id)
+        let line = LyricLine(original: original, speaker: speaker, section: lines[index].section, translated: translation)
+        checkpoint("Before inserting line")
+        lines.insert(line, at: after ? index + 1 : index)
+        remapRhymePartners(from: previousIDs)
+        return line.id
+    }
 
     mutating func deleteLines(_ ids: Set<UUID>) {
         let previousIDs = lines.map(\.id)
@@ -433,6 +484,11 @@ struct LyricDocument: FileDocument {
         StudioView(document: file.$document, title: file.fileURL?.deletingPathExtension().lastPathComponent ?? "")
     }
         .commands { CommandGroup(after: .appInfo) { Button("Check for Updates…") { updates.check() }.disabled(!updates.available) } }
+        DocumentGroup(viewing: CharacterDesignDocument.self) { document in
+            CharacterDesignPreview(file: document.document.file)
+                .frame(minWidth: 360, minHeight: 320)
+        }
+        .defaultSize(width: 760, height: 640)
         Settings { AppSettingsView() }
     }
 }

@@ -20,6 +20,18 @@
 				<string>app.rxlab.lyric-document</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Lyric Studio Character Designs</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.rxlab.lyric-cast</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -79,6 +91,24 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>lyricstudio</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Lyric Studio Character Designs</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.rxlab.lyric-cast</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lyriccast</string>
 				</array>
 			</dict>
 		</dict>

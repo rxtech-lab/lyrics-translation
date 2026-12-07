@@ -7,7 +7,7 @@ import RxAgentSDK
 /// Layout: `src/index.tsx` (app entry) and `src/song.json` (timings) belong to the app; everything else under
 /// `src/` belongs to the agent, with `src/video.tsx` exporting the root `Video` component.
 @MainActor final class VideoWorkspace {
-    nonisolated static let toolNames: Set<String> = ["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]
+    nonisolated static let toolNames: Set<String> = Set(["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]).union(CharacterDesignTools.names)
     static let reserved: Set<String> = ["index.tsx", "song.json"]
     static let extensions: Set<String> = ["tsx", "ts", "jsx", "js", "css"]
     private static let maxFileSize = 200_000, maxFiles = 24
@@ -29,6 +29,23 @@ import RxAgentSDK
     private let drawsArtwork: Bool
     private let artist: VideoArtist
     var sceneMedia: PreviewSceneMedia?
+    /// Image models captured when the refinement started, per operation. Nil keeps the video's own artwork settings.
+    var imageChoices: [MediaOperation: StoryboardImageModel]?
+    /// Called when a media tool cannot run because no compatible model is chosen.
+    var onMediaBlocked: ((String) -> Void)?
+    var characterBoard: VideoStoryboard?
+    private(set) var designEdits: [VideoStoryboard.CharacterDesignEdit] = []
+    var onDesignChange: ((VideoStoryboard) -> Void)?
+
+    func stageCharacterDesign(_ edit: VideoStoryboard.CharacterDesignEdit) throws {
+        guard !closed, var board = characterBoard else { throw ArtworkError("No storyboard designs are available.") }
+        try board.applyCharacterDesign(edit)
+        characterBoard = board
+        sceneMedia?.board = board
+        designEdits.append(edit)
+        onDesignChange?(board)
+    }
+
     struct PreviewLyrics {
         let document: () -> Song
         let mode: VideoLyricMode
@@ -118,6 +135,10 @@ import RxAgentSDK
         return resolved
     }
 
+    private func assetExists(_ name: String) throws -> Bool {
+        FileManager.default.fileExists(atPath: try assetURL(named: name).path)
+    }
+
     func assets() throws -> [String: Data] {
         guard FileManager.default.fileExists(atPath: assetDirectory.path) else { return [:] }
         var result: [String: Data] = [:]
@@ -180,11 +201,7 @@ import RxAgentSDK
                   CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
                 return .error("The generated file is not a supported still image.")
             }
-            let saved = try assets()
-            guard saved[name] == nil else { return .error("That layer already exists. Import a new version with a different filename.") }
-            guard saved.count < 80, saved.values.reduce(data.count, { $0 + $1.count }) <= 256_000_000 else {
-                return .error("Scene artwork is limited to 80 layers and 256 MB per video; reuse existing layers.")
-            }
+            guard try !assetExists(name) else { return .error("That layer already exists. Import a new version with a different filename.") }
             onActivity?("Saving scene layer \(name)")
             try Self.writeAssets([name: data], to: root)
             return .text("Saved public/scenes/\(name). Render with <Img src={staticFile('scenes/\(name)')} /> from remotion. The app preserves this layer for reopening, revisions and export.")
@@ -202,25 +219,48 @@ import RxAgentSDK
         generatingImage = true
         defer { generatingImage = false }
         do {
-            let saved = try assets()
-            guard saved[name] == nil, saved.count < 80 else { throw ArtworkError("Use a new layer filename; at most 80 layers are allowed.") }
-            var reference: Data?
-            if let name = arguments["reference_name"]?.stringValue {
-                reference = refinementReferences[name] ?? (name.lowercased().hasSuffix(".mp4") ? nil : saved[name])
-                guard reference != nil else { throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.") }
+            guard try !assetExists(name) else { throw ArtworkError("That layer already exists. Generate a new version with a different filename.") }
+            let referenceName = arguments["reference_name"]?.stringValue
+            var reference = referenceName.flatMap { refinementReferences[$0] }
+            let usesPastedReference = reference != nil
+            if let referenceName, reference == nil {
+                guard Self.validAssetName(referenceName), !referenceName.lowercased().hasSuffix(".mp4"), try assetExists(referenceName) else {
+                    throw ArtworkError("reference_name must be an existing scene image or refinement reference filename.")
+                }
+                reference = try Data(contentsOf: assetURL(named: referenceName))
             }
             let transparent = arguments["transparent"]?.boolValue ?? true
-            onActivity?("Generating \(name) with \(artist.configuration.provider.rawValue)…")
-            let artist = artist, source = reference
-            let generation = Task<Data, Error> { try await artist.draw(prompt, transparent: transparent, reference: source) }
+            // A saved scene layer as the reference edits that frame; a pasted reference guides a new picture.
+            let operation: MediaOperation = reference == nil ? .textToImage
+                : usesPastedReference ? .referenceImage : .refineFrame
+            var artist = artist
+            var choice: StoryboardImageModel?
+            if let imageChoices {
+                guard let captured = imageChoices[operation] else {
+                    let message = "No image model that can \(operation.title.lowercased()) is chosen in the editor's Images menu."
+                    onMediaBlocked?(message)
+                    throw ArtworkError(message + " The scene is unchanged. Tell the user to choose a compatible model and send the request again.")
+                }
+                choice = captured
+                artist = VideoArtist(captured.configuration)
+            }
+            let modelName = choice.map { MediaChoices.shared.name(.image($0)) } ?? artist.configuration.provider.rawValue
+            onActivity?("Generating \(name) with \(modelName)…")
+            let source = reference
+            let generation = Task<Data, Error> { [artist] in try await artist.draw(prompt, transparent: transparent, reference: source, operation: operation) }
             imageTask = generation
             defer { imageTask = nil }
-            let png = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
+            let png: Data
+            do {
+                png = try await withTaskCancellationHandler { try await generation.value } onCancel: { generation.cancel() }
+            } catch {
+                if let choice, !(error is CancellationError) { MediaChoices.shared.recordFailure(.image(choice), operation) }
+                throw error
+            }
+            if let choice { MediaChoices.shared.recordSuccess(.image(choice), operation) }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
-            let latest = try assets()
-            guard latest[name] == nil, latest.count < 80,
-                  latest.values.reduce(png.count, { $0 + $1.count }) <= 256_000_000 else { throw ArtworkError("Scene artwork exceeds the video's asset limit.") }
+            guard try !assetExists(name) else { throw ArtworkError("That layer already exists. Generate a new version with a different filename.") }
             try Self.writeAssets([name: png], to: root)
             onActivity?("Saved scene layer \(name)")
             return .text("Saved public/scenes/\(name). Background: \(transparent ? "transparent alpha" : "opaque"). Use <Img src={staticFile('scenes/\(name)')} />. The layer is already imported and preserved for preview, revisions and export.")
@@ -371,6 +411,12 @@ import RxAgentSDK
                 inputSchema: ["type": "object", "properties": [:]]) { [self] _, _ in
                     await self.refreshVideoLyrics()
                 })
+        }
+        if characterBoard != nil {
+            all += CharacterDesignTools.tools(read: { [weak self] in self?.characterBoard }, save: { [weak self] edit in
+                guard let self else { throw ArtworkError("The video is closed.") }
+                try stageCharacterDesign(edit)
+            })
         }
         if sceneMedia != nil {
             all.append(.dynamic(name: "set_scene_medium",

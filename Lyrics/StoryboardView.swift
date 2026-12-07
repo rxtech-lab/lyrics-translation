@@ -18,9 +18,14 @@ struct StoryboardView: View {
     @State private var splitting: VideoStoryboard.Shot?
     @State private var openSettingsAfterShot = false
     @State private var showingFailure = false
-    @State private var configuringArtwork = false
+    private enum RetryScope: Int, Identifiable {
+        case failedClips, allPending
+        var id: Self { self }
+    }
+    @State private var retryScope: RetryScope?
     @State private var showingDesigns = false
-    /// A move, removal or addition waiting for the user's notes to the director, shown in a popover on `anchor`.
+    @State private var chatCharacter: VideoStoryboard.Character?
+    /// A scene change waiting for the user's notes to the director, shown in a popover on `anchor`.
     @State private var pending: PendingSceneChange?
     @State private var dropTarget: String?
     @State private var toast: DesignToast?
@@ -50,7 +55,10 @@ struct StoryboardView: View {
             Divider()
             Group {
                 if let agent = studio.agent {
-                    AgentChatView(agent: agent, row: { AgentMessageRow(item: Self.readable($0)) }) {
+                    AgentChatView(agent: agent, row: { item in
+                        CharacterDesignChatRow(item: item, cast: studio.board.cast) { chatCharacter = $0 }
+                    }) {
+                        CharacterDesignChatMenu(cast: studio.board.cast) { chatCharacter = $0 }.labelStyle(.iconOnly)
                         DirectorModelMenu(setting: $director).disabled(studio.isPlanning)
                     }
                     .agentToolbar(.hidden)
@@ -105,7 +113,6 @@ struct StoryboardView: View {
                 selected = nil
             }
         }
-        .sheet(isPresented: $configuringArtwork) { ArtworkSettingsSheet {} }
         .sheet(item: Binding(get: { lipSyncing.map(ShotID.init) }, set: { lipSyncing = $0?.id })) { item in
             LipSyncSheet(studio: studio, shotID: item.id, musicFile: musicFile, musicName: musicName, importMusic: importMusic)
         }
@@ -113,6 +120,7 @@ struct StoryboardView: View {
                             presenting: splitting) { shot in
             Button("Split Scene") { studio.split(shot) }
         } message: { _ in Text("The storyboard places the cut near the midpoint, using a nearby lyric boundary when available.") }
+        .sheet(item: $chatCharacter) { CharacterDesignSheet(studio: studio, name: $0.name) }
         .sheet(isPresented: $showingDesigns) {
             NavigationStack {
                 StoryboardDesignReview(studio: studio)
@@ -128,11 +136,14 @@ struct StoryboardView: View {
         .alert("Media generation needs attention", isPresented: $showingFailure) {
             if !studio.failedClipIDs.isEmpty { regenerateFailedClipsButton }
             if studio.failedClipIDs.count < studio.failures.count {
-                Button("Generate Again") { studio.drawPictures() }
+                Button("Generate Again") {
+                    if studio.failedClipIDs.isEmpty { studio.drawPictures() }
+                    else { retryScope = .allPending }
+                }
             }
             if needsCatalog { OpenFlowcySettingsButton() }
             if !usesFlowcyImages && !studio.board.shots.isEmpty && studio.board.look.style.usesArtwork {
-                Button("Artwork Settings…") { configuringArtwork = true }
+                OpenSettingsTabButton(title: "Image Settings…", tab: AppSettingsView.imageTab)
             }
             Button("OK", role: .cancel) {}
         } message: { Text(studio.failures.values.first ?? "") }
@@ -162,28 +173,10 @@ struct StoryboardView: View {
             } send: { change, notes in
                 if studio.request(change, instructions: notes) {
                     toast = DesignToast("Sent to the director")
+                    self.pending = nil
                 }
-                self.pending = nil
             }
         }
-    }
-
-    /// Shows what the storyboard tools did instead of their internal names.
-    private static func readable(_ item: AgentTranscriptItem) -> AgentTranscriptItem {
-        guard case .message(var message) = item.kind else { return item }
-        message.blocks = message.blocks.map { block in
-            guard case .toolCall(var call) = block else { return block }
-            switch MCPToolName.bare(call.name) {
-            case "read_storyboard": call.name = "Read the storyboard"
-            case "propose_designs": call.name = "Character and scene designs"
-            case "write_storyboard": call.name = call.isError ? "Revising the plan" : "Storyboard"
-            case "edit_storyboard": call.name = call.isError ? "Revising the change" : "Shot changes"
-            case "set_look": call.name = "Look"
-            default: return block
-            }
-            return .toolCall(call)
-        }
-        return .message(message)
     }
 
     @ViewBuilder private var waiting: some View {
@@ -287,10 +280,10 @@ struct StoryboardView: View {
                             }
                         }
                         .overlay(alignment: .bottomTrailing) {
-                            if shot.medium == .video, studio.board.currentTake(of: shot)?.lipSyncedFrom != nil {
+                            if (shot.medium == .video && studio.board.currentTake(of: shot)?.lipSyncedFrom != nil) || studio.board.hasCurrentMouthSync(shot) {
                                 Image(systemName: "mouth.fill").font(.caption.weight(.semibold)).foregroundStyle(.white)
                                     .padding(6).background(.black.opacity(0.55), in: Circle()).padding(8)
-                                    .help("The mouth in this clip follows the vocals.")
+                                    .help(shot.medium == .video ? "The mouth in this clip follows the vocals." : "This picture sings: its mouth follows the vocals.")
                             }
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -305,7 +298,15 @@ struct StoryboardView: View {
             }
             .buttonStyle(.plain)
             .popover(isPresented: popover(for: shot.id), arrowEdge: .trailing) { changePopover(shot.id) }
-            SceneMediumMenu(studio: studio, shot: shot)
+            HStack(spacing: 8) {
+                SceneMediumMenu(studio: studio, shot: shot)
+                if studio.canLipSync(shot.id) {
+                    let synced = (shot.medium == .video && studio.board.currentTake(of: shot)?.lipSyncedFrom != nil) || studio.board.hasCurrentMouthSync(shot)
+                    Button(synced ? "Lip-Synced" : "Lip Sync", systemImage: synced ? "mouth.fill" : "mouth") { lipSyncing = shot.id }
+                        .fixedSize()
+                        .help(shot.medium == .video ? "Make the mouth in this clip follow the singer, on this Mac." : "Make this picture sing: paint mouths that follow the singer, on this Mac.")
+                }
+            }
             Text(shot.medium == .video ? studio.board.clipPrompt(shot) : shot.picture)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(3)
             if shot.medium == .video || studio.board.look.style.usesArtwork {
@@ -317,8 +318,12 @@ struct StoryboardView: View {
             SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: false, usesFlowcyImages: usesFlowcyImages)
         }
         .contextMenu {
+            Button("Refine Scene…", systemImage: "wand.and.stars") {
+                pending = PendingSceneChange(change: .refine(shot.id), anchor: shot.id)
+            }
+            .disabled(!canChangeScenes)
             StoryboardSceneMenu(scene: PreviewScene(shot), scenes: studio.board.shots.map(PreviewScene.init),
-                                canChange: canChangeScenes, canSplit: !studio.isPlanning && !studio.isDrawing, canLipSync: studio.lipSyncSource(for: shot.id) != nil && !studio.drawing.contains(shot.id)) { action in
+                                canChange: canChangeScenes, canSplit: !studio.isPlanning && !studio.isDrawing, canLipSync: studio.canLipSync(shot.id)) { action in
                 switch action {
                 case .split: splitting = shot
                 case .details: selected = shot.id
@@ -328,7 +333,7 @@ struct StoryboardView: View {
             }
         }
         .draggable(shot.id) {
-            ShotPicture(studio: studio, shot: shot).frame(width: 180).clipShape(RoundedRectangle(cornerRadius: 10))
+            ShotPicture(studio: studio, shot: shot, showsFailure: false).frame(width: 180).clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .dropDestination(for: String.self, isEnabled: canChangeScenes) { items, session in
             dropTarget = nil
@@ -349,7 +354,8 @@ struct StoryboardView: View {
         } else if studio.isDrawing {
             pill {
                 ProgressView().controlSize(.small)
-                Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? "Generating media…")
+                Text(studio.drawingDesign.map { "Drawing \($0)…" } ?? studio.localClipProgress.values.first?.label ?? "Generating media…")
+                    .monospacedDigit()
                 Button("Stop") { studio.stopDrawing() }
             }
         } else if !studio.failures.isEmpty {
@@ -361,10 +367,18 @@ struct StoryboardView: View {
                     regenerateFailedClipsButton
                 }
             }
+            .popover(item: $retryScope) { scope in
+                VideoRetryPopover(studio: studio) { video in
+                    if scope == .failedClips { studio.regenerateFailedClips(video: video) }
+                    else { studio.drawPictures(video: video) }
+                }
+            }
         } else if studio.waitingPictures, !studio.isPlanning {
             pill {
+                GenerateModelMenus(studio: studio)
                 Button("Generate", systemImage: "wand.and.stars") { studio.drawPictures() }
-                    .disabled(!studio.board.problems.isEmpty)
+                    .disabled(!studio.board.problems.isEmpty || !studio.generateIsReady)
+                    .help(studio.generateBlocker ?? "")
             }
         } else if !studio.board.markedShots.isEmpty, !studio.isPlanning {
             let count = studio.board.markedShots.count
@@ -376,7 +390,7 @@ struct StoryboardView: View {
 
     private var regenerateFailedClipsButton: some View {
         Button(studio.failedClipIDs.count == 1 ? "Regenerate Failed Clip" : "Regenerate Failed Clips") {
-            studio.regenerateFailedClips()
+            retryScope = .failedClips
         }
         .disabled(studio.isDrawing || studio.isPlanning)
         .help("Retries the failed video scenes one at a time.")
@@ -385,6 +399,81 @@ struct StoryboardView: View {
     private func pill(@ViewBuilder _ content: () -> some View) -> some View {
         HStack(spacing: 10, content: content).padding(.horizontal, 16).padding(.vertical, 10)
             .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.15), radius: 10, y: 3)
+    }
+}
+
+/// An action in the transcript opens the live design for the character mentioned by the director.
+struct CharacterDesignChatRow: View {
+    let item: AgentTranscriptItem
+    let cast: [VideoStoryboard.Character]
+    let open: (VideoStoryboard.Character) -> Void
+
+    /// Shows what the storyboard tools did instead of their internal names.
+    private static func readable(_ item: AgentTranscriptItem) -> AgentTranscriptItem {
+        guard case .message(var message) = item.kind else { return item }
+        message.blocks = message.blocks.map { block in
+            guard case .toolCall(var call) = block else { return block }
+            switch MCPToolName.bare(call.name) {
+            case "show_character_design": call.name = "View character design"
+            case "update_character_design": call.name = "Update character design"
+            case "read_storyboard": call.name = "Read the storyboard"
+            case "propose_designs": call.name = "Character and scene designs"
+            case "update_imported_character": call.name = "Update imported character"
+            case "adapt_designs_to_lyrics": call.name = "Adapt designs to lyrics"
+            case "write_storyboard": call.name = call.isError ? "Revising the plan" : "Storyboard"
+            case "edit_storyboard": call.name = call.isError ? "Revising the change" : "Shot changes"
+            case "set_scene_medium": call.name = "Change scene medium"
+            case "set_look": call.name = "Look"
+            default: return block
+            }
+            return .toolCall(call)
+        }
+        return .message(message)
+    }
+
+    private var characters: [VideoStoryboard.Character] {
+        let blocks: [AgentToolCall]
+        switch item.kind {
+        case .message(let message): blocks = message.toolCalls
+        case .transientGroup(let calls): blocks = calls
+        case .accessory: return []
+        }
+        let calls = blocks.filter { $0.isComplete && !$0.isError }
+        if calls.contains(where: { MCPToolName.bare($0.name) == "propose_designs" ||
+            (MCPToolName.bare($0.name) == "show_character_design" && $0.input["name"] == nil) }) { return cast }
+        let names = Set(calls.compactMap { call -> String? in
+            guard CharacterDesignTools.names.contains(MCPToolName.bare(call.name)) || MCPToolName.bare(call.name) == "update_imported_character" else { return nil }
+            return call.input["name"]?.stringValue
+        })
+        return cast.filter { names.contains($0.name) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            AgentMessageRow(item: Self.readable(item))
+            ForEach(characters) { person in
+                Button { open(person) } label: {
+                    Label("View \(person.name)’s design", systemImage: "person.text.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("chat-character-design-\(person.name)")
+            }
+        }
+    }
+}
+
+struct CharacterDesignChatMenu: View {
+    let cast: [VideoStoryboard.Character]
+    let open: (VideoStoryboard.Character) -> Void
+
+    var body: some View {
+        if !cast.isEmpty {
+            Menu {
+                ForEach(cast) { person in Button(person.name) { open(person) } }
+            } label: { Label("Character Designs", systemImage: "person.text.rectangle") }
+            .fixedSize()
+            .help("Open a character design sheet")
+        }
     }
 }
 
@@ -408,8 +497,8 @@ struct StoryboardSceneMenu: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("Scene \(index + 1)", forType: .string)
             }
+            Button("Lip Sync…", systemImage: "mouth") { perform(.lipSync) }.disabled(!canLipSync)
             if scene.medium == .video {
-                Button("Lip Sync…", systemImage: "mouth") { perform(.lipSync) }.disabled(!canLipSync)
                 Button("Split Scene…", systemImage: "scissors") { perform(.split) }
                     .disabled(!canSplit || scene.end - scene.start < 3)
             }
@@ -434,7 +523,7 @@ struct StoryboardSceneMenu: View {
     }
 }
 
-/// Notes for the director about moving, removing, adding or retiming a scene. The director retimes the neighbouring scenes.
+/// A scene-specific request for the storyboard director.
 struct SceneChangePopover: View {
     let studio: StoryboardStudio
     let cancel: () -> Void
@@ -452,6 +541,7 @@ struct SceneChangePopover: View {
 
     private var placeholder: String {
         switch change {
+        case .refine: "What would you like to change about this scene?"
         case .move: "How should the director handle the move? (optional)"
         case .remove: "How should its time be filled? (optional)"
         case .add: "Describe the new scene, or let the director decide (optional)"
@@ -461,6 +551,7 @@ struct SceneChangePopover: View {
 
     private var actionTitle: String {
         switch change {
+        case .refine: "Send to Director"
         case .move: "Ask Director to Move"
         case .remove: "Ask Director to Remove"
         case .add: "Ask Director to Add"
@@ -470,15 +561,15 @@ struct SceneChangePopover: View {
 
     private var shot: VideoStoryboard.Shot? {
         let id: String? = switch change {
-        case .move(let id, _), .remove(let id), .duration(let id, _): id
+        case .refine(let id), .move(let id, _), .remove(let id), .duration(let id, _): id
         case .add: nil
         }
         return id.flatMap { id in studio.board.shots.first { $0.id == id } }
     }
 
-    /// Unchanged moves and durations have nothing to send.
     private var isChange: Bool {
         switch change {
+        case .refine: !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .move(let id, let target): id != target
         case .duration(_, let seconds): shot.map { abs(($0.end - $0.start) - seconds) >= 0.05 } ?? false
         default: true
@@ -488,8 +579,6 @@ struct SceneChangePopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(studio.summary(of: change)).font(.headline).fixedSize(horizontal: false, vertical: true)
-            Text("The director makes this change and retimes the neighbouring scenes so the video still covers the whole song.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             editor
             TextField(placeholder, text: $notes, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
@@ -512,6 +601,10 @@ struct SceneChangePopover: View {
     }
 
     @ViewBuilder private var editor: some View {
+        if change.retimesScenes {
+            Text("The director makes this change and retimes the neighbouring scenes so the video still covers the whole song.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         switch change {
         case .move(let id, let target):
             let shots = studio.board.shots
@@ -544,19 +637,22 @@ struct SceneChangePopover: View {
 }
 
 private extension StoryboardStudio.SceneChange {
+    var retimesScenes: Bool { if case .refine = self { false } else { true } }
     var isRemoval: Bool { if case .remove = self { true } else { false } }
     var isAddition: Bool { if case .add = self { true } else { false } }
 }
 
 private struct StoryboardDesignReview: View {
-    let studio: StoryboardStudio
+    @Bindable var studio: StoryboardStudio
     @State private var confirming = false
     @State private var selectedCharacter: VideoStoryboard.Character?
+    @State private var adapting: VideoStoryboard.Character?
     @State private var editing: DesignTarget?
     @State private var toast: DesignToast?
 
     var body: some View {
         let board = studio.board
+        let canAdapt = studio.agent != nil && !studio.isPlanning && !studio.isDrawing && !studio.designLyrics.isEmpty
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 ViewThatFits(in: .horizontal) {
@@ -587,10 +683,10 @@ private struct StoryboardDesignReview: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
                                             Text(person.name).font(.headline)
-                                            if board.keepsImportedSheets(person) {
+                                            if person.imported != nil {
                                                 Text("Imported").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                                                     .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
-                                                    .help("Uses the character sheets from the imported file.")
+                                                    .help("Based on a character imported from another video.")
                                             }
                                         }
                                         Text(person.look).foregroundStyle(.secondary).lineLimit(2)
@@ -603,13 +699,22 @@ private struct StoryboardDesignReview: View {
                             .buttonStyle(.plain)
                             editButton(.character, person.name, look: person.look)
                         }
+                        if person.imported != nil, board.needsDesignReview {
+                            Button("Adapt to Lyrics…", systemImage: "wand.and.stars") { adapting = person }
+                                .disabled(!canAdapt)
+                                .accessibilityLabel("Adapt \(person.name) to lyrics")
+                        }
                         if board.currentPortrait(person) == nil {
-                            Button("Generate Character Design", systemImage: "paintbrush") {
-                                selectedCharacter = person
-                                studio.generateReference(.character(person.name, details: false))
+                            let requirement = studio.requirement(for: .character(person.name, details: false))
+                            HStack(spacing: 8) {
+                                MediaModelMenu(title: "Character design", requirement: requirement, selection: $studio.imageSelection, pin: board.imageModel)
+                                Button("Generate Character Design", systemImage: "paintbrush") {
+                                    selectedCharacter = person
+                                    studio.generateReference(.character(person.name, details: false))
+                                }
+                                .disabled(studio.isPlanning || studio.isDrawing || !studio.canDraw(requirement))
+                                .accessibilityLabel("Generate character design for \(person.name)")
                             }
-                            .disabled(studio.isPlanning || studio.isDrawing)
-                            .accessibilityLabel("Generate character design for \(person.name)")
                         }
                     }
                 }
@@ -623,6 +728,13 @@ private struct StoryboardDesignReview: View {
         }
         .sheet(item: $selectedCharacter) { person in
             CharacterDesignSheet(studio: studio, name: person.name)
+        }
+        .sheet(item: $adapting) { person in
+            AdaptCharacterSheet(person: person) { notes in
+                guard studio.requestImportedUpdate(person.name, notes: notes) else { return false }
+                toast = DesignToast("Sent \(person.name)’s design to the director")
+                return true
+            }
         }
         .sheet(item: $editing) { target in
             EditDesignSheet(studio: studio, target: target) { version in
@@ -686,9 +798,14 @@ private struct StoryboardDesignReview: View {
     }
 
     private var generateAllButton: some View {
-        Button("Generate All References", systemImage: "photo.stack") { studio.generateAllReferences() }
-            .disabled(studio.isPlanning || studio.isDrawing || studio.missingReferenceGroups.isEmpty)
-            .help("Draw missing or outdated character sheets and scene references.")
+        let requirement = studio.referenceRequirement(studio.missingReferenceGroups.flatMap { $0 })
+        return HStack(spacing: 8) {
+            MediaModelMenu(title: "References", requirement: requirement, selection: $studio.imageSelection, pin: studio.board.imageModel)
+            Button("Generate All References", systemImage: "photo.stack") { studio.generateAllReferences() }
+                .disabled(studio.isPlanning || studio.isDrawing || studio.missingReferenceGroups.isEmpty
+                          || studio.imageResolution(requirement).choice == nil)
+                .help("Draw missing or outdated character sheets and scene references.")
+        }
     }
 
     private func sceneRow(_ scene: VideoStoryboard.SceneDesign) -> some View {
@@ -698,7 +815,7 @@ private struct StoryboardDesignReview: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(scene.name).font(.headline)
                 editButton(.scene, scene.name, look: scene.look)
-                RefineReferenceButton(title: scene.name, instructions: scene.referenceInstructions, busy: studio.isPlanning || studio.isDrawing) { notes in
+                RefineReferenceButton(studio: studio, target: target, title: scene.name, instructions: scene.referenceInstructions) { notes in
                     studio.generateReference(target, instructions: notes)
                 }
             }
@@ -710,10 +827,53 @@ private struct StoryboardDesignReview: View {
             }
             Text(scene.look).textSelection(.enabled)
             if reference == nil, studio.board.needsDesignReview {
-                Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
-                    .disabled(studio.isPlanning || studio.isDrawing)
+                let requirement = studio.requirement(for: target)
+                HStack(spacing: 8) {
+                    MediaModelMenu(title: "Scene reference", requirement: requirement, selection: $studio.imageSelection, pin: studio.board.imageModel)
+                    Button("Draw Reference", systemImage: "paintbrush") { studio.generateReference(target) }
+                        .disabled(studio.isPlanning || studio.isDrawing || !studio.canDraw(requirement))
+                }
             }
         }
+    }
+}
+
+private struct AdaptCharacterSheet: View {
+    let person: VideoStoryboard.Character
+    let send: (String) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var notes = ""
+    @State private var unavailable = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Current design") { Text(person.look).textSelection(.enabled) }
+                Section {
+                    TextField("What should change for this song?", text: $notes, axis: .vertical)
+                        .lineLimit(3...8)
+                } header: {
+                    Text("Direction (optional)")
+                } footer: {
+                    Text("The director adapts this design to the lyrics and draws the updated sheets for your review.")
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Adapt \(person.name) to Lyrics")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Request Update") {
+                        if send(notes) { dismiss() } else { unavailable = true }
+                    }
+                }
+            }
+            .alert("Couldn’t request an update", isPresented: $unavailable) {
+                Button("OK", role: .cancel) {}
+            } message: { Text("Reopen the character when the director is available and the storyboard is in design review.") }
+        }
+        .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 500, maxHeight: .infinity)
     }
 }
 
@@ -821,17 +981,18 @@ private struct EditDesignSheet: View {
     }
 }
 
-/// A character file as a document for the save panel.
+/// A character file can be exported from a storyboard or opened as a read-only document.
 struct CharacterDesignDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json] }
-    var data: Data
+    static var readableContentTypes: [UTType] { [.lyricCast] }
+    static var importTypes: [UTType] { [.lyricCast, .json] }
+    let file: CharacterDesignFile
 
-    init(_ file: CharacterDesignFile) throws { data = try file.encoded() }
+    init(_ file: CharacterDesignFile) { self.file = file }
     init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
-        self.data = data
+        file = try CharacterDesignFile(data: data)
     }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: try file.encoded()) }
 }
 
 /// Saves characters and their current sheets to a file that a later video can import.
@@ -845,13 +1006,12 @@ private struct ExportCharactersButton: View {
 
     var body: some View {
         Button(label, systemImage: "square.and.arrow.up") {
-            do { document = try CharacterDesignDocument(CharacterDesignFile(characters, from: studio.board)) }
-            catch { studio.error = error.localizedDescription }
+            document = CharacterDesignDocument(CharacterDesignFile(characters, from: studio.board))
         }
         .disabled(characters.isEmpty || studio.isDrawing)
         .help("Save the character descriptions and sheets so another song's video can reuse them.")
         .fileExporter(isPresented: Binding(get: { document != nil }, set: { if !$0 { document = nil } }), document: document,
-                      contentType: .json, defaultFilename: "\(filename).lyriccast") { result in
+                      contentType: .lyricCast, defaultFilename: filename) { result in
             switch result {
             case .success:
                 exported(characters.count == 1 ? "Exported \(characters[0].name)" : "Exported \(characters.count) characters")
@@ -879,24 +1039,64 @@ private struct ReferenceBatchProgress: View {
 }
 
 private struct CharacterDesignSheet: View {
-    let studio: StoryboardStudio
+    @Bindable var studio: StoryboardStudio
     let name: String
     @Environment(\.dismiss) private var dismiss
     @State private var toast: DesignToast?
+    @State private var selectedLook = CharacterAppearance.defaultName
+    @State private var editingAppearance = false
+    @State private var editingNew = false
+    @State private var removingAppearance = false
+
+    /// The requirement of the next draw on this sheet: an appearance starts from the turnaround; details follow the turnaround.
+    private var characterRequirement: MediaRequirement {
+        if selectedLook != CharacterAppearance.defaultName { return .reference }
+        guard let person = studio.board.cast.first(where: { $0.name == name }) else { return .textToImage }
+        return studio.requirement(for: .character(name, details: studio.board.currentPortrait(person) != nil))
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 if let person = studio.board.cast.first(where: { $0.name == name }) {
                     VStack(alignment: .leading, spacing: 18) {
-                        Text(person.look).textSelection(.enabled)
-                        if studio.board.artworkConfiguration.provider == .flowcy {
-                            Text("Flowcy draws each sheet and opening frame from the written design. The video uses the opening frame.")
-                                .font(.callout).foregroundStyle(.secondary)
+                        HStack {
+                            Picker("Appearance", selection: $selectedLook) {
+                                Text("Default").tag(CharacterAppearance.defaultName)
+                                ForEach(person.appearances ?? []) { Text($0.name).tag($0.name) }
+                            }
+                            Button("Add Appearance…", systemImage: "plus") {
+                                editingNew = true
+                                editingAppearance = true
+                            }
+                            .disabled(studio.isPlanning || studio.isDrawing)
                         }
-                        sheetView("3D Turnaround", data: studio.board.currentPortrait(person), instructions: person.turnaroundInstructions, details: false)
-                        if studio.board.currentPortrait(person) != nil {
-                            sheetView("Expressions and Details", data: studio.board.currentDetails(person), instructions: person.detailInstructions, details: true)
+                        if let appearance = person.appearances?.first(where: { $0.name == selectedLook }) {
+                            Text(appearance.description).textSelection(.enabled)
+                            HStack {
+                                Button("Edit Appearance…") { editingNew = false; editingAppearance = true }
+                                Button("Delete…", role: .destructive) { removingAppearance = true }
+                            }
+                            .disabled(studio.isPlanning || studio.isDrawing)
+                            if let data = studio.board.currentSheet(appearance, of: person), let image = NSImage(data: data) {
+                                Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(appearance.name)
+                            } else {
+                                Button("Draw Turnaround", systemImage: "paintbrush") {
+                                    studio.generateReference(.appearance(name, appearance.name))
+                                }
+                                .disabled(studio.isDrawing || studio.isPlanning || !studio.canDraw(.reference))
+                                .help(studio.canDraw(.reference) ? "" : "Choose a model that accepts a reference picture in the menu above.")
+                            }
+                        } else {
+                            Text(person.look).textSelection(.enabled)
+                            if studio.board.artworkConfiguration.provider == .flowcy {
+                                Text("Flowcy draws each sheet and opening frame from the written design. The video uses the opening frame.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            sheetView("3D Turnaround", data: studio.board.currentPortrait(person), instructions: person.turnaroundInstructions, details: false)
+                            if studio.board.currentPortrait(person) != nil {
+                                sheetView("Expressions and Details", data: studio.board.currentDetails(person), instructions: person.detailInstructions, details: true)
+                            }
                         }
                     }
                     .padding(24)
@@ -907,6 +1107,9 @@ private struct CharacterDesignSheet: View {
             .navigationTitle(name)
             .toolbar {
                 ToolbarItem {
+                    MediaModelMenu(title: "Character design", requirement: characterRequirement, selection: $studio.imageSelection, pin: studio.board.imageModel)
+                }
+                ToolbarItem {
                     ExportCharactersButton(studio: studio, characters: studio.board.cast.filter { $0.name == name }, filename: name,
                                            label: "Export…") { toast = DesignToast($0) }
                 }
@@ -914,6 +1117,22 @@ private struct CharacterDesignSheet: View {
             }
         }
         .frame(minWidth: 620, idealWidth: 900, minHeight: 440, idealHeight: 700, maxHeight: .infinity)
+        .sheet(isPresented: $editingAppearance) {
+            let existing = studio.board.cast.first { $0.name == name }?.appearances?.first { $0.name == selectedLook }
+            AppearanceEditor(studio: studio, character: name, appearance: editingNew ? nil : existing) { label in
+                selectedLook = label
+                toast = DesignToast("Saved \(label)")
+            }
+        }
+        .confirmationDialog("Delete the \"\(selectedLook)\" appearance?", isPresented: $removingAppearance) {
+            Button("Delete Appearance", role: .destructive) {
+                do {
+                    try studio.saveCharacterDesign(.init(action: .removeAppearance, name: name, appearance: selectedLook))
+                    selectedLook = CharacterAppearance.defaultName
+                    toast = DesignToast("Appearance deleted")
+                } catch { studio.error = error.localizedDescription }
+            }
+        } message: { Text("Scenes that used only this appearance will use the default design.") }
         .overlay(alignment: .top) {
             if let toast {
                 Label(toast.text, systemImage: "checkmark.circle.fill")
@@ -932,7 +1151,7 @@ private struct CharacterDesignSheet: View {
         .overlay(alignment: .bottom) {
             if studio.referenceProgress != nil {
                 ReferenceBatchProgress(studio: studio).padding()
-            } else if studio.drawingDesign == name {
+            } else if studio.drawingDesign == name || studio.drawingDesign == "\(name) (\(selectedLook))" {
                 HStack { ProgressView().controlSize(.small); Text("Drawing reference…") }
                     .padding().background(.regularMaterial, in: Capsule()).padding()
             }
@@ -945,30 +1164,127 @@ private struct CharacterDesignSheet: View {
     @ViewBuilder private func sheetView(_ title: String, data: Data?, instructions: String?, details: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title).font(.headline)
-            RefineReferenceButton(title: title, instructions: instructions, busy: studio.isPlanning || studio.isDrawing) { notes in
+            RefineReferenceButton(studio: studio, target: .character(name, details: details), title: title, instructions: instructions) { notes in
                 studio.generateReference(.character(name, details: details), instructions: notes)
             }
         }
         if let data, let image = NSImage(data: data) {
             Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(title)
         } else {
+            let requirement = studio.requirement(for: .character(name, details: details))
             Button("Draw \(title)", systemImage: "paintbrush") {
                 studio.generateReference(.character(name, details: details))
             }
-            .disabled(studio.isPlanning || studio.isDrawing)
+            .disabled(studio.isPlanning || studio.isDrawing || !studio.canDraw(requirement))
+            .help(studio.canDraw(requirement) ? "" : "Choose a compatible model in the menu above.")
         }
     }
 }
 
+private struct AppearanceEditor: View {
+    let studio: StoryboardStudio
+    let character: String
+    let appearance: CharacterAppearance?
+    let saved: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var label = ""
+    @State private var age = ""
+    @State private var look = ""
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Appearance name", text: $label).disabled(appearance != nil)
+                TextField("Age or life stage", text: $age)
+                Section("Visual description") {
+                    TextEditor(text: $look).frame(minHeight: 140)
+                }
+            }
+            .formStyle(.grouped).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(appearance == nil ? "New Appearance" : "Edit Appearance")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        do {
+                            if appearance == nil, studio.board.cast.first(where: { $0.name == character })?.appearances?.contains(where: {
+                                $0.name.caseInsensitiveCompare(name) == .orderedSame
+                            }) == true { throw ArtworkError("An appearance with this name already exists.") }
+                            try studio.saveCharacterDesign(.init(action: .saveAppearance, name: character, appearance: name, age: age, look: look))
+                            saved(name)
+                            dismiss()
+                        } catch { self.error = error.localizedDescription }
+                    }.disabled(label.isEmpty || look.isEmpty || studio.isPlanning || studio.isDrawing)
+                }
+            }
+        }
+        .frame(minWidth: 480, minHeight: 380, maxHeight: .infinity)
+        .onAppear { label = appearance?.name ?? ""; age = appearance?.age ?? ""; look = appearance?.look ?? "" }
+        .alert("Character Appearance", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") {}
+        } message: { Text(error ?? "") }
+    }
+}
+
+private struct ShotAppearancePicker: View {
+    let studio: StoryboardStudio
+    let shot: VideoStoryboard.Shot
+    let person: VideoStoryboard.Character
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: Set<String> = []
+    @State private var error: String?
+    let saved: () -> Void
+    private var labels: [String] { [CharacterAppearance.defaultName] + (person.appearances ?? []).map(\.name) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Show together in this scene") {
+                    ForEach(labels, id: \.self) { label in
+                        Toggle(label, isOn: Binding(get: { selection.contains(label) }, set: { shown in
+                            if shown { selection.insert(label) } else { selection.remove(label) }
+                        }))
+                    }
+                }
+            }
+            .formStyle(.grouped).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(person.name)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        do {
+                            try studio.saveCharacterDesign(.init(action: .assignAppearances, name: person.name, shotID: shot.id,
+                                                                 appearances: labels.filter(selection.contains)))
+                            saved()
+                            dismiss()
+                        } catch { self.error = error.localizedDescription }
+                    }.disabled(selection.isEmpty || studio.isPlanning || studio.isDrawing)
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 320, maxHeight: .infinity)
+        .onAppear { selection = Set(shot.appearances?[person.name] ?? [CharacterAppearance.defaultName]) }
+        .alert("Scene Appearances", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") {}
+        } message: { Text(error ?? "") }
+    }
+}
+
+/// Redraws a design with new instructions. The model menu sits beside Generate and is checked against the redraw's inputs.
 private struct RefineReferenceButton: View {
+    @Bindable var studio: StoryboardStudio
+    let target: StoryboardStudio.DesignReference
     let title: String
     let instructions: String?
-    let busy: Bool
     let generate: (String) -> Void
     @State private var showing = false
     @State private var draft = ""
 
     private var notes: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var busy: Bool { studio.isPlanning || studio.isDrawing }
 
     var body: some View {
         Button("Refine…", systemImage: "wand.and.stars") {
@@ -980,6 +1296,7 @@ private struct RefineReferenceButton: View {
         .help("Refine \(title)")
         .accessibilityLabel("Refine \(title)")
         .popover(isPresented: $showing) {
+            let requirement = studio.requirement(for: target, instructions: notes.isEmpty ? nil : notes)
             VStack(alignment: .leading, spacing: 12) {
                 Text("Refine \(title)").font(.headline)
                 TextField("Describe what to change…", text: $draft, axis: .vertical)
@@ -987,6 +1304,8 @@ private struct RefineReferenceButton: View {
                     .lineLimit(3...7)
                     .accessibilityLabel("Refinement instructions")
                 HStack {
+                    MediaModelMenu(title: "Refine \(title)", requirement: requirement, selection: $studio.imageSelection, pin: studio.board.imageModel)
+                        .controlSize(.small)
                     Spacer()
                     Button("Cancel", role: .cancel) { showing = false }
                     Button("Generate") {
@@ -994,11 +1313,11 @@ private struct RefineReferenceButton: View {
                         generate(notes)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(busy || notes.isEmpty || notes == instructions)
+                    .disabled(busy || notes.isEmpty || notes == instructions || !studio.canDraw(requirement))
                 }
             }
             .padding()
-            .frame(width: 340)
+            .frame(width: 420)
         }
     }
 }
@@ -1034,14 +1353,9 @@ private struct SceneMediaFeedback: View {
     @AppStorage("flowcy.model.video") private var modelID = ""
 
     var body: some View {
-        if let failure = studio.failures[shot.id] {
-            Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-            if shot.medium == .video, !allowsSplit {
-                Button("Regenerate Clip", systemImage: "arrow.clockwise") {
-                    studio.regenerateFailedClips(only: shot.id)
-                }
-                .disabled(studio.isDrawing || studio.isPlanning)
-            }
+        // On a card the failure shows over the picture, with its retry button and details.
+        if allowsSplit, let failure = studio.failures[shot.id] {
+            Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
         }
         if (shot.medium == .video || usesFlowcyImages), !studio.isCurrent(shot) {
             if let problem = selectionProblem {
@@ -1099,10 +1413,38 @@ private struct SceneMediaFeedback: View {
     }
 }
 
+/// A projection of the clip while denoising, then the actual frames as the writer accepts them.
+struct LocalClipProgressOverlay: View {
+    let progress: LocalClipProgress
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                if let picture = progress.picture, let image = NSImage(data: picture) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                Text(progress.label)
+                    .font(.caption.weight(.semibold)).monospacedDigit().multilineTextAlignment(.center)
+                    .foregroundStyle(.white).padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(4)
+            }
+            .clipped()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Local video preview")
+            .accessibilityValue(progress.label)
+            .allowsHitTesting(false)
+    }
+}
+
 /// A shot's picture, or its palette when the style has no artwork.
 private struct ShotPicture: View {
     let studio: StoryboardStudio
     let shot: VideoStoryboard.Shot
+    var showsFailure = true
 
     var body: some View {
         let drawing = studio.drawing.contains(shot.id)
@@ -1126,7 +1468,7 @@ private struct ShotPicture: View {
                     }
                 }
             } else if studio.board.look.style.usesArtwork {
-                StoryboardPicture(data: shot.frame, key: shot.frameKey, failed: !drawing && studio.failures[shot.id] != nil)
+                StoryboardPicture(data: shot.frame, key: shot.frameKey)
                     .opacity(shot.frame == nil || studio.isCurrent(shot) ? 1 : 0.45)
             } else {
                 let colors = studio.board.palette.map { Color(karaokeHex: $0) }
@@ -1143,7 +1485,14 @@ private struct ShotPicture: View {
         }
         .blur(radius: drawing ? 3 : 0, opaque: true)
         .overlay {
-            if drawing {
+            if !drawing, showsFailure, let failure = studio.failures[shot.id] {
+                SceneFailureOverlay(studio: studio, shot: shot, failure: failure)
+            }
+        }
+        .overlay {
+            if drawing, let progress = studio.localClipProgress[shot.id] {
+                LocalClipProgressOverlay(progress: progress)
+            } else if drawing {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(.white).accessibilityHidden(true)
                     Text(studio.progressText[shot.id] ?? "Generating media…")
@@ -1180,6 +1529,150 @@ private struct ShotLyrics: View {
     }
 }
 
+/// Retries failed clips with the model chosen in the video menu. The choice applies to this retry only.
+private struct VideoRetryPopover: View {
+    let studio: StoryboardStudio
+    let onRetry: (VideoChoice) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: MediaSelection
+
+    init(studio: StoryboardStudio, onRetry: @escaping (VideoChoice) -> Void) {
+        self.studio = studio
+        self.onRetry = onRetry
+        // The storyboard's video menu when it resolves; otherwise the Flowcy model of the failed request.
+        let last = studio.retryVideoModelID
+        let current = studio.videoResolution().choice
+        _selection = State(initialValue: current != nil || last.isEmpty ? studio.videoSelection : .specific(.video(.flowcy(last))))
+    }
+
+    var body: some View {
+        let requirement = MediaRequirement.video(startsFromFrame: studio.board.drawsFrames)
+        let resolution = MediaChoices.shared.resolve(selection, requirement)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Retry Video Generation").font(.headline)
+            LabeledContent("Video model") {
+                MediaModelMenu(title: "Video", requirement: requirement, selection: $selection)
+            }
+            if resolution.choice == nil {
+                Text("Choose a model that can make this clip\(studio.board.drawsFrames ? " from its picture" : "").")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Retry") {
+                    guard let video = resolution.choice?.videoChoice else { return }
+                    dismiss()
+                    onRetry(video)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(resolution.choice == nil)
+            }
+        }
+        .padding()
+        .frame(width: 380)
+        .task { try? await studio.flowcy.refreshCatalog() }
+    }
+}
+
+/// The image and video menus beside storyboard Generate. A batch with clips shows both; each is validated against the batch's inputs.
+struct GenerateModelMenus: View {
+    @Bindable var studio: StoryboardStudio
+
+    var body: some View {
+        if studio.board.look.style.usesArtwork || studio.board.drawsFrames {
+            MediaModelMenu(title: "Images", requirement: studio.frameRequirement, selection: $studio.imageSelection, pin: studio.board.imageModel)
+        }
+        if studio.board.shots.contains(where: { $0.medium == .video }) {
+            MediaModelMenu(title: "Video", requirement: .video(startsFromFrame: studio.board.drawsFrames), selection: $studio.videoSelection)
+        }
+    }
+}
+
+/// A scene whose picture or clip could not be generated: what went wrong and a retry, over the picture it has so far.
+/// The ⓘ button shows the provider's full message.
+struct SceneFailureOverlay: View {
+    let studio: StoryboardStudio
+    let shot: VideoStoryboard.Shot
+    let failure: String
+    private enum Panel: Int, Identifiable {
+        case details, videoModel
+        var id: Self { self }
+    }
+    @State private var panel: Panel?
+    @State private var retried = 0
+
+    private var isClip: Bool { shot.medium == .video }
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.black.opacity(0.58))
+            VStack(spacing: 8) {
+                Label(isClip ? "Clip generation failed" : "Picture generation failed", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                Text(failure).font(.caption).foregroundStyle(.white.opacity(0.9)).lineLimit(2).multilineTextAlignment(.center)
+                HStack(spacing: 8) {
+                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .disabled(studio.isDrawing || studio.isPlanning)
+                    .help(isClip ? "Generates this clip again." : "Draws this picture again.")
+                    Button("Details", systemImage: "info.circle") { panel = .details }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.white).font(.title3)
+                        .help("Show the full error.")
+                }
+                .popover(item: $panel, arrowEdge: .bottom) { page in
+                    switch page {
+                    case .details: details
+                    case .videoModel:
+                        VideoRetryPopover(studio: studio) { video in
+                            retried += 1
+                            studio.regenerateFailedClips(only: shot.id, video: video)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .sensoryFeedback(.impact, trigger: retried)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(isClip ? "Clip generation failed" : "Picture generation failed", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(.orange)
+            if let number = studio.board.sceneNumber(of: shot.id) {
+                Text("Scene \(number) · \(shot.title)").font(.subheadline).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                Text(failure).font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+            HStack {
+                Button("Copy Error", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(failure, forType: .string)
+                }
+                Spacer()
+                Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                .buttonStyle(.borderedProminent)
+                .disabled(studio.isDrawing || studio.isPlanning)
+            }
+        }
+        .padding()
+        .frame(width: 380)
+    }
+
+    private func retry() {
+        if isClip {
+            panel = .videoModel
+        } else {
+            panel = nil
+            retried += 1
+            studio.redraw(shot.id)
+        }
+    }
+}
+
 /// Decodes a stored picture once, so scrolling and progress updates stay smooth.
 struct StoryboardPicture: View {
     let data: Data?
@@ -1205,16 +1698,18 @@ struct StoryboardPicture: View {
 
 /// One shot up close, with a field that asks the director to change just this shot.
 struct ShotSheet: View {
-    let studio: StoryboardStudio
+    @Bindable var studio: StoryboardStudio
     let usesFlowcyImages: Bool
     @State var id: String
     var onDone: (() -> Void)? = nil
     let openStoryboardSettings: () -> Void
-    @State private var change = ""
     private struct Editing: Identifiable { let medium: StoryboardMedium; var id: StoryboardMedium { medium } }
     @State private var editing: Editing?
     @State private var promptDraft = ""
+    @State private var selectingPerson: VideoStoryboard.Character?
+    @State private var appearanceToast: DesignToast?
     @State private var showingFootage = false
+    @State private var choosingRetryModel = false
     @Environment(\.dismiss) private var dismiss
 
     private var index: Int? { studio.board.shots.firstIndex { $0.id == id } }
@@ -1241,18 +1736,33 @@ struct ShotSheet: View {
                 }
                 if let index, studio.board.shots[index].medium == .video || studio.board.look.style.usesArtwork {
                     ToolbarItem(placement: .primaryAction) {
+                        HStack(spacing: 6) {
+                            if studio.board.look.style.usesArtwork {
+                                MediaModelMenu(title: "Picture", requirement: studio.sceneImageRequirement(studio.board.shots[index]),
+                                               selection: $studio.imageSelection, pin: studio.board.imageModel)
+                            }
+                            if studio.board.shots[index].medium == .video {
+                                MediaModelMenu(title: "Clip", requirement: .video(startsFromFrame: studio.board.drawsFrames), selection: $studio.videoSelection)
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
                         let failedClip = studio.board.shots[index].medium == .video && studio.failures[id] != nil
                         Button(failedClip ? "Regenerate Clip" : "Generate Scene", systemImage: failedClip ? "arrow.clockwise" : "wand.and.stars") {
-                            if failedClip { studio.regenerateFailedClips(only: id) }
+                            if failedClip { choosingRetryModel = true }
                             else { studio.redraw(id) }
                         }
-                            .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning)
+                            .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning || studio.sceneBlocker(studio.board.shots[index]) != nil)
+                            .popover(isPresented: $choosingRetryModel) {
+                                VideoRetryPopover(studio: studio) { studio.regenerateFailedClips(only: id, video: $0) }
+                            }
                             .help(studio.board.shots[index].medium == .video && studio.board.drawsFrames ? "Generates the clip from the storyboard picture, and draws the picture first when it is missing." : "")
                     }
                     if studio.board.shots[index].medium == .video, studio.board.drawsFrames {
                         ToolbarItem(placement: .primaryAction) {
                             Button("Redraw Picture", systemImage: "photo") { studio.redrawPicture(id) }
-                                .labelStyle(.titleAndIcon).disabled(studio.isDrawing || studio.isPlanning)
+                                .labelStyle(.titleAndIcon)
+                                .disabled(studio.isDrawing || studio.isPlanning || !studio.canDraw(studio.sceneImageRequirement(studio.board.shots[index])))
                                 .help("Draws only the picture the clip starts from, so you can check it first.")
                         }
                     }
@@ -1263,6 +1773,15 @@ struct ShotSheet: View {
             .sheet(isPresented: $showingFootage) { ShotFootageSheet(studio: studio, shotID: id) }
         }
         .frame(width: 820, height: 760)
+        .overlay(alignment: .top) {
+            if let appearanceToast {
+                Text(appearanceToast.text).padding(10).background(.regularMaterial, in: Capsule())
+                    .task(id: appearanceToast.id) {
+                        try? await Task.sleep(for: .seconds(2))
+                        self.appearanceToast = nil
+                    }
+            }
+        }
         .sensoryFeedback(.selection, trigger: id)
     }
 
@@ -1273,71 +1792,69 @@ struct ShotSheet: View {
 
     private func move(_ step: Int) {
         guard let index, studio.board.shots.indices.contains(index + step) else { return }
-        id = studio.board.shots[index + step].id; change = ""
+        id = studio.board.shots[index + step].id
     }
 
     private func content(_ shot: VideoStoryboard.Shot) -> some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if shot.medium == .video, !studio.drawing.contains(shot.id), let clip = shot.clip, studio.isCurrent(shot) || shot.frame == nil {
-                        SavedClipPreview(data: clip).id(shot.clipRequestID?.uuidString ?? shot.id).aspectRatio(16 / 9, contentMode: .fit)
-                    } else {
-                        ShotPicture(studio: studio, shot: shot).clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-                    HStack {
-                        SceneMediumMenu(studio: studio, shot: shot)
-                        Text("\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))").monospacedDigit().foregroundStyle(.secondary)
-                        Spacer()
-                        if shot.medium == .image || studio.board.drawsFrames { Button("Edit Picture…") { edit(shot, .image) } }
-                        if shot.medium == .video { Button("Edit Movement…") { edit(shot, .video) } }
-                    }
-                    .sheet(item: $editing) { item in
-                        NavigationStack {
-                            TextEditor(text: $promptDraft).padding(16)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .navigationTitle(item.medium == .video ? "Movement" : "Picture Description")
-                                .toolbar {
-                                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = nil } }
-                                    ToolbarItem(placement: .confirmationAction) {
-                                        Button("Save") {
-                                            studio.setPrompt(promptDraft, for: shot.id, medium: item.medium)
-                                            editing = nil
-                                        }
-                                        .disabled(promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                    }
-                                }
-                        }
-                        .frame(width: 520, height: 380)
-                    }
-                    if shot.medium == .video { Text(studio.board.clipPrompt(shot)).textSelection(.enabled) }
-                    if shot.medium == .image || studio.board.drawsFrames {
-                        Text(shot.picture).foregroundStyle(shot.medium == .video ? .secondary : .primary).textSelection(.enabled)
-                    }
-                    SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: true, usesFlowcyImages: usesFlowcyImages, openStoryboardSettings: openStoryboardSettings)
-                    ForEach(studio.board.problems.filter { $0.hasPrefix(shot.id + ":") }, id: \.self) { problem in
-                        Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                    }
-                    if shot.medium == .image || studio.board.clipPrompt(shot) != shot.action {
-                        Text(shot.action).font(.title3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                    if studio.board.track != VideoLyricMode.none.rawValue, let note = studio.alignmentNote(for: shot) {
-                        Label(note, systemImage: "waveform").font(.callout).foregroundStyle(.secondary)
-                    }
-                    ShotLyrics(studio: studio, shot: shot, compact: false)
-                        .italic().foregroundStyle(.secondary).textSelection(.enabled)
-                    FlowTags(items: tags(for: shot))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if shot.medium == .video, !studio.drawing.contains(shot.id), let clip = shot.clip, studio.isCurrent(shot) || shot.frame == nil {
+                    SavedClipPreview(data: clip).id(shot.clipRequestID?.uuidString ?? shot.id).aspectRatio(16 / 9, contentMode: .fit)
+                } else {
+                    ShotPicture(studio: studio, shot: shot).clipShape(RoundedRectangle(cornerRadius: 14))
                 }
-                .padding(24)
+                HStack {
+                    SceneMediumMenu(studio: studio, shot: shot)
+                    Text("\(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))").monospacedDigit().foregroundStyle(.secondary)
+                    Spacer()
+                    if shot.medium == .image || studio.board.drawsFrames { Button("Edit Picture…") { edit(shot, .image) } }
+                    if shot.medium == .video { Button("Edit Movement…") { edit(shot, .video) } }
+                }
+                .sheet(item: $editing) { item in
+                    NavigationStack {
+                        TextEditor(text: $promptDraft).padding(16)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .navigationTitle(item.medium == .video ? "Movement" : "Picture Description")
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = nil } }
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Save") {
+                                        studio.setPrompt(promptDraft, for: shot.id, medium: item.medium)
+                                        editing = nil
+                                    }
+                                    .disabled(promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                    }
+                    .frame(width: 520, height: 380)
+                }
+                if shot.medium == .video { Text(studio.board.clipPrompt(shot)).textSelection(.enabled) }
+                if shot.medium == .image || studio.board.drawsFrames {
+                    Text(shot.picture).foregroundStyle(shot.medium == .video ? .secondary : .primary).textSelection(.enabled)
+                }
+                SceneMediaFeedback(studio: studio, shot: shot, allowsSplit: true, usesFlowcyImages: usesFlowcyImages, openStoryboardSettings: openStoryboardSettings)
+                ForEach(studio.board.problems.filter { $0.hasPrefix(shot.id + ":") }, id: \.self) { problem in
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                if shot.medium == .image || studio.board.clipPrompt(shot) != shot.action {
+                    Text(shot.action).font(.title3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                if studio.board.track != VideoLyricMode.none.rawValue, let note = studio.alignmentNote(for: shot) {
+                    Label(note, systemImage: "waveform").font(.callout).foregroundStyle(.secondary)
+                }
+                ShotLyrics(studio: studio, shot: shot, compact: false)
+                    .italic().foregroundStyle(.secondary).textSelection(.enabled)
+                ForEach(studio.board.cast.filter { shot.cast.contains($0.name) && $0.appearances?.isEmpty == false }) { person in
+                    let selected = shot.appearances?[person.name] ?? [CharacterAppearance.defaultName]
+                    Button("\(person.name) · \(selected.joined(separator: ", "))…") { selectingPerson = person }
+                        .disabled(studio.isDrawing || studio.isPlanning)
+                }
+                .sheet(item: $selectingPerson) { person in
+                    ShotAppearancePicker(studio: studio, shot: shot, person: person) { appearanceToast = DesignToast("Scene appearances saved") }
+                }
+                FlowTags(items: tags(for: shot))
             }
-            Divider()
-            HStack(spacing: 12) {
-                TextField("Change this shot", text: $change, axis: .vertical).textFieldStyle(.plain).font(.title3).lineLimit(1...4).onSubmit { send(shot) }
-                Button("Send", systemImage: "arrow.up.circle.fill") { send(shot) }
-                    .labelStyle(.iconOnly).buttonStyle(.plain).font(.title).foregroundStyle(.tint)
-                    .disabled(studio.isPlanning || change.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(.horizontal, 24).padding(.vertical, 14)
+            .padding(24)
         }
     }
 
@@ -1349,14 +1866,6 @@ struct ShotSheet: View {
             result += shot.layers.map { ("square.3.layers.3d", "\(Self.name($0.role)) · \(Self.name($0.motion))") }
         }
         return result
-    }
-
-    private func send(_ shot: VideoStoryboard.Shot) {
-        let text = change.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !studio.isPlanning else { return }
-        let number = studio.board.sceneNumber(of: shot.id).map { "Scene \($0) " } ?? ""
-        studio.agent?.send("\(number)“\(shot.title)” (id \(shot.id)): \(text)")
-        dismiss()
     }
 
     static func name(_ value: String) -> String {
@@ -1417,10 +1926,10 @@ struct StoryboardSettingsSheet: View {
     @State private var mode: VideoLyricMode
     @State private var provider: ArtworkConfiguration.Provider?
     @State private var model: ArtworkModel?
+    @State private var localModel: LocalModelRef?
     @State private var defaults = ArtworkConfiguration.load()
     @State private var models: [ArtworkModel] = []
     @State private var loading = false
-    @State private var configuringArtwork = false
     @State private var error: String?
     @State private var refresh = 0
     private let usesArtwork: Bool
@@ -1431,6 +1940,7 @@ struct StoryboardSettingsSheet: View {
         _mode = State(initialValue: mode)
         _provider = State(initialValue: imageModel?.provider)
         _model = State(initialValue: imageModel?.model)
+        _localModel = State(initialValue: imageModel?.localModel)
         self.usesArtwork = usesArtwork
         self.onSave = onSave
     }
@@ -1446,7 +1956,7 @@ struct StoryboardSettingsSheet: View {
                 if usesArtwork {
                     Section("Storyboard Images") {
                         Picker("Image provider", selection: $provider) {
-                            Text("Use Artwork Settings").tag(nil as ArtworkConfiguration.Provider?)
+                            Text("Use Image Settings").tag(nil as ArtworkConfiguration.Provider?)
                             ForEach(ArtworkConfiguration.Provider.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
                         }
                         .onChange(of: provider) { resetModelForProvider() }
@@ -1454,6 +1964,8 @@ struct StoryboardSettingsSheet: View {
                             LabeledContent("Image model", value: defaultModelName)
                         } else if provider == .codex {
                             LabeledContent("Image model", value: "Codex image generation")
+                        } else if provider == .local {
+                            LocalModelPicker(group: .image, selection: $localModel)
                         } else {
                             Picker("Image model", selection: Binding(get: { model?.id ?? "" }, set: { id in
                                 model = models.first { $0.id == id }
@@ -1467,7 +1979,7 @@ struct StoryboardSettingsSheet: View {
                             Button("Refresh Models", systemImage: "arrow.clockwise") { refresh += 1 }
                             if provider == .flowcy { OpenFlowcySettingsButton() }
                         }
-                        Button("Artwork Settings…") { configuringArtwork = true }
+                        OpenSettingsTabButton(title: "Image Settings…", tab: AppSettingsView.imageTab)
                     }
                 }
             }
@@ -1478,10 +1990,10 @@ struct StoryboardSettingsSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(mode, provider.map { StoryboardImageModel(provider: $0, model: model) })
+                        onSave(mode, provider.map { StoryboardImageModel(provider: $0, model: $0 == .local ? nil : model, localModel: $0 == .local ? localModel : nil) })
                         dismiss()
                     }
-                    .disabled(usesArtwork && provider != nil && provider != .codex && model == nil)
+                    .disabled(usesArtwork && provider != nil && provider != .codex && (provider == .local ? localModel == nil : model == nil))
                 }
             }
             .overlay {
@@ -1492,12 +2004,6 @@ struct StoryboardSettingsSheet: View {
             .alert("Image Models", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK") {}
             } message: { Text(error ?? "") }
-            .sheet(isPresented: $configuringArtwork) {
-                ArtworkSettingsSheet {
-                    defaults = .load()
-                    refresh += 1
-                }
-            }
         }
         .frame(width: 520, height: 440)
         .task(id: "\(provider?.rawValue ?? "")-\(refresh)") { await loadModels() }
@@ -1507,7 +2013,8 @@ struct StoryboardSettingsSheet: View {
         switch defaults.provider {
         case .codex: "Codex image generation"
         case .flowcy: FlowcyCapability.image.savedModelID.isEmpty ? "Choose in Flowcy Settings" : FlowcyCapability.image.savedModelID
-        case .gateway, .endpoint: defaults.model?.name ?? "Choose in Artwork Settings"
+        case .gateway, .endpoint: defaults.model?.name ?? "Choose in Image Settings"
+        case .local: defaults.localModel.flatMap { LocalModelLibrary.shared.record($0)?.title } ?? "Choose in Image Settings"
         }
     }
 
@@ -1522,7 +2029,7 @@ struct StoryboardSettingsSheet: View {
     }
 
     private func loadModels() async {
-        guard usesArtwork, let provider, provider != .codex else { loading = false; return }
+        guard usesArtwork, let provider, provider != .codex, provider != .local else { loading = false; return }
         loading = true
         defer { if !Task.isCancelled { loading = false } }
         do {

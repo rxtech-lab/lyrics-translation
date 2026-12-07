@@ -23,6 +23,7 @@ struct StudioView: View {
     @State private var lineRequest: LyricLineRequest?
     /// Line shown in the Split Line sheet.
     @State private var splittingID: UUID?
+    @State private var lineEdit: LineEditRequest?
     /// Line shown in the Edit Translation sheet.
     @State private var editingTranslationID: UUID?
     @State private var resolvingJob: TranslationJob?
@@ -45,7 +46,7 @@ struct StudioView: View {
             let position = musicScrub ?? (loaded ? playback.time : 0)
             VStack(spacing: 8) {
                 HStack(spacing: 12) {
-                    Button { karaokeWindow.open(song: $document.song, title: title) } label: {
+                    Button { karaokeWindow.open(song: $document.song, title: title) { !pipeline.running } } label: {
                         HStack(spacing: 12) {
                             Artwork(url: music.artworkURL, size: 44)
                             VStack(alignment: .leading, spacing: 3) {
@@ -116,6 +117,7 @@ struct StudioView: View {
                     if ids.count > 1 {
                         Button("Merge \(ids.count) Lines", systemImage: "arrow.triangle.merge") { merge(ids) }.disabled(pipeline.running)
                     } else if let id = ids.first {
+                        LineEditActions(lineID: id) { lineEdit = $0 }.disabled(pipeline.running)
                         Button("Edit Translation…", systemImage: "pencil") { editingTranslationID = id }.disabled(pipeline.running)
                         Button("Split Line…", systemImage: "arrow.triangle.branch") { splittingID = id }.disabled(pipeline.running)
                     }
@@ -194,7 +196,7 @@ struct StudioView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu("Playback", systemImage: "play.rectangle") {
-                    Button("Karaoke…", systemImage: "music.mic") { karaokeWindow.open(song: $document.song, title: title) }
+                    Button("Karaoke…", systemImage: "music.mic") { karaokeWindow.open(song: $document.song, title: title) { !pipeline.running } }
                         .disabled(document.song.lines.isEmpty)
                         .keyboardShortcut("k", modifiers: [.command, .shift])
                     Button("Lyric Video…", systemImage: "film") {
@@ -289,7 +291,7 @@ struct StudioView: View {
         } message: { Text(pipeline.error ?? "") }
         .confirmationDialog("Restore this version? Current work will be saved as a version first.", isPresented: Binding(get: { restore != nil }, set: { if !$0 { restore = nil } })) {
             Button("Restore version") {
-                if let restore { document.song.checkpoint("Before restore"); document.song.lines = restore.lines; document.song.direction = restore.direction; pipeline.status = "Version restored" }
+                if let restore { document.song.checkpoint("Before restore"); document.song.lines = restore.lines; document.song.speakerNames = restore.speakerNames; document.song.direction = restore.direction; pipeline.status = "Version restored" }
                 restore = nil
             }
         }
@@ -324,6 +326,11 @@ struct StudioView: View {
                     .navigationTitle(sheet ?? "")
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { sheet = nil } } }
             }.frame(minWidth: 740, idealWidth: 860, maxWidth: .infinity, minHeight: 640, idealHeight: 760, maxHeight: .infinity)
+        }
+        .sheet(item: $lineEdit) { request in
+            LineEditingSheet(song: $document.song, request: request, didInsert: { selection = [$0] },
+                             report: { pipeline.status = $0 })
+                .disabled(pipeline.running)
         }
         .sheet(isPresented: $editingOriginal) {
             OriginalLyricsSheet(song: $document.song) { source in
@@ -368,7 +375,7 @@ struct StudioView: View {
         .sheet(isPresented: $showingJobs) { TranslationJobsSheet(song: $document.song, pipeline: pipeline) }
         .sheet(isPresented: $sharing) { ShareLyricsSheet(song: $document.song, title: title, initialLineIDs: shareLineIDs) }
         .sheet(isPresented: $showingUsage) { UsageSheet(song: $document.song) }
-        .background(DocumentWindowTabs { videoWindow.documentWindow = $0 })
+        .background(DocumentWindowTabs { videoWindow.documentWindow = $0; karaokeWindow.documentWindow = $0 })
         .onChange(of: title) { videoWindow.updateTitle(title); karaokeWindow.updateTitle(title) }
         .task { await resumeStoryboardMedia() }
         .overlay(alignment: .topTrailing) {

@@ -16,20 +16,26 @@ struct VideoArtist: Sendable {
     static let parallel = 4
 
     /// A normalized PNG. `reference` keeps characters and places consistent between pictures.
-    func draw(_ prompt: String, transparent: Bool, reference: Data? = nil) async throws -> Data {
+    /// `operation` tells a local model whether `reference` guides a new picture or is the frame being refined.
+    func draw(_ prompt: String, transparent: Bool, reference: Data? = nil, plate: Bool = true, operation: MediaOperation? = nil) async throws -> Data {
         guard configuration.provider != .flowcy else { throw ArtworkError("Generate Flowcy images from the reviewed storyboard.") }
         let reference = try reference.map { try ArtworkPNG.encode($0, keyGreen: false, requireAlpha: false) }
         let raw: Data
-        if configuration.provider == .codex {
+        if configuration.provider == .local {
+            guard let model = configuration.localModel else { throw ArtworkError("Choose a model on this Mac in Image settings.") }
+            let operation = operation ?? (reference == nil ? .textToImage : .referenceImage)
+            raw = try await LocalGeneration.image(model, operation: operation, prompt: ArtworkAPI.prompt(prompt, transparent: transparent, native: false, plate: plate),
+                                                  width: 1024, height: transparent ? 1024 : 576, reference: reference).png
+        } else if configuration.provider == .codex {
             var file: URL?
             if let reference {
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("LyricArtwork-\(UUID().uuidString).png")
                 try reference.write(to: url); file = url
             }
             defer { if let file { try? FileManager.default.removeItem(at: file) } }
-            raw = try await CodexArtwork.generate(prompt: ArtworkAPI.prompt(prompt, transparent: transparent, native: true), reference: file)
+            raw = try await CodexArtwork.generate(prompt: ArtworkAPI.prompt(prompt, transparent: transparent, native: true, plate: plate), reference: file)
         } else {
-            raw = try await ArtworkAPI(configuration: configuration, key: key).generate(prompt: prompt, transparent: transparent, reference: reference)
+            raw = try await ArtworkAPI(configuration: configuration, key: key).generate(prompt: prompt, transparent: transparent, reference: reference, plate: plate)
         }
         try Task.checkCancellation()
         let keyed = transparent && configuration.provider != .codex && configuration.model?.nativeTransparency != true
@@ -37,16 +43,22 @@ struct VideoArtist: Sendable {
     }
 
     /// A reference frame for the chat, small enough to keep in the document.
-    func picture(_ prompt: String, reference: Data?) async throws -> Data {
-        let png = try await draw(prompt, transparent: false, reference: reference)
+    func picture(_ prompt: String, reference: Data?, operation: MediaOperation? = nil) async throws -> Data {
+        let png = try await draw(prompt, transparent: false, reference: reference, operation: operation)
         return try await Task.detached { try ArtworkPNG.jpeg(png, maxPixels: 1280, quality: 0.8) }.value
     }
 
     /// One provider request yields either a single frame or one sheet of up to four frames.
-    func pictures(_ prompts: [String], reference: Data?, shotsPerImage: Int) async throws -> [Data] {
+    func pictures(_ prompts: [String], reference: Data?, shotsPerImage: Int, operation: MediaOperation? = nil) async throws -> [Data] {
+        // A local model draws each frame on its own; it is not trained on four-panel sheets.
+        if configuration.provider == .local {
+            var results: [Data] = []
+            for prompt in prompts { results.append(try await picture(prompt, reference: reference, operation: operation)) }
+            return results
+        }
         switch shotsPerImage {
         case 1 where prompts.count == 1:
-            return [try await picture(prompts[0], reference: reference)]
+            return [try await picture(prompts[0], reference: reference, operation: operation)]
         case 4 where (1...4).contains(prompts.count):
             let prompt = Self.sheetPrompt(prompts)
             let sheet = try await draw(prompt, transparent: false, reference: reference)
@@ -80,11 +92,22 @@ struct VideoArtist: Sendable {
 
     static var cacheDirectory: URL { URL.cachesDirectory.appendingPathComponent("LyricStudio/VideoArtwork", isDirectory: true) }
 
+    /// The cache name of a layer: the request plus the model's identity, revision, and a local model's engine version and settings.
+    static func layerKey(_ configuration: ArtworkConfiguration, engine: String, opaque: Bool, prompt: String, reference: Data?) -> String {
+        VideoStoryboard.hash([configuration.provider.rawValue, configuration.baseURL, configuration.model?.id ?? "", configuration.localModel?.id ?? "", engine,
+                              opaque ? "opaque-native-resolution" : "cutout", prompt,
+                              reference.map { VideoStoryboard.hash($0) } ?? ""].joined(separator: "\u{1F}"))
+    }
+
     /// Finished layers are cached by their exact request, so a cancelled or failed video continues where it stopped.
     func layer(_ prompt: String, opaque: Bool, figure: Bool = false, reference: Data?) async throws -> Layer {
-        let source = [configuration.provider.rawValue, configuration.baseURL, configuration.model?.id ?? "", opaque ? "opaque-native-resolution" : "cutout", prompt,
-                      reference.map { VideoStoryboard.hash($0) } ?? ""].joined(separator: "\u{1F}")
-        let name = VideoStoryboard.hash(source) + (opaque ? ".jpg" : ".png")
+        // The model's identity and revision are part of the key, so a redraw with another model never reuses this layer.
+        // A local model's engine version and settings are part of it too.
+        var engine = ""
+        if let local = configuration.localModel {
+            engine = await MainActor.run { StableDiffusionBuild.version + "|" + (LocalModelLibrary.shared.record(local)?.mapping?.fingerprint ?? "") }
+        }
+        let name = Self.layerKey(configuration, engine: engine, opaque: opaque, prompt: prompt, reference: reference) + (opaque ? ".jpg" : ".png")
         let file = cache.appendingPathComponent(name)
         let data: Data
         if let cached = try? Data(contentsOf: file) {
@@ -108,7 +131,8 @@ struct VideoArtist: Sendable {
             let attempts: Int
             let render: @Sendable () async throws -> Layer
         }
-        let imageShots = board.imageShots
+        // A singing still plays as its own frame, because its mouths are painted on it.
+        let imageShots = board.imageShots.filter { !board.hasCurrentMouthSync($0) }
         var finished: [String: [Int: Layer]] = [:]
         var jobs: [Job] = []
         if configuration.provider == .flowcy {
@@ -178,8 +202,13 @@ struct VideoArtist: Sendable {
         var assets: [String: Data] = [:], placed: [String: [VideoStoryboard.Placed]] = [:]
         for (number, shot) in board.shots.enumerated() {
             guard shot.medium == .image else { continue }
+            if let still = board.singingStill(shot, index: number) {
+                assets.merge(still.assets) { $1 }
+                placed[shot.id] = [still.placed]
+                continue
+            }
             if configuration.provider == .flowcy, let frame = finished[shot.id]?[0] {
-                let name = "shot-\(number + 1)-frame.jpg"
+                let name = VideoStoryboard.frameFilename(index: number)
                 assets[name] = frame.data
                 placed[shot.id] = [.init(file: name, aspect: frame.aspect, edges: "", isCompleteFrame: true)]
                 continue
@@ -191,7 +220,6 @@ struct VideoArtist: Sendable {
                 return VideoStoryboard.Placed(file: file, aspect: (layer.aspect * 1000).rounded() / 1000, edges: layer.edges)
             }
         }
-        guard assets.values.reduce(0, { $0 + $1.count }) <= 256_000_000 else { throw ArtworkError("The scene pictures exceed 256 MB. Ask for fewer layers.") }
         return (assets, placed)
     }
 }

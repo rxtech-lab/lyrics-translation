@@ -9,17 +9,26 @@ struct AppSettingsView: View {
     static let tabKey = "appSettingsTab"
     static let clientsTab = "clients"
     static let flowcyTab = "flowcy"
+    static let imageTab = "image"
+    static let videoTab = "video"
+    static let modelsTab = "models"
     @AppStorage(AppSettingsView.tabKey) private var selectedTab = "storage"
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         TabView(selection: $selectedTab) {
+            ImageSettingsView()
+                .tabItem { Label("Image", systemImage: "photo") }
+                .tag(Self.imageTab)
+            FootageSettingsView()
+                .tabItem { Label("Video", systemImage: "film") }
+                .tag(Self.videoTab)
+            ModelsSettingsView()
+                .tabItem { Label("Models", systemImage: "square.stack.3d.up") }
+                .tag(Self.modelsTab)
             CacheSettingsView()
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
                 .tag("storage")
-            FootageSettingsView()
-                .tabItem { Label("Video", systemImage: "film") }
-                .tag("video")
             FlowcySettingsView()
                 .tabItem { Label("Flowcy", systemImage: "person.crop.circle") }
                 .tag(Self.flowcyTab)

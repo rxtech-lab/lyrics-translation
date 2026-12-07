@@ -15,6 +15,8 @@ extension VideoStoryboard {
         var prompt: String
         var requestID: UUID?
         var provider: String?
+        /// The model the job ran with, as the menu beside Generate named it, including a local model's revision.
+        var model: String?
         var isFullResolution: Bool?
         /// The picture a clip starts from.
         var sourceTake: UUID?
@@ -67,22 +69,29 @@ extension VideoStoryboard {
 
     /// Adds new footage and shows it in its shot. Whatever the shot showed before stays in the footage.
     mutating func receive(_ data: Data, medium: StoryboardMedium, at index: Int, requestID: UUID? = nil,
-                          provider: String? = nil, isFullResolution: Bool? = nil, sourceTake: UUID? = nil) {
+                          provider: String? = nil, model: String? = nil, isFullResolution: Bool? = nil, sourceTake: UUID? = nil) {
         adoptFootage()
         let shot = shots[index]
         let take = Take(shotID: shot.id, medium: medium, data: data, prompt: medium == .video ? clipPrompt(shot) : shot.picture,
-                        requestID: requestID, provider: provider, isFullResolution: isFullResolution, sourceTake: sourceTake)
+                        requestID: requestID, provider: provider, model: model, isFullResolution: isFullResolution, sourceTake: sourceTake)
         footage = (footage ?? []) + [take]
         if let requestID { settle(requestID, shotID: shot.id) }
         show(take, at: index)
     }
 
     /// Shows a lip-synced copy of the clip a shot shows. It starts from the same picture, so it stays current for the shot.
-    mutating func receiveLipSync(_ data: Data, at index: Int, from source: Take) {
-        receive(data, medium: .video, at: index, provider: "MuseTalk lip sync", sourceTake: source.sourceTake)
+    mutating func receiveLipSync(_ data: Data, at index: Int, from source: Take, model: LipSyncModel = .museTalk15) {
+        receive(data, medium: .video, at: index, provider: model.title + " lip sync", sourceTake: source.sourceTake)
         guard let id = shots[index].clipTakeID, let taken = footage?.firstIndex(where: { $0.id == id }) else { return }
         footage?[taken].lipSyncedFrom = source.id
         footage?[taken].prompt = source.prompt
+    }
+
+    /// Makes the still in a shot sing. The mouths were painted on the picture the shot shows.
+    mutating func receiveMouthSync(_ sync: MouthSync, at index: Int) {
+        guard shots[index].frameTakeID == sync.frameTakeID else { return }
+        shots[index].mouthSync = sync
+        shots[index].lipSyncSingers = sync.singers
     }
 
     /// Puts saved footage back in its shot together with the prompt that made it. A clip also brings back the picture
@@ -116,10 +125,12 @@ extension VideoStoryboard {
             shots[index].clipFrameTakeID = take.sourceTake
         } else {
             shots[index].frame = take.data
+            shots[index].frameProvider = take.provider
             shots[index].frameKey = frameKey(shots[index])
             shots[index].frameRequestID = take.requestID
-            shots[index].frameProvider = take.provider
             shots[index].frameIsFullResolution = take.isFullResolution
+            // Mouths are painted on one picture. Another picture would show them in the wrong place.
+            if shots[index].mouthSync?.frameTakeID != take.id { shots[index].mouthSync = nil }
         }
         shots[index].setTakeID(take.id, take.medium)
     }
@@ -244,7 +255,7 @@ extension VideoStoryboard.Shot {
         if medium == .video {
             clip = nil; clipKey = nil; clipRequestID = nil; clipFrameTakeID = nil
         } else {
-            frame = nil; frameKey = nil; frameRequestID = nil; frameProvider = nil; frameIsFullResolution = nil
+            frame = nil; frameKey = nil; frameRequestID = nil; frameProvider = nil; frameIsFullResolution = nil; mouthSync = nil
         }
         setTakeID(nil, medium)
     }

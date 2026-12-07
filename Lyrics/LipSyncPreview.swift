@@ -3,7 +3,9 @@ import SwiftUI
 
 /// One player item keeps both pictures and the scene soundtrack on the same clock, including when scrubbing.
 enum LipSyncPreviewTimeline {
-    @MainActor static func item(original: URL, synced: URL?, soundtrack: URL?, start: Double, end: Double) async throws -> AVPlayerItem {
+    /// `focus` zooms both pictures to that part of the frame, in its unit square with a top-left origin.
+    @MainActor static func item(original: URL, synced: URL?, soundtrack: URL?, start: Double, end: Double,
+                                focus: CGRect? = nil) async throws -> AVPlayerItem {
         guard start.isFinite, end.isFinite, start >= 0, end > start else {
             throw LipSyncError.video("This scene has invalid timestamps.")
         }
@@ -31,14 +33,23 @@ enum LipSyncPreviewTimeline {
                 let width = panel.height * bounds.width / bounds.height
                 panel.width = min(panel.width, max(2, (width / 2).rounded() * 2))
             }
-            let scale = min(panel.width / bounds.width, panel.height / bounds.height)
-            let x = panel.width * CGFloat(index) + (panel.width - bounds.width * scale) / 2
-            let y = (panel.height - bounds.height * scale) / 2
             var layer = AVVideoCompositionLayerInstruction.Configuration(assetTrack: track)
-            layer.setTransform(orientation
-                .concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
-                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
-                .concatenating(CGAffineTransform(translationX: x, y: y)), at: .zero)
+            if let focus, orientation.isIdentity, let region = region(focus, in: size, aspect: panel.width / panel.height) {
+                // Both pictures zoom to the same area, cropped so neither spills into the other's half.
+                let scale = panel.width / region.width
+                layer.setCropRectangle(region, at: .zero)
+                layer.setTransform(CGAffineTransform(translationX: -region.minX, y: -region.minY)
+                    .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                    .concatenating(CGAffineTransform(translationX: panel.width * CGFloat(index), y: 0)), at: .zero)
+            } else {
+                let scale = min(panel.width / bounds.width, panel.height / bounds.height)
+                let x = panel.width * CGFloat(index) + (panel.width - bounds.width * scale) / 2
+                let y = (panel.height - bounds.height * scale) / 2
+                layer.setTransform(orientation
+                    .concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                    .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                    .concatenating(CGAffineTransform(translationX: x, y: y)), at: .zero)
+            }
             layers.append(AVVideoCompositionLayerInstruction(configuration: layer))
             if index == 0 {
                 let minimum = try await source.load(.minFrameDuration)
@@ -67,6 +78,19 @@ enum LipSyncPreviewTimeline {
             renderSize: CGSize(width: panel.width * CGFloat(clips.count), height: panel.height)))
         return item
     }
+
+    /// The part of a frame around the painted faces, with the panel's shape and room around the faces, in pixels.
+    /// Nil when it would show nearly the whole frame anyway.
+    static func region(_ focus: CGRect, in size: CGSize, aspect: CGFloat) -> CGRect? {
+        guard size.width > 0, size.height > 0, aspect > 0, focus.width > 0, focus.height > 0 else { return nil }
+        let faces = CGRect(x: focus.minX * size.width, y: focus.minY * size.height, width: focus.width * size.width, height: focus.height * size.height)
+        let height = max(faces.height * 2.2, faces.width * 1.6 / aspect, 64)
+        let width = height * aspect
+        guard width < size.width * 0.8, height < size.height * 0.8 else { return nil }
+        let x = min(max(0, faces.midX - width / 2), size.width - width)
+        let y = min(max(0, faces.midY - height / 2), size.height - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
 }
 
 struct LipSyncPreview: View {
@@ -75,6 +99,7 @@ struct LipSyncPreview: View {
     let soundtrack: URL?
     let start: Double
     let end: Double
+    var focus: CGRect? = nil
 
     @State private var player: AVPlayer?
     @State private var renderSize: CGSize?
@@ -127,7 +152,7 @@ struct LipSyncPreview: View {
                 try original.write(to: before)
                 if let synced, let after { try synced.write(to: after) }
             }.value
-            let item = try await LipSyncPreviewTimeline.item(original: before, synced: after, soundtrack: soundtrack, start: start, end: end)
+            let item = try await LipSyncPreviewTimeline.item(original: before, synced: after, soundtrack: soundtrack, start: start, end: end, focus: focus)
             try Task.checkCancellation()
             self.folder = folder
             renderSize = item.videoComposition?.renderSize
@@ -136,5 +161,21 @@ struct LipSyncPreview: View {
             try? FileManager.default.removeItem(at: folder)
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+}
+
+/// The first frame of a clip, in the pixel layout lip sync finds faces in, for choosing who sings.
+enum LipSyncClipFrame {
+    static func first(of clip: Data) async throws -> Data {
+        let file = FileManager.default.temporaryDirectory.appending(path: "LipSyncFrame-\(UUID().uuidString).mp4")
+        try clip.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+        // Faces are found in the decoded frames, before the track's rotation.
+        generator.appliesPreferredTrackTransform = false
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let (image, _) = try await generator.image(at: .zero)
+        return try LipSyncStillEngine.jpeg(image)
     }
 }

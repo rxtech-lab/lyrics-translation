@@ -74,12 +74,16 @@ struct LineDetailView: View {
     // MARK: Lyrics
 
     var lyricCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let readingTrack = KaraokeTrack.allCases.first { track in
+            track.supportsReadings(for: line.text(track), translationTarget: translationTarget,
+                                   trackText: lines.lazy.map { $0.text(track) }.joined(separator: "\n"))
+        }
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     SectionLabel(title: "Original", systemImage: "text.quote")
                     Spacer()
-                    KaraokeReadingPicker(style: $readingStyle)
+                    if readingTrack == .original { KaraokeReadingPicker(style: $readingStyle) }
                     linePlayButton(.original)
                 }
                 lyricText(.original, size: 30, weight: .semibold)
@@ -87,7 +91,12 @@ struct LineDetailView: View {
             .padding(24)
             Divider().padding(.horizontal, 24)
             VStack(alignment: .leading, spacing: 10) {
-                HStack { SectionLabel(title: "Translation", systemImage: "character.bubble"); Spacer(); linePlayButton(.translation) }
+                HStack {
+                    SectionLabel(title: "Translation", systemImage: "character.bubble")
+                    Spacer()
+                    if readingTrack == .translation { KaraokeReadingPicker(style: $readingStyle) }
+                    linePlayButton(.translation)
+                }
                 if line.translated.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles").foregroundStyle(.tint)

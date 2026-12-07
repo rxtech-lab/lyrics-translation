@@ -4,6 +4,11 @@ import QuickLookThumbnailing
 final class ThumbnailProvider: QLThumbnailProvider {
     override func provideThumbnail(for request: QLFileThumbnailRequest, _ handler: @escaping (QLThumbnailReply?, Error?) -> Void) {
         do {
+            if request.fileURL.pathExtension.lowercased() == CharacterDesignFile.fileExtension {
+                let file = try CharacterDesignFile.read(request.fileURL)
+                handler(characterThumbnail(file, request: request), nil)
+                return
+            }
             let song = try PreviewSong.read(request.fileURL)
             let title = request.fileURL.deletingPathExtension().lastPathComponent
             // Preserve the cover's aspect ratio, including in small Finder icons.
@@ -14,6 +19,32 @@ final class ThumbnailProvider: QLThumbnailProvider {
                 return true
             }), nil)
         } catch { handler(nil, error) }
+    }
+
+    private func characterThumbnail(_ file: CharacterDesignFile, request: QLFileThumbnailRequest) -> QLThumbnailReply {
+        let limit = request.maximumSize
+        let pixels = max(1, Int(ceil(max(limit.width, limit.height) * request.scale)))
+        for character in file.characters {
+            for case let data? in [character.turnaround, character.details] {
+                guard let image = CharacterDesignFile.image(data, maxPixels: pixels) else { continue }
+                let scale = min(limit.width / CGFloat(image.width), limit.height / CGFloat(image.height))
+                let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+                return QLThumbnailReply(contextSize: size, drawing: { context in
+                    context.draw(image, in: CGRect(origin: .zero, size: size))
+                    return true
+                })
+            }
+        }
+        let edge = min(limit.width, limit.height)
+        let name = file.characters.first?.name ?? request.fileURL.deletingPathExtension().lastPathComponent
+        return QLThumbnailReply(contextSize: CGSize(width: edge, height: edge), currentContextDrawing: {
+            let rect = NSRect(x: 0, y: 0, width: edge, height: edge)
+            NSColor(calibratedWhite: 0.18, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: edge * 0.08, yRadius: edge * 0.08).fill()
+            LyricCover.text(name, in: rect.insetBy(dx: edge * 0.1, dy: edge * 0.12),
+                            size: edge * 0.16, color: .white, weight: .bold)
+            return true
+        })
     }
 }
 
@@ -54,7 +85,7 @@ enum LyricCover {
              in: NSRect(x: 36, y: 30, width: 440, height: 32), size: 20, color: ink.withAlphaComponent(0.65), weight: .medium)
     }
 
-    private static func text(_ value: String, in rect: NSRect, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) {
+    fileprivate static func text(_ value: String, in rect: NSRect, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byWordWrapping
         (value as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: [

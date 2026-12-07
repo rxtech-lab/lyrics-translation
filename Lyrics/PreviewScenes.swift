@@ -106,16 +106,19 @@ struct PreviewScenePlan {
 
 extension Song {
     /// Commit one refinement against the playing video's plan, even when the library has newer versions.
-    @MainActor mutating func recordRefinement(_ video: inout LyricVideoScript, of previous: LyricVideoScript, note: String) throws {
+    @MainActor mutating func recordRefinement(_ video: inout LyricVideoScript, of previous: LyricVideoScript, note: String, designEdits: [VideoStoryboard.CharacterDesignEdit] = []) throws {
         video.follow(previous, note: note)
         if let index = storyboards.firstIndex(where: { $0.id == previous.storyboardID }),
            let base = storyboards[index].snapshot(previous.storyboardVersionID) {
             var board = storyboards[index]
             board.startVersion(note)
             if base.versionID != storyboards[index].versionID { board.replacePlan(with: base) }
+            for edit in designEdits { try board.applyCharacterDesign(edit) }
             try PreviewScenePlan(video.files?["storyboard.ts"])?.apply(to: &board, assets: video.assets ?? [:])
             storyboards[index] = board
             video.storyboardVersionID = board.versionID
+        } else if !designEdits.isEmpty {
+            throw ArtworkError("The storyboard version for these design changes is no longer available.")
         }
         if let index = videoHistory.firstIndex(where: { $0.id == previous.id }) {
             videoHistory[index].refinementChat?.clearDraft()
@@ -128,7 +131,11 @@ extension Song {
 /// Converts the staged media in the director's working copy. The original video remains playable.
 @MainActor struct PreviewSceneMedia {
     let video: LyricVideoScript
-    let board: VideoStoryboard?
+    var board: VideoStoryboard?
+    /// The clip model captured when the refinement started. Nil when no compatible model was chosen.
+    var videoChoice: VideoChoice?
+    var onMediaBlocked: ((String) -> Void)?
+    var onLocalClipProgress: ((LocalClipProgress?) -> Void)?
 
     func convert(id: String, to medium: StoryboardMedium, movement: String, in workspace: VideoWorkspace) async throws {
         let source = workspace.files()["storyboard.ts"]
@@ -180,10 +187,48 @@ extension Song {
         try workspace.write(["storyboard.ts": plan.replacing(index, with: staged)])
     }
 
-    private func generateClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, onPercent: (Int) -> Void,
-                              progress: (String) -> Void) async throws -> (String, Data) {
+    private func generateClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, onPercent: @escaping (Int) -> Void,
+                              progress: @escaping @MainActor (String) -> Void) async throws -> (String, Data) {
+        guard let videoChoice else {
+            let message = "No clip model is chosen in the editor's Clips menu."
+            onMediaBlocked?(message)
+            throw ArtworkError(message + " The scene is unchanged. Tell the user to choose a compatible model and send the request again.")
+        }
+        let choice = MediaChoice.video(videoChoice)
+        do {
+            let result: (String, Data)
+            switch videoChoice {
+            case .flowcy(let id): result = try await flowcyClip(shot, in: board, modelID: id, onPercent: onPercent, progress: progress)
+            case .local(let model): result = try await localClip(shot, in: board, model: model, progress: progress)
+            }
+            MediaChoices.shared.recordSuccess(choice, .video)
+            return result
+        } catch {
+            if !(error is CancellationError) { MediaChoices.shared.recordFailure(choice, .video) }
+            throw error
+        }
+    }
+
+    private func localClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, model: LocalModelRef,
+                           progress: @escaping @MainActor (String) -> Void) async throws -> (String, Data) {
+        let mapping = LocalModelLibrary.shared.record(model)?.mapping
+        let fps = mapping?.settings.fps ?? 16
+        let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
+        let startFrame = mapping?.inputs.contains(.startFrame) == true ? shot.frame : nil
+        defer { onLocalClipProgress?(nil) }
+        let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480,
+                                                   frames: frames, fps: fps, startFrame: startFrame,
+                                                   showPreview: onLocalClipProgress != nil) { update in
+            progress(update.label)
+            onLocalClipProgress?(update)
+        }
+        return ("clip-\(UUID().uuidString).mp4", clip.mp4)
+    }
+
+    private func flowcyClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, modelID: String, onPercent: (Int) -> Void,
+                            progress: (String) -> Void) async throws -> (String, Data) {
         let account = try await FlowcyClient.shared.accountID()
-        let model = try await FlowcyClient.shared.selectedModel(.video)
+        let model = try await FlowcyClient.shared.videoGenerationModel(id: modelID)
         let next = try FlowcyMediaRequest.video(board: board, shot: shot, model: model.id, provider: model.provider, account: account, startsFromFrame: shot.frame != nil)
         let journal = FlowcyMediaJournal(boardID: video.id, root: VideoArtist.cacheDirectory.appending(path: "FlowcyRenderArtwork/PreviewClips"))
         let request: FlowcyMediaRequest

@@ -1,3 +1,4 @@
+import RxAgentSDK
 import SwiftUI
 
 /// A player edit starts from the playing version. Its director and media jobs work on a private
@@ -81,12 +82,15 @@ import SwiftUI
         return family
     }
 
-    /// Lip sync changes one asset. Preserve the playing video's lettering, layers and every other scene.
+    /// Lip sync changes one scene's footage. Preserve the playing video's lettering, layers and every other scene.
     func videoWithSyncedClip(for board: VideoStoryboard) throws -> LyricVideoScript? {
         guard case .lipSync = action, var files = video.files,
               let plan = PreviewScenePlan(files["storyboard.ts"]),
-              let index = plan.shots.firstIndex(where: { $0["id"]?.stringValue == sceneID }),
-              let previous = plan.shots[index]["clip"]?.stringValue,
+              let index = plan.shots.firstIndex(where: { $0["id"]?.stringValue == sceneID }) else { return nil }
+        if let position = board.shots.firstIndex(where: { $0.id == sceneID }), board.shots[position].medium == .image {
+            return try videoWithSingingStill(board.shots[position], in: board, plan: plan, at: index, files: files)
+        }
+        guard let previous = plan.shots[index]["clip"]?.stringValue,
               let shot = board.shots.first(where: { $0.id == sceneID }), let clip = shot.clip else { return nil }
         var assets = video.assets ?? [:]
         if plan.shots.filter({ $0["clip"]?.stringValue == previous }).count > 1 {
@@ -101,6 +105,35 @@ import SwiftUI
         var next = LyricVideoScript(track: video.track, files: files, assets: assets, style: video.style, agent: video.agent,
                                     storyboardID: board.id, storyboardVersionID: board.versionID)
         next.note = "Lip-synced “\(shot.title)”"
+        return next
+    }
+
+    /// A singing still plays as its complete frame with the painted mouths swapped over it. Its kit learns to swap them.
+    private func videoWithSingingStill(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, plan: PreviewScenePlan, at index: Int,
+                                       files: [String: String]) throws -> LyricVideoScript? {
+        var files = files
+        var staged = plan.shots[index]
+        var assets = video.assets ?? [:]
+        let prefix = "lip-sync-\(UUID().uuidString)"
+        if let sync = shot.mouthSync, board.hasCurrentMouthSync(shot), let frame = shot.frame {
+            let names = sync.mouths.indices.map { "\(prefix)-mouth-\($0 + 1).jpg" }
+            for (name, data) in zip(names, sync.mouths) { assets[name] = data }
+            assets["\(prefix)-frame.jpg"] = frame
+            staged["layers"] = .array([.object(["src": .string("\(prefix)-frame.jpg"), "role": .string("background"), "motion": .string("still"),
+                                                "x": .number(0.5), "y": .number(0.5), "height": .number(1), "aspect": .number(16.0 / 9.0), "edges": .string("")])])
+            staged["mouths"] = .object(["files": .array(names.map(JSONValue.string)), "fps": .number(sync.fps),
+                                        "start": .number(sync.start), "track": .string(sync.track)])
+            files["kit.tsx"] = VideoKit.source
+        } else if staged["mouths"] != nil {
+            // The still stopped singing. Its frame stays; only the mouths go.
+            staged["mouths"] = nil
+        } else {
+            return nil
+        }
+        files["storyboard.ts"] = try plan.replacing(index, with: staged)
+        var next = LyricVideoScript(track: video.track, files: files, assets: assets, style: video.style, agent: video.agent,
+                                    storyboardID: board.id, storyboardVersionID: board.versionID)
+        next.note = shot.mouthSync == nil ? "Removed lip sync from “\(shot.title)”" : "Lip-synced “\(shot.title)”"
         return next
     }
 
