@@ -87,7 +87,7 @@ extension VideoStoryboard {
         footage?[taken].prompt = source.prompt
     }
 
-    /// Makes the still in a shot sing. The mouths were painted on the picture the shot shows.
+    /// Attaches a singing frame sequence to the picture it was generated from.
     mutating func receiveMouthSync(_ sync: MouthSync, at index: Int) {
         guard shots[index].frameTakeID == sync.frameTakeID else { return }
         shots[index].mouthSync = sync

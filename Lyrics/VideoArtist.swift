@@ -131,7 +131,7 @@ struct VideoArtist: Sendable {
             let attempts: Int
             let render: @Sendable () async throws -> Layer
         }
-        // A singing still plays as its own frame, because its mouths are painted on it.
+        // A singing still supplies its own complete frames.
         let imageShots = board.imageShots.filter { !board.hasCurrentMouthSync($0) }
         var finished: [String: [Int: Layer]] = [:]
         var jobs: [Job] = []

@@ -8,7 +8,7 @@ extension AgentSetting {
         return (.default, fallback)
     }
 
-    func client(imageGeneration: Bool = false) throws -> any AgentClient {
+    func client(imageGeneration: Bool = false, toolTimeoutSeconds: Int? = nil) throws -> any AgentClient {
         switch provider {
         case "Flowcy":
             throw PipelineError.invalid("Flowcy supports text-only translation steps. Choose a storyboard agent for tool-based planning.")
@@ -18,7 +18,11 @@ extension AgentSetting {
             if let client = try installedACPClient() { return client.makeClient() }
             return ACPClient(binaryFile: URL(fileURLWithPath: executable), args: legacyArguments)
         default:
-            return CodexClient(configOverrides: imageGeneration ? ["features.image_generation=true"] : [])
+            var overrides = imageGeneration ? ["features.image_generation=true"] : []
+            if let toolTimeoutSeconds {
+                overrides.append("mcp_servers.\(LocalToolServer.serverName).tool_timeout_sec=\(toolTimeoutSeconds)")
+            }
+            return CodexClient(configOverrides: overrides)
         }
     }
 

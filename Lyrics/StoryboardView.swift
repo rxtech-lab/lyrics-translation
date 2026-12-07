@@ -25,6 +25,8 @@ struct StoryboardView: View {
     @State private var retryScope: RetryScope?
     @State private var showingDesigns = false
     @State private var chatCharacter: VideoStoryboard.Character?
+    @State private var directorDraft = ""
+    @State private var clearedHistoryNotice: UUID?
     /// A scene change waiting for the user's notes to the director, shown in a popover on `anchor`.
     @State private var pending: PendingSceneChange?
     @State private var dropTarget: String?
@@ -55,11 +57,16 @@ struct StoryboardView: View {
             Divider()
             Group {
                 if let agent = studio.agent {
-                    AgentChatView(agent: agent, row: { item in
+                    AgentChatView(agent: agent, draft: $directorDraft, row: { item in
                         CharacterDesignChatRow(item: item, cast: studio.board.cast) { chatCharacter = $0 }
                     }) {
                         CharacterDesignChatMenu(cast: studio.board.cast) { chatCharacter = $0 }.labelStyle(.iconOnly)
                         DirectorModelMenu(setting: $director).disabled(studio.isPlanning)
+                        ClearChatHistoryButton(
+                            title: studio.board.needsDesignReview ? "Clear Character Design Chat History?" : "Clear Storyboard Chat History?",
+                            message: "This clears the shared director conversation for the storyboard and its character design review.",
+                            canClear: studio.canClearChatHistory, notice: $clearedHistoryNotice
+                        ) { studio.clearChatHistory(director) }
                     }
                     .agentToolbar(.hidden)
                     .onChange(of: director.model) { _, model in agent.model = model.isEmpty ? nil : model }
@@ -77,6 +84,7 @@ struct StoryboardView: View {
                 }
             }
             .frame(width: 370)
+            .overlay(alignment: .top) { ChatHistoryClearedNotice(id: $clearedHistoryNotice) }
             .onChange(of: [director.clientSelectionID, director.executable, director.arguments]) { studio.open(director) }
         }
         .overlay(alignment: .bottomLeading) { status.padding(20) }
@@ -304,7 +312,7 @@ struct StoryboardView: View {
                     let synced = (shot.medium == .video && studio.board.currentTake(of: shot)?.lipSyncedFrom != nil) || studio.board.hasCurrentMouthSync(shot)
                     Button(synced ? "Lip-Synced" : "Lip Sync", systemImage: synced ? "mouth.fill" : "mouth") { lipSyncing = shot.id }
                         .fixedSize()
-                        .help(shot.medium == .video ? "Make the mouth in this clip follow the singer, on this Mac." : "Make this picture sing: paint mouths that follow the singer, on this Mac.")
+                        .help(shot.medium == .video ? "Make the mouth in this clip follow the singer, on this Mac." : "Generate full-image frames that follow the singer.")
                 }
             }
             Text(shot.medium == .video ? studio.board.clipPrompt(shot) : shot.picture)
@@ -1426,15 +1434,23 @@ struct LocalClipProgressOverlay: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                Text(progress.label)
-                    .font(.caption.weight(.semibold)).monospacedDigit().multilineTextAlignment(.center)
+                VStack(spacing: 4) {
+                    if let fraction = progress.phaseFraction {
+                        ProgressView(value: fraction).progressViewStyle(.linear)
+                    } else {
+                        ProgressView()
+                    }
+                    Text(progress.label)
+                        .font(.caption.weight(.semibold)).monospacedDigit().multilineTextAlignment(.center)
+                }
+                    .controlSize(.small).tint(.white)
                     .foregroundStyle(.white).padding(.horizontal, 8).padding(.vertical, 4)
                     .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 6))
                     .padding(4)
             }
             .clipped()
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Local video preview")
+            .accessibilityLabel("Local video generation")
             .accessibilityValue(progress.label)
             .allowsHitTesting(false)
     }

@@ -452,6 +452,16 @@ final class StoryboardRenderTests: XCTestCase {
         XCTAssertEqual(restored.scenes[0].medium, .video)
         XCTAssertEqual(restored.shots[1], PreviewScenePlan(source)?.shots[1])
         XCTAssertEqual(script.files?["storyboard.ts"], source)
+
+        // An explicit motion prompt must reach generation even when the shot already uses video.
+        let staged = workspace.files()["storyboard.ts"]
+        do {
+            try await workspace.convertScene("scene", to: .video, movement: "The singer turns to the camera.")
+            XCTFail("Regeneration should require a clip model.")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("No clip model is chosen"))
+        }
+        XCTAssertEqual(workspace.files()["storyboard.ts"], staged)
     }
 
     private func ffmpeg(_ arguments: [String]) throws {

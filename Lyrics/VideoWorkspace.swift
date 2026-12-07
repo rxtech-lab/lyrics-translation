@@ -56,6 +56,7 @@ import RxAgentSDK
     var previewLyrics: PreviewLyrics?
     private var lyricRefreshFailure: String?
     private var conversion: Task<Void, Error>?
+    var isConvertingScene: Bool { conversion != nil }
     var expectedMedia: [String: StoryboardMedium] = [:]
     private var convertedMedia: [String: StoryboardMedium] = [:]
     private var conversionFailures: [String: String] = [:]
@@ -420,7 +421,7 @@ import RxAgentSDK
         }
         if sceneMedia != nil {
             all.append(.dynamic(name: "set_scene_medium",
-                description: "Switch a staged shot to Image or Video. Generates real video footage with Flowcy or uses a still for an image. Pass the exact shot ID from storyboard.ts.",
+                description: "Switch a staged shot to Image or Video using the selected clip model. To regenerate an existing video shot, pass medium video and the requested movement. Pass the exact shot ID from storyboard.ts.",
                 inputSchema: ["type": "object", "properties": [
                     "id": ["type": "string"], "medium": ["type": "string", "enum": ["image", "video"]],
                     "movement": ["type": "string", "description": "Requested on-screen motion when generating a clip."]

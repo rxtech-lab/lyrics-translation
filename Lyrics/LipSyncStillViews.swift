@@ -1,19 +1,17 @@
 import AVFoundation
 import SwiftUI
 
-/// Plays a singing still the way the video does: the scene's audio with the painted mouths swapped in time.
+/// Plays the scene audio while swapping complete images at the recorded frame times.
 struct MouthSyncPreview: View {
     let sync: VideoStoryboard.MouthSync
     let soundtrack: URL?
     let start: Double
     let end: Double
 
-    @State private var images: [NSImage] = []
+    @State private var images: [NSImage?] = []
     @State private var player: AVPlayer?
     @State private var playing = false
     @State private var time: Double
-    /// Wall clock and scene time when playback without a recording started.
-    @State private var clock: (date: Date, time: Double)?
 
     init(sync: VideoStoryboard.MouthSync, soundtrack: URL?, start: Double, end: Double) {
         self.sync = sync
@@ -23,16 +21,17 @@ struct MouthSyncPreview: View {
         _time = State(initialValue: start)
     }
 
-    private static let names = ["Closed", "Half open", "Open"]
-
     var body: some View {
         VStack(spacing: 10) {
             Color.black
                 .overlay {
-                    if images.indices.contains(sync.mouth(at: time)) {
-                        Image(nsImage: images[sync.mouth(at: time)]).resizable().aspectRatio(contentMode: .fit)
-                    } else {
+                    let index = sync.mouth(at: time)
+                    if images.indices.contains(index), let frame = images[index] {
+                        Image(nsImage: frame).resizable().aspectRatio(contentMode: .fit)
+                    } else if images.isEmpty {
                         ProgressView().controlSize(.small).colorScheme(.dark)
+                    } else {
+                        Text("Frame unavailable").foregroundStyle(.white)
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
@@ -42,89 +41,102 @@ struct MouthSyncPreview: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             HStack(spacing: 12) {
-                Button(playing ? "Pause" : "Play", systemImage: playing ? "pause.fill" : "play.fill") { playing ? pause() : play() }
-                    .keyboardShortcut(.space, modifiers: [])
-                ProgressView(value: min(1, max(0, (time - start) / max(0.1, end - start))))
-                // Several singing faces make one picture per mix of mouths; the three shapes are named for one face.
-                ForEach(images.count == Self.names.count ? Array(images.indices) : [], id: \.self) { index in
-                    VStack(spacing: 2) {
-                        Image(nsImage: images[index]).resizable().aspectRatio(contentMode: .fit).frame(height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                            .overlay {
-                                if sync.mouth(at: time) == index {
-                                    RoundedRectangle(cornerRadius: 4).strokeBorder(Color.accentColor, lineWidth: 2)
-                                }
-                            }
-                        Text(Self.names[min(index, Self.names.count - 1)]).font(.caption2).foregroundStyle(.secondary)
-                    }
+                Button(playing ? "Pause" : "Play", systemImage: playing ? "pause.fill" : "play.fill") {
+                    if playing { pause() } else { play() }
                 }
+                .keyboardShortcut(.space, modifiers: [])
+                Button("Previous Frame", systemImage: "backward.frame") { step(-1) }
+                    .labelStyle(.iconOnly).help("Previous frame")
+                Slider(value: Binding(get: { time }, set: seek), in: start...max(start, end)) { Text("Scene position") }
+                    .labelsHidden()
+                Button("Next Frame", systemImage: "forward.frame") { step(1) }
+                    .labelStyle(.iconOnly).help("Next frame")
             }
             .padding(.horizontal, 10).padding(.bottom, 8)
+            .disabled(images.isEmpty)
         }
-        .task(id: sync.track) {
-            let mouths = sync.mouths
-            images = await Task.detached { mouths.compactMap(NSImage.init(data:)) }.value
+        .task(id: sync.mouths) {
+            let frames = sync.mouths
+            let decoded = await Task.detached { frames.map(NSImage.init(data:)) }.value
+            if !Task.isCancelled { images = decoded }
         }
         .task(id: playing) {
             guard playing else { return }
+            let initial = time
+            let began = Date()
+            if let player {
+                let positioned = await player.seek(to: CMTime(seconds: initial, preferredTimescale: 600),
+                                                    toleranceBefore: .zero, toleranceAfter: .zero)
+                guard !Task.isCancelled else { return }
+                guard positioned, playing else {
+                    pause()
+                    return
+                }
+                player.play()
+            }
             while !Task.isCancelled {
-                let now = player.map { $0.currentTime().seconds } ?? clock.map { $0.time + Date().timeIntervalSince($0.date) } ?? time
-                if now >= end { pause(); time = start; break }
+                let now = player?.currentTime().seconds ?? initial + Date().timeIntervalSince(began)
+                if now >= end {
+                    pause()
+                    time = start
+                    break
+                }
                 if now.isFinite { time = max(start, now) }
                 try? await Task.sleep(for: .milliseconds(30))
             }
         }
-        .onDisappear { pause(); player = nil }
+        .onChange(of: soundtrack) { _, _ in
+            pause()
+            player = nil
+        }
+        .onDisappear {
+            pause()
+            player = nil
+        }
     }
 
     private func play() {
         if time >= end - 0.05 { time = start }
-        if let soundtrack {
-            let player = self.player ?? AVPlayer(url: soundtrack)
-            self.player = player
-            player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            player.play()
-        } else {
-            clock = (Date(), time)
-        }
+        if let soundtrack, player == nil { player = AVPlayer(url: soundtrack) }
         playing = true
     }
 
     private func pause() {
         player?.pause()
-        clock = nil
         playing = false
+    }
+
+    private func seek(_ time: Double) {
+        pause()
+        self.time = max(start, min(time, end.nextDown))
+    }
+
+    private func step(_ offset: Int) {
+        guard sync.fps.isFinite, sync.fps > 0 else { return }
+        let frame = ((time - sync.start) * sync.fps).rounded(.down)
+        seek(sync.start + (frame + Double(offset) + 0.5) / sync.fps)
     }
 }
 
-/// The singing still beside nothing else: it is the same picture, so the result is shown playing.
+/// Reviews the full-image frames in sync with the scene audio before applying them.
 struct StillLipSyncReview: View {
     let sync: VideoStoryboard.MouthSync
     let soundtrack: URL?
     let start: Double
     let end: Double
     let discard: () -> Void
-    var redraw: (() -> Void)? = nil
+    let redraw: () -> Void
     let apply: () -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
-            MouthSyncPreview(sync: sync, soundtrack: soundtrack, start: start, end: end)
-            Text(sync.singers.isEmpty
-                 ? "The mouth follows the vocals."
-                 : "The mouth follows \(sync.singers.map(LipSyncSingers.label).formatted(.list(type: .and))) and rests otherwise.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
+        MouthSyncPreview(sync: sync, soundtrack: soundtrack, start: start, end: end)
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Review Singing Picture")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Discard", action: discard) }
-            if let redraw {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Redraw Mouths", systemImage: "arrow.clockwise", action: redraw)
-                        .help("Asks the image model for three new mouths.")
-                }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Regenerate Frames", systemImage: "arrow.clockwise", action: redraw)
             }
             ToolbarItem(placement: .confirmationAction) { Button("Use Singing Picture", action: apply) }
         }

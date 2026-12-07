@@ -3,7 +3,6 @@ import AVFoundation
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
-import Vision
 
 /// One still to make sing: its picture and the part of the song that plays over it.
 struct LipSyncStillJob: Sendable {
@@ -16,8 +15,6 @@ struct LipSyncStillJob: Sendable {
         var sung: [ClosedRange<Double>]?
         /// Who sings, as the picture describes them, so the model changes the right mouth.
         var description: String?
-        /// Mouths fitted earlier for this picture and face. Choosing other singers only changes when they show.
-        var mouths: [Data]?
     }
 
     var image: Data
@@ -27,26 +24,24 @@ struct LipSyncStillJob: Sendable {
     var end: Double
     /// The singing faces. Each mouth follows only its own singers' lines.
     var singers: [Singer]
-    /// The image model that draws the mouths. It must accept a reference picture.
+    /// The image model that redraws the frames. It must accept a reference picture.
     var artwork: ArtworkConfiguration
+    /// Earlier frames for this source picture and model, keyed by their edit prompts.
+    var cachedFrames: [String: Data] = [:]
 }
 
 struct LipSyncStillResult: Sendable {
-    /// JPEG copies of the picture. With one face, from closed to wide open; with several, one per mix of their mouths,
-    /// the first with every mouth closed.
-    var mouths: [Data]
+    /// Complete JPEG frames, with the resting pose first.
+    var frames: [Data]
     var fps: Double
     var start: Double
-    /// One base-36 digit per frame: the copy in `mouths` that shows.
+    /// One base-36 digit per playback frame: the index in the frame array that shows.
     var track: String
-    /// Each singer's three fitted mouths, closed to open, to reuse when only the lines change. Nil for a face that never sings.
-    var fitted: [[Data]?]
+    var drawings: [String: Data]
 }
 
-/// Makes a still sing without turning it into a clip. The image model redraws the picture three times with a closed,
-/// a half-open and an open mouth. Each drawing is aligned to the original by its face landmarks and only the mouth is
-/// blended back in, so nothing else moves. The vocals' loudness chooses which mouth shows, 15 times a second.
-/// Several faces can sing: each gets its own three mouths and follows only its singers' lines.
+/// Redraws the complete still for each mouth pose the scene needs. Vocal levels and the linked singers' lyric timing
+/// select a drawing 15 times a second.
 enum LipSyncStillEngine {
     /// Mouth changes per second. Hand-drawn animation changes mouths about this often.
     static let fps = 15.0
@@ -71,14 +66,26 @@ enum LipSyncStillEngine {
     }
 
     static func run(_ job: LipSyncStillJob, progress: @escaping @Sendable (Double, String) -> Void) async throws -> LipSyncStillResult {
-        guard job.end > job.start, job.start.isFinite, job.end.isFinite else { throw LipSyncError.video("This scene has invalid timestamps.") }
+        let artist = VideoArtist(job.artwork)
+        return try await run(job, draw: { prompt, reference in
+            try await artist.draw(prompt, transparent: false, reference: reference, plate: false)
+        }, progress: progress)
+    }
+
+    static func run(_ job: LipSyncStillJob, draw: @escaping @Sendable (String, Data) async throws -> Data,
+                    progress: @escaping @Sendable (Double, String) -> Void) async throws -> LipSyncStillResult {
+        let frameCount = ((job.end - job.start) * fps).rounded(.up)
+        guard job.start.isFinite, job.end.isFinite, frameCount > 0, frameCount < Double(Int.max) else {
+            throw LipSyncError.video("This scene has invalid timestamps.")
+        }
         guard !job.singers.isEmpty else { throw LipSyncError.video("Choose a face to sing.") }
         guard job.singers.count <= maxSingers else { throw LipSyncError.video("Up to \(maxSingers) faces can sing in one picture.") }
         progress(0.02, "Listening to the vocals…")
         let samples = try LipSyncEngine.audio(job.audio, start: job.start, duration: job.end - job.start)
-        let frames = max(1, Int(((job.end - job.start) * fps).rounded(.up)))
+        let frames = Int(frameCount)
         let shapes = job.singers.map { shapes(samples, frames: frames, sung: $0.sung, start: job.start) }
-        guard shapes.contains(where: { $0 != nil }) else {
+        let active = job.singers.indices.filter { shapes[$0] != nil }
+        guard !active.isEmpty else {
             throw LipSyncError.audio("No one you chose sings during this scene. Choose other singers, or check the word timing in Karaoke.")
         }
         try Task.checkCancellation()
@@ -92,90 +99,75 @@ enum LipSyncStillEngine {
             chosen.append(pick.face)
             faces = pick.faces
         }
-        // A face whose singers are silent in this scene keeps the picture's own mouth.
-        let singing = job.singers.indices.filter { shapes[$0] != nil }
-        let missing = singing.filter { job.singers[$0].mouths?.count != Shape.allCases.count }
-        if !missing.isEmpty, !canDraw(job.artwork) {
-            throw ArtworkError("Choose an image model that accepts a reference picture (Codex, Vercel AI Gateway or OpenAI-compatible) in Artwork Settings.")
-        }
-
-        let artist = VideoArtist(job.artwork)
-        let total = missing.count * Shape.allCases.count
-        final class Count: @unchecked Sendable { var value = 0; let lock = NSLock() }
-        let count = Count()
-        if total > 0 { progress(0.08, "Drawing \(total) mouths…") }
-        let drawn = try await withThrowingTaskGroup(of: (Int, Shape, Data).self) { group in
-            for index in missing {
-                let who = singerDescription(job.singers[index].description, face: chosen[index], of: faces, width: size.width)
-                for shape in Shape.allCases {
-                    group.addTask {
-                        let data = try await artist.draw(prompt(shape, singer: who), transparent: false, reference: job.image, plate: false)
-                        let done = count.lock.withLock { count.value += 1; return count.value }
-                        progress(0.08 + 0.8 * Double(done) / Double(total), "Drew \(done) of \(total) mouths…")
-                        return (index, shape, data)
+        let descriptions = active.map { singerDescription(job.singers[$0].description, face: chosen[$0], of: faces, width: size.width) }
+        let plan = framePlan(active.compactMap { shapes[$0] }, frames: frames)
+        let prompts = plan.poses.map { prompt(Array(zip(descriptions, $0))) }
+        var drawings = job.cachedFrames.filter { prompts.contains($0.key) }
+        let missing = prompts.filter { drawings[$0] == nil }
+        if !missing.isEmpty {
+            guard canDraw(job.artwork) else {
+                throw ArtworkError("Choose an image model that accepts a reference picture in Image Settings.")
+            }
+            let total = missing.count
+            let drawFrame: @Sendable (String) async throws -> (String, Data) = { prompt in
+                try Task.checkCancellation()
+                let data = try await draw(prompt, job.image)
+                try Task.checkCancellation()
+                return (prompt, try completeFrame(data))
+            }
+            progress(0.08, "Generating \(total) full-image frames…")
+            try await withThrowingTaskGroup(of: (String, Data).self) { group in
+                let initial = missing.prefix(VideoArtist.parallel)
+                var pending = missing.dropFirst(initial.count).makeIterator()
+                for instruction in initial {
+                    group.addTask { try await drawFrame(instruction) }
+                }
+                var done = 0
+                for try await (instruction, data) in group {
+                    drawings[instruction] = data
+                    done += 1
+                    progress(0.08 + 0.87 * Double(done) / Double(total), "Generated \(done) of \(total) frames…")
+                    try Task.checkCancellation()
+                    if let instruction = pending.next() {
+                        group.addTask { try await drawFrame(instruction) }
                     }
                 }
             }
-            var result: [Int: [Shape: Data]] = [:]
-            for try await (index, shape, data) in group { result[index, default: [:]][shape] = data }
-            return result
-        }
-        progress(0.9, "Fitting the mouths to the picture…")
-        var fitted = [[Data]?](repeating: nil, count: job.singers.count)
-        for index in singing {
-            if let pictures = drawn[index] {
-                fitted[index] = try Shape.allCases.map { try compose(pictures[$0]!, onto: image, face: chosen[index]) }
-            } else {
-                fitted[index] = job.singers[index].mouths
-            }
         }
         try Task.checkCancellation()
-
-        progress(0.95, "Mixing the mouths…")
-        let parts = try singing.map { index in
-            (face: chosen[index], mouths: try fitted[index]!.map(picture), shapes: shapes[index]!)
+        let images = try prompts.map { instruction in
+            guard let image = drawings[instruction] else { throw ArtworkError("The image model did not finish all the lip-sync frames.") }
+            return image
         }
-        let mixed = try mix(parts, onto: image, frames: frames)
-        progress(1, "Finishing…")
-        return LipSyncStillResult(mouths: mixed.mouths, fps: fps, start: job.start, track: mixed.track, fitted: fitted)
+        progress(1, "Preparing playback…")
+        return LipSyncStillResult(frames: images, fps: fps, start: job.start, track: plan.track, drawings: drawings)
     }
 
-    /// The pictures that show and the base-36 digit of the one in each frame. One face keeps its closed, half-open and open
-    /// pictures as they are; several faces get one picture per mix of their mouths that the scene uses, all closed first.
-    static func mix(_ parts: [(face: LipSyncFace, mouths: [CGImage], shapes: [Int])], onto original: CGImage, frames: Int) throws -> (mouths: [Data], track: String) {
-        if parts.count == 1, let only = parts.first {
-            return (try only.mouths.map(jpeg), only.shapes.prefix(frames).map { String($0, radix: 36) }.joined())
-        }
-        var mixes: [[Int]] = [Array(repeating: 0, count: parts.count)], track = ""
+    /// Index zero is always the resting pose for silence and scene boundaries.
+    static func framePlan(_ shapes: [[Int]], frames: Int) -> (poses: [[Shape]], track: String) {
+        let rest = Array(repeating: Shape.closed, count: shapes.count)
+        var poses = [rest]
+        var indices = [rest: 0]
+        var track = ""
+        track.reserveCapacity(frames)
         for frame in 0 ..< frames {
-            let mix = parts.map { frame < $0.shapes.count ? $0.shapes[frame] : 0 }
-            let index = mixes.firstIndex(of: mix) ?? { mixes.append(mix); return mixes.count - 1 }()
+            let pose = shapes.map { Shape.allCases[$0[frame]] }
+            let index = indices[pose] ?? poses.count
+            if index == poses.count {
+                poses.append(pose)
+                indices[pose] = index
+            }
             track += String(index, radix: 36)
         }
-        guard mixes.count <= 36 else { throw LipSyncError.video("Too many faces sing at once in this scene.") }
-        return (try mixes.map { try jpeg(paint($0, parts: parts, onto: original)) }, track)
+        return (poses, track)
     }
 
-    /// The picture with each face's chosen mouth blended in through its own mask.
-    static func paint(_ mix: [Int], parts: [(face: LipSyncFace, mouths: [CGImage], shapes: [Int])], onto original: CGImage) throws -> CGImage {
-        let size = CGSize(width: original.width, height: original.height)
-        guard let context = CGContext(data: nil, width: original.width, height: original.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: LipSyncEngine.colors, bitmapInfo: LipSyncEngine.bgra) else {
-            throw LipSyncError.video("The mouths could not be mixed.")
+    /// Keeps the generated frame's pixels and applies the same centered widescreen crop as the scene player.
+    private static func completeFrame(_ data: Data) throws -> Data {
+        guard let frame = ArtworkPNG.widescreenCrop(try picture(data)) else {
+            throw ArtworkError("The image model returned a frame too small to use.")
         }
-        context.draw(original, in: CGRect(origin: .zero, size: size))
-        context.interpolationQuality = .high
-        for (part, shape) in zip(parts, mix) {
-            let face = part.face, mouth = part.mouths[min(shape, part.mouths.count - 1)]
-            guard let crop = mouth.cropping(to: face.box), let mask = LipSyncEngine.mask(for: face) else { continue }
-            let rect = CGRect(x: face.box.minX, y: size.height - face.box.maxY, width: face.box.width, height: face.box.height)
-            context.saveGState()
-            context.clip(to: rect, mask: mask)
-            context.draw(crop, in: rect)
-            context.restoreGState()
-        }
-        guard let image = context.makeImage() else { throw LipSyncError.video("The mouths could not be mixed.") }
-        return image
+        return try jpeg(frame)
     }
 
     /// The singing face and every face in the picture, left to right. A chosen box no detected face matches was marked by
@@ -210,14 +202,16 @@ enum LipSyncStillEngine {
         faces.max { $0.box.width * $0.box.height < $1.box.width * $1.box.height }!
     }
 
-    static func prompt(_ shape: Shape, singer: String) -> String {
-        """
-        Edit the attached picture. Return the same picture with only one change: the mouth of \(singer).
-        New mouth: \(shape.instruction).
-        Keep everything else exactly as it is: the framing and camera, the picture's size and aspect ratio, the pose and head angle, \
-        the eyes, brows, nose and face shape, the hair, clothes, background, lighting, colours and art style. \
-        Do not crop, zoom, move, restyle or redraw anything else, and do not change any other person.
-        No text, letters, captions, logos or watermarks.
+    static func prompt(_ poses: [(singer: String, shape: Shape)]) -> String {
+        let changes = poses.map { "- \($0.singer): \($0.shape.instruction)." }.joined(separator: "\n")
+        return """
+        Edit the attached picture into one complete animation frame. Show the entire reference composition, including all characters and the background.
+        Change the mouth and natural jaw expression of the following characters only:
+        \(changes)
+
+        Match the reference as closely as possible. Lock the camera, crop, character positions, head angles, eyes, hair, clothes, \
+        background, lighting, colours and art style across frames. Keep other people unchanged. \
+        Use the same widescreen framing, with no zoom, inset, panel layout, lettering, borders or watermark.
         """
     }
 
@@ -294,133 +288,6 @@ enum LipSyncStillEngine {
             }
         }
         return shapes
-    }
-
-    // MARK: Fitting a drawn mouth
-
-    /// The drawn picture moved onto the original by its face landmarks, with only the mouth area blended in.
-    /// Models redraw at their own size and framing, so the whole drawing is never used.
-    static func compose(_ drawn: Data, onto original: CGImage, face: LipSyncFace) throws -> Data {
-        let generated = try picture(drawn)
-        let size = CGSize(width: original.width, height: original.height)
-        let fit = try alignment(of: generated, to: original, face: face)
-        guard let aligned = render(generated, transform: fit, size: size),
-              let crop = aligned.cropping(to: face.box), let mask = LipSyncEngine.mask(for: face),
-              let context = CGContext(data: nil, width: original.width, height: original.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: LipSyncEngine.colors, bitmapInfo: LipSyncEngine.bgra) else {
-            throw LipSyncError.video("The drawn mouth could not be fitted to the picture.")
-        }
-        let matched = matchingColour(crop, to: original.cropping(to: face.box)) ?? crop
-        context.draw(original, in: CGRect(origin: .zero, size: size))
-        let rect = CGRect(x: face.box.minX, y: size.height - face.box.maxY, width: face.box.width, height: face.box.height)
-        context.interpolationQuality = .high
-        context.clip(to: rect, mask: mask)
-        context.draw(matched, in: rect)
-        guard let image = context.makeImage() else { throw LipSyncError.video("The drawn mouth could not be fitted to the picture.") }
-        return try jpeg(image)
-    }
-
-    /// Maps the drawn picture's pixels onto the original's, top-left coordinates: by the singer's face when the model kept it
-    /// recognisable, otherwise by filling the frame as the model was asked to keep it.
-    static func alignment(of generated: CGImage, to original: CGImage, face: LipSyncFace) throws -> CGAffineTransform {
-        let source = CGSize(width: generated.width, height: generated.height), target = CGSize(width: original.width, height: original.height)
-        let fill = max(target.width / source.width, target.height / source.height)
-        let filled = CGAffineTransform(a: fill, b: 0, c: 0, d: fill,
-                                       tx: (target.width - source.width * fill) / 2, ty: (target.height - source.height * fill) / 2)
-        let wanted = CGPoint(x: face.box.midX, y: face.box.midY)
-        // Only the singer's own landmarks: a marked face Vision cannot see must not be matched to someone beside it.
-        let reach = max(face.box.width, face.box.height) * 0.6
-        guard let mine = try landmarks(in: original).min(by: { distance($0.centre, wanted) < distance($1.centre, wanted) }),
-              distance(mine.centre, wanted) < reach else { return filled }
-        // Where the face would be if the model kept the framing, so the right face is matched among several.
-        let expected = mine.centre.applying(filled.inverted())
-        guard let theirs = try landmarks(in: generated).min(by: { distance($0.centre, expected) < distance($1.centre, expected) }),
-              distance(theirs.centre, expected) < reach / fill,
-              theirs.points.count == mine.points.count, let fit = similarity(from: theirs.points, to: mine.points) else { return filled }
-        let scale = sqrt(fit.a * fit.a + fit.b * fit.b)
-        // A wildly different scale means the model drew someone else or another framing.
-        guard (fill * 0.6 ... fill * 1.6).contains(scale) else { return filled }
-        return fit
-    }
-
-    /// The least-squares rotation, uniform scale and shift that takes one set of points onto another.
-    static func similarity(from source: [CGPoint], to target: [CGPoint]) -> CGAffineTransform? {
-        guard source.count == target.count, source.count >= 3 else { return nil }
-        let n = CGFloat(source.count)
-        let ps = CGPoint(x: source.map(\.x).reduce(0, +) / n, y: source.map(\.y).reduce(0, +) / n)
-        let pt = CGPoint(x: target.map(\.x).reduce(0, +) / n, y: target.map(\.y).reduce(0, +) / n)
-        var a: CGFloat = 0, b: CGFloat = 0, norm: CGFloat = 0
-        for (p, q) in zip(source, target) {
-            let x = p.x - ps.x, y = p.y - ps.y, u = q.x - pt.x, v = q.y - pt.y
-            a += x * u + y * v
-            b += x * v - y * u
-            norm += x * x + y * y
-        }
-        guard norm > 0 else { return nil }
-        let cos = a / norm, sin = b / norm
-        return CGAffineTransform(a: cos, b: sin, c: -sin, d: cos, tx: pt.x - (cos * ps.x - sin * ps.y), ty: pt.y - (sin * ps.x + cos * ps.y))
-    }
-
-    private struct Landmarks { var centre: CGPoint; var points: [CGPoint] }
-
-    /// Every face's 76 landmarks in top-left pixel coordinates.
-    private static func landmarks(in image: CGImage) throws -> [Landmarks] {
-        let request = VNDetectFaceLandmarksRequest()
-        request.inputFaceObservations = try LipSyncEngine.candidates(in: try pixelBuffer(image))
-        try VNImageRequestHandler(cgImage: image, orientation: .up).perform([request])
-        let size = CGSize(width: image.width, height: image.height)
-        return (request.results ?? []).compactMap { observation in
-            guard let points = observation.landmarks?.allPoints?.pointsInImage(imageSize: size), points.count >= 10 else { return nil }
-            let flipped = points.map { CGPoint(x: $0.x, y: size.height - $0.y) }
-            let centre = CGPoint(x: flipped.map(\.x).reduce(0, +) / CGFloat(flipped.count), y: flipped.map(\.y).reduce(0, +) / CGFloat(flipped.count))
-            return Landmarks(centre: centre, points: flipped)
-        }
-    }
-
-    private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
-
-    /// The drawn picture placed in the original's frame by a top-left transform.
-    private static func render(_ image: CGImage, transform: CGAffineTransform, size: CGSize) -> CGImage? {
-        guard let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: LipSyncEngine.colors, bitmapInfo: LipSyncEngine.bgra) else { return nil }
-        context.interpolationQuality = .high
-        context.translateBy(x: 0, y: size.height)
-        context.scaleBy(x: 1, y: -1)
-        context.concatenate(transform)
-        context.translateBy(x: 0, y: CGFloat(image.height))
-        context.scaleBy(x: 1, y: -1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return context.makeImage()
-    }
-
-    /// Nudges the drawn face's average colour towards the original's, so the blended edge does not show.
-    private static func matchingColour(_ drawn: CGImage, to original: CGImage?) -> CGImage? {
-        guard let original, let a = rgba(drawn), let b = rgba(original), a.bytes.count == b.bytes.count else { return nil }
-        var sums = [Double](repeating: 0, count: 6)
-        for pixel in stride(from: 0, to: a.bytes.count, by: 4) {
-            for channel in 0 ..< 3 { sums[channel] += Double(a.bytes[pixel + channel]); sums[channel + 3] += Double(b.bytes[pixel + channel]) }
-        }
-        let gains = (0 ..< 3).map { min(1.15, max(0.87, sums[$0 + 3] / max(1, sums[$0]))) }
-        var bytes = a.bytes
-        for pixel in stride(from: 0, to: bytes.count, by: 4) {
-            for channel in 0 ..< 3 { bytes[pixel + channel] = UInt8(min(255, Double(bytes[pixel + channel]) * gains[channel])) }
-        }
-        let data = Data(bytes)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(width: a.width, height: a.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: a.width * 4, space: LipSyncEngine.colors,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil,
-                       shouldInterpolate: true, intent: .defaultIntent)
-    }
-
-    private static func rgba(_ image: CGImage) -> (bytes: [UInt8], width: Int, height: Int)? {
-        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
-        let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
-                                          space: LipSyncEngine.colors, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            return true
-        }
-        return drawn ? (bytes, image.width, image.height) : nil
     }
 
     // MARK: Pictures

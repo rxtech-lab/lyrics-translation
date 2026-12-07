@@ -22,7 +22,7 @@ enum VideoKit {
       aspect: number; edges: string}; // edges: sides where the artwork itself is cropped, e.g. "b" or "lb"
     export type Shot = {id: string; start: number; end: number; title: string; camera: string; transition: string; energy: number;
       effects: readonly string[]; lyrics: string; layers: readonly Layer[]; clip?: string;
-      /** A singing still: copies of its frame with its mouths painted, and one base-36 digit per frame from `start` saying which shows. */
+      /** A singing still: complete images and one base-36 digit per frame from `start` saying which shows. */
       mouths?: {files: readonly string[]; fps: number; start: number; track: string}};
     /** p: progress through the shot (0–1). pulse: 0–1, jumps on each sung word and decays. */
     export type Cue = {t: number; p: number; shot: Shot; pulse: number};
@@ -428,7 +428,7 @@ enum VideoKit {
 
     // ---- Shots and cuts ----
 
-    /** The painted mouth of a singing still at song time t; the closed mouth outside its track. */
+    /** The singing still's image at song time t, or its resting image outside the track. */
     const mouthAt = (shot: Shot, t: number) => {
       const m = shot.mouths;
       if (!m || !m.files.length) return null;

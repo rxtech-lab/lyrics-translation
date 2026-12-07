@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -106,21 +107,12 @@ final class LipSyncStillTests: XCTestCase {
         XCTAssertEqual(LipSyncStillEngine.track(chosen, closed: 0, half: 0.5, open: 1).dropFirst(16).prefix(12), "222222222222")
     }
 
-    func testSimilarityRecoversAMoveScaleAndTurn() throws {
-        let points = [CGPoint(x: 10, y: 20), CGPoint(x: 80, y: 25), CGPoint(x: 45, y: 90), CGPoint(x: 30, y: 60)]
-        let move = CGAffineTransform(rotationAngle: 0.1).scaledBy(x: 1.3, y: 1.3).concatenating(CGAffineTransform(translationX: 40, y: -12))
-        let fit = try XCTUnwrap(LipSyncStillEngine.similarity(from: points, to: points.map { $0.applying(move) }))
-        for point in points {
-            XCTAssertEqual(point.applying(fit).x, point.applying(move).x, accuracy: 0.001)
-            XCTAssertEqual(point.applying(fit).y, point.applying(move).y, accuracy: 0.001)
-        }
-    }
-
-    func testPromptChangesOnlyTheSingersMouth() {
-        let prompt = LipSyncStillEngine.prompt(.open, singer: "Angelica, the person on the left of the picture (face 1 of 2 from the left)")
-        XCTAssertTrue(prompt.contains("only one change: the mouth of Angelica, the person on the left"))
-        XCTAssertTrue(prompt.contains("open wide"))
-        XCTAssertTrue(prompt.contains("Do not crop, zoom, move"))
+    func testFramePromptKeepsTheSceneAndSpecifiesEachSinger() {
+        let prompt = LipSyncStillEngine.prompt([("Angelica on the left", .open), ("Eliza on the right", .closed)])
+        XCTAssertTrue(prompt.contains("entire reference composition, including all characters and the background"))
+        XCTAssertTrue(prompt.contains("Angelica on the left: mouth open wide"))
+        XCTAssertTrue(prompt.contains("Eliza on the right: lips gently closed"))
+        XCTAssertTrue(prompt.contains("Lock the camera"))
     }
 
     func testVoicedFramesFollowTheSungWords() {
@@ -191,51 +183,58 @@ final class LipSyncStillTests: XCTestCase {
         XCTAssertTrue(decoded.hasCurrentMouthSync(decoded.shots[0]))
     }
 
-    // MARK: Fitting drawn mouths
+    // MARK: Generated frames
 
-    /// Models redraw at their own size and framing. A drawing reframed to 3:2, scaled and shifted, with a green mouth,
-    /// must land with its mouth on the original's mouth, and leave the rest of the picture alone.
-    func testDrawnMouthIsFittedOntoTheOriginal() throws {
-        let file = URL(fileURLWithPath: "/tmp/lipsync-demo/frame.png")
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: file.path), "Demo frame not available")
-        let original = try LipSyncStillEngine.picture(try Data(contentsOf: file))
-        let size = CGSize(width: original.width, height: original.height)
-        let face = try XCTUnwrap(LipSyncStillEngine.faces(in: try Data(contentsOf: file)).boxes.first)
-        let mouth = CGPoint(x: face.midX, y: face.minY + face.height * 0.74)
+    func testStillSyncUsesTheCompleteGeneratedImagesAndReusesThemWhenRetimed() async throws {
+        let audio = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: audio) }
+        try writeTone(to: audio)
+        let original = try plate((0.5, 0.5, 0.5))
+        let open = try plate((0, 1, 0), width: 320, height: 240)
+        let resting = try plate((1, 0, 0), width: 320, height: 240)
+        var job = LipSyncStillJob(image: original, audio: audio, start: 0, end: 2,
+                                singers: [.init(face: CGRect(x: 70, y: 40, width: 80, height: 90), sung: [0.1...0.8], description: "Angelica")],
+                                artwork: ArtworkConfiguration())
+        let result = try await LipSyncStillEngine.run(job, draw: { instruction, reference in
+            XCTAssertEqual(reference, original)
+            return instruction.contains("open wide") ? open : resting
+        }, progress: { _, _ in })
+        XCTAssertEqual(result.frames.count, 2, "Only the resting and open poses occur.")
+        XCTAssertEqual(result.track.count, 30)
+        let sync = VideoStoryboard.MouthSync(frameTakeID: UUID(), mouths: result.frames, fps: result.fps, start: result.start,
+                                            track: result.track, singers: ["Angelica"])
+        XCTAssertEqual(sync.mouth(at: 0.4), 1)
+        XCTAssertEqual(sync.mouth(at: 1.4), 0)
+        let openFrame = try LipSyncStillEngine.picture(result.frames[1])
+        let restingFrame = try LipSyncStillEngine.picture(result.frames[0])
+        XCTAssertEqual(openFrame.width, 320)
+        XCTAssertEqual(openFrame.height, 180)
+        XCTAssertGreaterThan(try rgb(openFrame, CGPoint(x: 300, y: 20)).1, 220,
+                             "The image model's pixels outside the singer's face appear in the final frame.")
+        XCTAssertGreaterThan(try rgb(restingFrame, CGPoint(x: 300, y: 20)).0, 220)
 
-        // The "model output": the original with a green mouth, scaled 1.12 and shifted on a wider canvas.
-        let canvas = CGSize(width: 1536, height: 1024), scale = canvas.height / size.height * 1.12
-        let context = try XCTUnwrap(CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        context.setFillColor(gray: 0.3, alpha: 1)
-        context.fill(CGRect(origin: .zero, size: canvas))
-        let placed = CGRect(x: 380, y: canvas.height - size.height * scale + 40, width: size.width * scale, height: size.height * scale)
-        context.draw(original, in: placed)
-        context.setFillColor(CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1))
-        let radius = face.width * 0.09 * scale
-        let centre = CGPoint(x: placed.minX + mouth.x * scale, y: placed.maxY - mouth.y * scale)
-        context.fillEllipse(in: CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2))
-        let drawn = NSMutableData()
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(drawn, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        job.cachedFrames = result.drawings
+        job.singers[0].sung = [1.1...1.8]
+        let retimed = try await LipSyncStillEngine.run(job, draw: { _, _ in
+            throw ArtworkError("A frame was unexpectedly requested again.")
+        }, progress: { _, _ in })
+        XCTAssertEqual(retimed.frames, result.frames)
+        XCTAssertNotEqual(retimed.track, result.track)
+    }
 
-        let faces = try LipSyncEngine.faces(in: try XCTUnwrap(pixelBuffer(original)))
-        let composed = try LipSyncStillEngine.compose(drawn as Data, onto: original, face: try XCTUnwrap(faces.first))
-        try? composed.write(to: URL(fileURLWithPath: "/tmp/lipsync-demo/fitted-mouth.jpg"))
-        let result = try LipSyncStillEngine.picture(composed)
-        XCTAssertEqual(result.width, original.width)
-        XCTAssertEqual(result.height, original.height)
-        let at = try rgb(result, mouth), before = try rgb(original, mouth)
-        XCTAssertGreaterThan(at.1, 170, "The green mouth lands on the original mouth: \(at)")
-        XCTAssertLessThan(at.0, 110)
-        // Above the nose and far from the face the picture is untouched.
-        for point in [CGPoint(x: face.midX, y: face.minY + 4), CGPoint(x: 20, y: 20), CGPoint(x: size.width - 20, y: size.height - 20)] {
-            let a = try rgb(result, point), b = try rgb(original, point)
-            XCTAssertEqual(Double(a.0), Double(b.0), accuracy: 12, "\(point)")
-            XCTAssertEqual(Double(a.1), Double(b.1), accuracy: 12, "\(point)")
+    private func writeTone(to url: URL) throws {
+        let rate = Double(LipSyncAudioFeatures.sampleRate)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let count = AVAudioFrameCount(rate * 2)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count))
+        buffer.frameLength = count
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<Int(count) {
+            let timeInSecond = Double(index % Int(rate)) / rate
+            samples[index] = (0.2..<0.6).contains(timeInSecond) ? 0.5 * sin(Float(index) * 0.2) : 0
         }
-        XCTAssertNotEqual(at.1, before.1)
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
     }
 
     // MARK: Several singing faces
@@ -257,42 +256,12 @@ final class LipSyncStillTests: XCTestCase {
         XCTAssertEqual((0 ..< 4).map { sync.mouth(at: Double($0)) }, [0, 9, 10, 11])
     }
 
-    /// Two faces with their own mouths: each frame shows the mix of both, every mouth closed first, and each face's
-    /// mouth comes only from its own drawing.
-    func testTwoFacesMixTheirMouths() throws {
-        let size = CGSize(width: 400, height: 200)
-        func flat(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) throws -> CGImage {
-            let context = try XCTUnwrap(CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-            context.setFillColor(CGColor(srgbRed: red, green: green, blue: blue, alpha: 1))
-            context.fill(CGRect(origin: .zero, size: size))
-            return try XCTUnwrap(context.makeImage())
-        }
-        let original = try flat(0.5, 0.5, 0.5)
-        let left = try XCTUnwrap(LipSyncStillEngine.marked(CGRect(x: 40, y: 40, width: 100, height: 120), in: size))
-        let right = try XCTUnwrap(LipSyncStillEngine.marked(CGRect(x: 260, y: 40, width: 100, height: 120), in: size))
-        // Closed, half and open: grey, dark and bright for the left face; grey, red and blue for the right.
-        let parts = [(face: left, mouths: [original, try flat(0.1, 0.1, 0.1), try flat(0.95, 0.95, 0.95)], shapes: [0, 2, 2, 0, 1]),
-                     (face: right, mouths: [original, try flat(0.9, 0.1, 0.1), try flat(0.1, 0.1, 0.9)], shapes: [0, 0, 1, 2, 1])]
-        let mixed = try LipSyncStillEngine.mix(parts, onto: original, frames: 5)
-        XCTAssertEqual(mixed.track, "01234")
-        XCTAssertEqual(mixed.mouths.count, 5)
-        func mouths(_ index: Int) throws -> (left: (Int, Int, Int), right: (Int, Int, Int)) {
-            let image = try LipSyncStillEngine.picture(mixed.mouths[index])
-            return (try rgb(image, CGPoint(x: left.box.midX, y: left.box.minY + left.box.height * 0.75)),
-                    try rgb(image, CGPoint(x: right.box.midX, y: right.box.minY + right.box.height * 0.75)))
-        }
-        let closed = try mouths(0), leftOpen = try mouths(1), both = try mouths(2)
-        XCTAssertEqual(Double(closed.left.0), 128, accuracy: 8)
-        XCTAssertEqual(Double(closed.right.0), 128, accuracy: 8)
-        XCTAssertGreaterThan(leftOpen.left.0, 200, "The left face opens: \(leftOpen)")
-        XCTAssertEqual(Double(leftOpen.right.0), 128, accuracy: 8, "The right face rests while the left sings")
-        XCTAssertGreaterThan(both.left.0, 200)
-        XCTAssertGreaterThan(both.right.0, both.right.2 + 100, "The right face shows its own half-open mouth: \(both)")
-        // One face keeps its three shapes in order.
-        let one = try LipSyncStillEngine.mix([parts[0]], onto: original, frames: 5)
-        XCTAssertEqual(one.track, "02201")
-        XCTAssertEqual(one.mouths.count, 3)
+    func testTwoSingersShareOnlyTheFullFramePosesTheyNeed() {
+        let plan = LipSyncStillEngine.framePlan([[0, 2, 2, 0, 1, 2], [0, 0, 1, 2, 1, 0]], frames: 6)
+        XCTAssertEqual(plan.track, "012341")
+        XCTAssertEqual(plan.poses, [
+            [.closed, .closed], [.open, .closed], [.open, .half], [.closed, .open], [.half, .half]
+        ])
     }
 
     func testSingingFacesBelongToTheirPicture() throws {
@@ -332,33 +301,6 @@ final class LipSyncStillTests: XCTestCase {
         XCTAssertThrowsError(try LipSyncStillEngine.choose(nil, among: [], size: size))
         XCTAssertNoThrow(try LipSyncStillEngine.choose(mark, among: [], size: size))
         XCTAssertThrowsError(try LipSyncStillEngine.choose(CGRect(x: 10, y: 10, width: 8, height: 8), among: [], size: size))
-    }
-
-    /// A marked face takes the drawn mouth in the lower half of its box and nothing above or around it.
-    func testMarkedFaceBlendsOnlyItsLowerHalf() throws {
-        let size = CGSize(width: 640, height: 360)
-        func flat(_ colour: CGColor) throws -> CGImage {
-            let context = try XCTUnwrap(CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-            context.setFillColor(colour)
-            context.fill(CGRect(origin: .zero, size: size))
-            return try XCTUnwrap(context.makeImage())
-        }
-        let original = try flat(CGColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1))
-        let drawn = NSMutableData()
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(drawn, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, try flat(CGColor(srgbRed: 0.2, green: 0.9, blue: 0.2, alpha: 1)), nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
-
-        let box = CGRect(x: 200, y: 80, width: 120, height: 160)
-        let face = try XCTUnwrap(LipSyncStillEngine.marked(box, in: size))
-        let result = try LipSyncStillEngine.picture(try LipSyncStillEngine.compose(drawn as Data, onto: original, face: face))
-        let mouth = try rgb(result, CGPoint(x: box.midX, y: box.minY + box.height * 0.75))
-        XCTAssertGreaterThan(mouth.1, mouth.0 + 60, "The mouth area takes the drawing: \(mouth)")
-        for point in [CGPoint(x: box.midX, y: box.minY + box.height * 0.3), CGPoint(x: box.minX - 30, y: box.maxY - 10), CGPoint(x: 20, y: 20)] {
-            let colour = try rgb(result, point)
-            XCTAssertEqual(Double(colour.1), Double(colour.0), accuracy: 6, "Untouched at \(point): \(colour)")
-        }
     }
 
     private func pixelBuffer(_ image: CGImage) -> CVPixelBuffer? {
@@ -435,11 +377,11 @@ final class LipSyncStillTests: XCTestCase {
         XCTAssertEqual(observed, ["red", "green", "blue", "red", "red"])
     }
 
-    private func plate(_ color: (CGFloat, CGFloat, CGFloat)) throws -> Data {
-        let context = try XCTUnwrap(CGContext(data: nil, width: 320, height: 180, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+    private func plate(_ color: (CGFloat, CGFloat, CGFloat), width: Int = 320, height: Int = 180) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                               bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         context.setFillColor(CGColor(srgbRed: color.0, green: color.1, blue: color.2, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 320, height: 180))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let data = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)

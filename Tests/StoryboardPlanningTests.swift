@@ -509,10 +509,51 @@ final class StoryboardPlanningTests: XCTestCase {
 
     @MainActor private func openSidebar(_ studio: StoryboardStudio) async throws -> URL {
         studio.open(AgentSetting(id: "director"))
+        return try await sidebarURL(studio)
+    }
+
+    @MainActor private func sidebarURL(_ studio: StoryboardStudio) async throws -> URL {
         for _ in 0..<100 where studio.agent == nil && studio.connectionFailure == nil {
             try await Task.sleep(for: .milliseconds(50))
         }
         return try XCTUnwrap(studio.agent?.toolServer, studio.connectionFailure ?? "Missing sidebar tool server").httpURL
+    }
+
+    @MainActor func testClearDirectorHistoryDuringDesignReviewAndShotPlanning() async throws {
+        for designing in [true, false] {
+            var board = VideoStoryboard(track: "Original", look: .init(style: .anime))
+            board.cast = [.init(name: "Ari", look: "Red wool coat")]
+            board.sceneDesigns = [.init(name: "Station", look: "Wet tiles")]
+            if !designing { board.shots = [.init(id: "intro", start: 0, end: 8, title: "Intro")] }
+            let studio = StoryboardStudio(board: board, song: .constant(Song()), title: "Rain", lines: [], duration: 8)
+            defer {
+                studio.close()
+                ConversationStore.delete(board.id)
+            }
+            let saved = AgentThread()
+            saved.appendUserMessage("Old direction")
+            saved.record(client: AgentClientID("codex"), nativeID: "previous-session")
+            ConversationStore.save(saved, for: board.id)
+
+            let oldTools = try await openSidebar(studio)
+            XCTAssertEqual(studio.agent?.thread.messages.first?.plainText, "Old direction")
+            XCTAssertEqual(studio.board.needsDesignReview, designing)
+            XCTAssertTrue(studio.clearChatHistory(AgentSetting(id: "director")))
+            XCTAssertNil(ConversationStore.load(board.id))
+
+            let newTools = try await sidebarURL(studio)
+            let thread = try XCTUnwrap(studio.agent?.thread)
+            XCTAssertNotEqual(thread.id, saved.id)
+            XCTAssertNotEqual(newTools, oldTools)
+            XCTAssertTrue(thread.messages.isEmpty)
+            XCTAssertTrue(thread.nativeSessionIDs.isEmpty)
+            XCTAssertFalse(studio.isPlanning)
+            XCTAssertFalse(studio.canClearChatHistory)
+            XCTAssertEqual(studio.board.cast, board.cast)
+            XCTAssertEqual(studio.board.shots.map(\.id), board.shots.map(\.id))
+            studio.save()
+            XCTAssertNil(ConversationStore.load(board.id))
+        }
     }
 
     @MainActor private func rpc(_ url: URL, _ method: String, _ params: JSONValue) async throws -> JSONValue {

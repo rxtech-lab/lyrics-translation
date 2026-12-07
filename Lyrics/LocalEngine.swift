@@ -418,17 +418,37 @@ enum SafetensorsFile {
 /// Denoising advances the entire clip together. Frame counts become available during export.
 struct LocalClipProgress: Sendable {
     enum Phase: Sendable {
-        case preparing(steps: Int), sampling(done: Int, total: Int), decoding, saving(done: Int), finishing
+        case preparing(steps: Int), sampling(done: Int, total: Int), decoding, encoding, saving(done: Int), finishing
     }
     var phase: Phase
     var frames: Int
     var picture: Data?
+
+    var phaseFraction: Double? {
+        switch phase {
+        case let .sampling(done, total): Double(done) / Double(max(1, total))
+        case let .saving(done): Double(done) / Double(max(1, frames))
+        default: nil
+        }
+    }
+
+    /// Denoising and writing frames report separate counters. Keep the clip's progress moving forward between them.
+    var clipPercent: Int {
+        switch phase {
+        case .preparing: 0
+        case .sampling: Int((phaseFraction ?? 0) * 80)
+        case .decoding, .encoding: 80
+        case .saving: 80 + Int((phaseFraction ?? 0) * 19)
+        case .finishing: 99
+        }
+    }
 
     var label: String {
         switch phase {
         case let .preparing(steps): "Preparing \(frames) frames · 0/\(steps) steps"
         case let .sampling(done, total): "Denoising \(done * 100 / total)% · Step \(done)/\(total) · \(frames) frames"
         case .decoding: "Decoding \(frames) frames"
+        case .encoding: "Preparing \(frames) frames for MP4"
         case let .saving(done): "Saving frame \(done)/\(frames)"
         case .finishing: "Finalizing \(frames)-frame clip"
         }
@@ -673,6 +693,7 @@ enum EngineProcess {
         let work = FileManager.default.temporaryDirectory.appending(path: "LyricLocal-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
+        progress(.init(phase: .preparing(steps: mapping.settings.steps), frames: frames))
         let avi = work.appending(path: "out.avi")
         var arguments = ["-M", "vid_gen"] + paths(record, mapping)
         arguments += ["-p", prompt, "-W", String(width), "-H", String(height), "--video-frames", String(frames), "--fps", String(fps),
@@ -692,7 +713,6 @@ enum EngineProcess {
         if showPreview {
             arguments += ["--preview", "proj", "--preview-path", preview.path]
         }
-        progress(.init(phase: .preparing(steps: mapping.settings.steps), frames: frames))
         let (updates, channel) = AsyncStream<LocalClipProgress>.makeStream()
         let display = Task { @MainActor in
             var picture: Data?
@@ -700,7 +720,7 @@ enum EngineProcess {
                 if showPreview {
                     switch update.phase {
                     case .sampling: picture = await EngineVideo.previewFrame(at: preview, previous: picture)
-                    case .decoding: break
+                    case .decoding, .encoding: break
                     default: picture = update.picture
                     }
                     update.picture = picture
@@ -716,6 +736,7 @@ enum EngineProcess {
             }
         }
         let mp4 = work.appending(path: "out.mp4")
+        channel.yield(.init(phase: .encoding, frames: frames))
         try await EngineVideo.convert(avi: avi, to: mp4, fps: fps) { done, total, frame in
             channel.yield(.init(phase: .saving(done: done), frames: total, picture: showPreview ? frame : nil))
             if done == total { channel.yield(.init(phase: .finishing, frames: total, picture: showPreview ? frame : nil)) }
