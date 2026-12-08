@@ -84,11 +84,13 @@ final class LipSyncStillTests: XCTestCase {
 
     // MARK: Mouth track
 
-    func testTrackSnapsToTheNearestMouthAndDoesNotFlicker() {
-        // Lip gaps: closed 0, half 0.3, open 0.6.
-        let scores: [Double?] = [nil, 0.05, 0.3, 0.6, 0.65, 0.1, 0.6, 0.6, nil, 0.55]
-        // Shapes 0 0 1 2 2 0 2 2 0 2: the single closed frames between open ones are dropped.
-        XCTAssertEqual(LipSyncStillEngine.track(scores, closed: 0, half: 0.3, open: 0.6), "0012222222")
+    func testHigherImageCountAddsIntermediatePosesAndPreservesSilence() {
+        let scores: [Double?] = [nil, 0.16, 0.32, 0.5, 0.69, 0.85, 1, 1, nil, 1]
+        let basic = LipSyncStillEngine.framePlan([scores], imageCount: 3)
+        let smooth = LipSyncStillEngine.framePlan([scores], imageCount: 9)
+        XCTAssertEqual(smooth.openings.map { $0[0] }, [0, 13, 25, 38, 50, 63, 75, 88, 100])
+        XCTAssertGreaterThan(Set(smooth.track).count, Set(basic.track).count)
+        XCTAssertEqual(Array(smooth.track)[8], "0", "The gap between voiced frames stays closed.")
     }
 
     func testLouderSingingOpensTheMouthWider() {
@@ -98,20 +100,23 @@ final class LipSyncStillTests: XCTestCase {
         for index in rate ..< 2 * rate { samples[index] = 0.05 * sin(Float(index) * 0.2) }
         for index in 2 * rate ..< 3 * rate { samples[index] = 0.5 * sin(Float(index) * 0.2) }
         let levels = LipSyncStillEngine.levels(samples, frames: 60, sung: nil, start: 0)
-        let track = LipSyncStillEngine.track(levels, closed: 0, half: 0.5, open: 1)
-        XCTAssertEqual(track, String(repeating: "0", count: 30) + String(repeating: "2", count: 15) + String(repeating: "0", count: 15),
-                       "A note a tenth as loud as the loudest stays closed.")
+        let plan = LipSyncStillEngine.framePlan([levels], imageCount: 9)
+        XCTAssertEqual(Array(plan.track)[7], "0")
+        XCTAssertEqual(Array(plan.track)[22], "1", "A quiet note uses a small opening.")
+        XCTAssertEqual(Array(plan.track)[37], "8")
+        XCTAssertEqual(Array(plan.track)[52], "0")
         // Only the chosen singer's words count: the loud note is someone else's.
         let chosen = LipSyncStillEngine.levels(samples, frames: 60, sung: [1.0 ... 1.9], start: 0)
         XCTAssertNil(chosen[40])
-        XCTAssertEqual(LipSyncStillEngine.track(chosen, closed: 0, half: 0.5, open: 1).dropFirst(16).prefix(12), "222222222222")
+        XCTAssertEqual(Array(LipSyncStillEngine.framePlan([chosen], imageCount: 9).track)[22], "8")
     }
 
     func testFramePromptKeepsTheSceneAndSpecifiesEachSinger() {
-        let prompt = LipSyncStillEngine.prompt([("Angelica on the left", .open), ("Eliza on the right", .closed)])
+        let prompt = LipSyncStillEngine.prompt([("Angelica on the left", 100), ("Eliza on the right", 0), ("Peggy in the middle", 33)])
         XCTAssertTrue(prompt.contains("entire reference composition, including all characters and the background"))
         XCTAssertTrue(prompt.contains("Angelica on the left: mouth open wide"))
         XCTAssertTrue(prompt.contains("Eliza on the right: lips gently closed"))
+        XCTAssertTrue(prompt.contains("Peggy in the middle: part the lips to about 33%"))
         XCTAssertTrue(prompt.contains("Lock the camera"))
     }
 
@@ -194,18 +199,19 @@ final class LipSyncStillTests: XCTestCase {
         let resting = try plate((1, 0, 0), width: 320, height: 240)
         var job = LipSyncStillJob(image: original, audio: audio, start: 0, end: 2,
                                 singers: [.init(face: CGRect(x: 70, y: 40, width: 80, height: 90), sung: [0.1...0.8], description: "Angelica")],
-                                artwork: ArtworkConfiguration())
+                                artwork: ArtworkConfiguration(), imageCount: 5)
         let result = try await LipSyncStillEngine.run(job, draw: { instruction, reference in
             XCTAssertEqual(reference, original)
             return instruction.contains("open wide") ? open : resting
         }, progress: { _, _ in })
-        XCTAssertEqual(result.frames.count, 2, "Only the resting and open poses occur.")
+        XCTAssertEqual(result.frames.count, 5)
+        XCTAssertEqual(result.drawings.count, 5)
         XCTAssertEqual(result.track.count, 30)
         let sync = VideoStoryboard.MouthSync(frameTakeID: UUID(), mouths: result.frames, fps: result.fps, start: result.start,
                                             track: result.track, singers: ["Angelica"])
-        XCTAssertEqual(sync.mouth(at: 0.4), 1)
+        XCTAssertEqual(sync.mouth(at: 0.4), 4)
         XCTAssertEqual(sync.mouth(at: 1.4), 0)
-        let openFrame = try LipSyncStillEngine.picture(result.frames[1])
+        let openFrame = try LipSyncStillEngine.picture(result.frames[4])
         let restingFrame = try LipSyncStillEngine.picture(result.frames[0])
         XCTAssertEqual(openFrame.width, 320)
         XCTAssertEqual(openFrame.height, 180)
@@ -252,16 +258,31 @@ final class LipSyncStillTests: XCTestCase {
     }
 
     func testMouthTracksUseBase36() {
-        let sync = VideoStoryboard.MouthSync(frameTakeID: UUID(), mouths: (0 ..< 12).map { Data([UInt8($0)]) }, fps: 1, start: 0, track: "09ab", singers: [])
-        XCTAssertEqual((0 ..< 4).map { sync.mouth(at: Double($0)) }, [0, 9, 10, 11])
+        let sync = VideoStoryboard.MouthSync(frameTakeID: UUID(), mouths: (0 ..< 36).map { Data([UInt8($0)]) }, fps: 1, start: 0, track: "09abz", singers: [])
+        XCTAssertEqual((0 ..< 5).map { sync.mouth(at: Double($0)) }, [0, 9, 10, 11, 35])
+        let plan = LipSyncStillEngine.framePlan([[1, 1, 1]], imageCount: 36)
+        XCTAssertEqual(plan.openings.count, 36)
+        XCTAssertEqual(plan.track, "zzz")
     }
 
     func testTwoSingersShareOnlyTheFullFramePosesTheyNeed() {
-        let plan = LipSyncStillEngine.framePlan([[0, 2, 2, 0, 1, 2], [0, 0, 1, 2, 1, 0]], frames: 6)
-        XCTAssertEqual(plan.track, "012341")
-        XCTAssertEqual(plan.poses, [
-            [.closed, .closed], [.open, .closed], [.open, .half], [.closed, .open], [.half, .half]
-        ])
+        let plan = LipSyncStillEngine.framePlan([[nil, 1, 1, nil, nil], [nil, nil, 1, 1, nil]], imageCount: 12)
+        XCTAssertEqual(plan.track, "01230")
+        XCTAssertEqual(plan.openings, [[0, 0], [82, 0], [82, 82], [0, 82]])
+    }
+
+    func testFrameBudgetPreservesWhichSingersAreResting() throws {
+        let scores: [[Double?]] = [
+            [nil, 0.3, 0.5, nil, 0.7, 0.8, 1, 1, nil],
+            [nil, nil, nil, 0.5, 0.4, 0.7, nil, 0.5, nil]
+        ]
+        let plan = LipSyncStillEngine.framePlan(scores, imageCount: 4)
+        XCTAssertEqual(plan.openings.count, 4)
+        XCTAssertEqual(plan.openings[0], [0, 0])
+        for (frame, digit) in plan.track.enumerated() {
+            let index = try XCTUnwrap(Int(String(digit), radix: 36))
+            XCTAssertEqual(plan.openings[index].map { $0 == 0 }, scores.map { $0[frame] == nil })
+        }
     }
 
     func testSingingFacesBelongToTheirPicture() throws {
@@ -325,7 +346,7 @@ final class LipSyncStillTests: XCTestCase {
 
     // MARK: Motion kit
 
-    /// Three flat "mouths" in red, green and blue: the kit shows the one the track names at each moment.
+    /// Red, green and blue frames mark indices 0, 10 and 35 so the renderer exercises the full base-36 track.
     @MainActor func testKitSwapsMouthsWithTheTrack() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -335,10 +356,13 @@ final class LipSyncStillTests: XCTestCase {
         var assets = ["frame.jpg": try plate((0.5, 0.5, 0.5))]
         for (index, color) in colors.enumerated() { assets["mouth-\(index).jpg"] = try plate(color) }
         try VideoWorkspace.writeAssets(assets, to: root)
+        var files = Array(repeating: "mouth-0.jpg", count: 36)
+        files[10] = "mouth-1.jpg"
+        files[35] = "mouth-2.jpg"
         let shot: [String: Any] = [
             "id": "s", "start": 0, "end": 4, "title": "", "camera": "drift", "transition": "cut", "energy": 0.5, "effects": [String](), "lyrics": "bottom",
             "layers": [["src": "frame.jpg", "role": "background", "motion": "still", "x": 0.5, "y": 0.5, "height": 0.85, "aspect": 1.778, "edges": ""]],
-            "mouths": ["files": ["mouth-0.jpg", "mouth-1.jpg", "mouth-2.jpg"], "fps": 2, "start": 0.5, "track": "120"]]
+            "mouths": ["files": files, "fps": 2, "start": 0.5, "track": "az0"]]
         let board = try JSONSerialization.data(withJSONObject: ["title": "", "palette": ["#111111", "#222222", "#333333"], "shots": [shot]])
         try "export const storyboard = \(String(decoding: board, as: UTF8.self));".write(to: src.appendingPathComponent("storyboard.ts"), atomically: true, encoding: .utf8)
         try VideoKit.source.write(to: src.appendingPathComponent("kit.tsx"), atomically: true, encoding: .utf8)
@@ -371,7 +395,7 @@ final class LipSyncStillTests: XCTestCase {
             if rgb.2 > 160, rgb.0 < 90, rgb.1 < 90 { return "blue" }
             return "other"
         }
-        // t = frame / 4. Track starts at 0.5 s at 2 fps: 0.5–1 → 1 (green), 1–1.5 → 2 (blue), 1.5–2 → 0 (red); outside → closed (red).
+        // At 0.5 s the track starts with green, then blue half a second later, and red after that.
         var observed: [String] = []
         for frame in [0, 3, 5, 7, 12] { observed.append(dominant(try await centre(frame))) }
         XCTAssertEqual(observed, ["red", "green", "blue", "red", "red"])

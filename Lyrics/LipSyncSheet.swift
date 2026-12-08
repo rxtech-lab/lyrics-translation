@@ -125,6 +125,7 @@ struct LipSyncSheet: View {
     /// The clip's first frame, where the singing face is chosen.
     @State private var firstFrame: Data?
     @AppStorage("lipSyncStrength") private var strength = LipSyncStrength.strong
+    @AppStorage("stillLipSyncImageCount") private var preferredStillImageCount = LipSyncStillEngine.defaultImageCount
     @State private var importing: Importing?
     private struct PreviewSelection: Hashable {
         let sourceID: UUID
@@ -193,6 +194,13 @@ struct LipSyncSheet: View {
     /// Prefer the storyboard's image model and fall back to the app settings for reference-based edits.
     private var stillArtwork: ArtworkConfiguration? {
         [studio.board.artworkConfiguration, ArtworkConfiguration.load()].first(where: LipSyncStillEngine.canDraw)
+    }
+
+    private var stillImageCountRange: ClosedRange<Int> { LipSyncStillEngine.imageCountRange(singers: singingFaces.count) }
+
+    private var stillImageCount: Int {
+        let range = stillImageCountRange
+        return min(range.upperBound, max(range.lowerBound, preferredStillImageCount))
     }
 
     var body: some View {
@@ -491,6 +499,9 @@ struct LipSyncSheet: View {
 
     private var imageModelSection: some View {
         Section {
+            Stepper(value: Binding(get: { stillImageCount }, set: { preferredStillImageCount = $0 }), in: stillImageCountRange) {
+                LabeledContent("Images per scene", value: String(stillImageCount))
+            }
             LabeledContent("Generates frames") {
                 if let artwork = stillArtwork {
                     Text([artwork.provider.rawValue, artwork.model?.name].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
@@ -500,11 +511,13 @@ struct LipSyncSheet: View {
             }
             OpenSettingsTabButton(title: "Image Settings…", tab: AppSettingsView.imageTab, systemImage: "paintpalette")
         } header: {
-            Text("Image Model")
+            Text("Image Generation")
         } footer: {
             if stillArtwork == nil {
                 Text("Pick Codex or another image model that can edit a reference picture.")
                     .foregroundStyle(.orange)
+            } else {
+                Text("Higher counts add intermediate mouth poses and take longer to generate. Scenes with multiple singers use up to the selected count.")
             }
         }
     }
@@ -612,7 +625,7 @@ struct LipSyncSheet: View {
                 return LipSyncStillJob.Singer(face: face, sung: sungRanges(names, in: shot), description: singerDescription(names, in: shot))
             }
             run.start(LipSyncStillJob(image: source.data, audio: audio, start: shot.start, end: shot.end, singers: parts,
-                                      artwork: artwork, cachedFrames: cachedFrames(for: source.id, artwork: artwork)))
+                                      artwork: artwork, imageCount: stillImageCount, cachedFrames: cachedFrames(for: source.id, artwork: artwork)))
             return
         }
         reviewSource = ReviewSource(original: source.data, selection: selection, singers: speakers, selectedClipID: shot.clipTakeID)

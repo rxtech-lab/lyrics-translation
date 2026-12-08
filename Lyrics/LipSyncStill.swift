@@ -26,6 +26,7 @@ struct LipSyncStillJob: Sendable {
     var singers: [Singer]
     /// The image model that redraws the frames. It must accept a reference picture.
     var artwork: ArtworkConfiguration
+    var imageCount = LipSyncStillEngine.defaultImageCount
     /// Earlier frames for this source picture and model, keyed by their edit prompts.
     var cachedFrames: [String: Data] = [:]
 }
@@ -45,19 +46,12 @@ struct LipSyncStillResult: Sendable {
 enum LipSyncStillEngine {
     /// Mouth changes per second. Hand-drawn animation changes mouths about this often.
     static let fps = 15.0
-    /// Three faces with three mouths each make 27 mixes, which fit one base-36 digit per frame.
     static let maxSingers = 3
+    static let defaultImageCount = 12
 
-    enum Shape: Int, CaseIterable, Sendable {
-        case closed, half, open
-
-        var instruction: String {
-            switch self {
-            case .closed: "lips gently closed and relaxed, as between two sung words"
-            case .half: "lips slightly parted in the middle of a sung word, a small opening that shows a hint of the upper teeth"
-            case .open: "mouth open wide singing a long “ah”, the jaw lowered, the upper teeth and the inside of the mouth visible"
-            }
-        }
+    static func imageCountRange(singers: Int) -> ClosedRange<Int> {
+        // Reserve space for each combination of singing and resting faces. The track uses base-36 indices.
+        max(3, 1 << min(max(0, singers), maxSingers))...36
     }
 
     /// Whether an image setup can redraw a picture from a reference. Flowcy draws from text alone.
@@ -83,8 +77,8 @@ enum LipSyncStillEngine {
         progress(0.02, "Listening to the vocals…")
         let samples = try LipSyncEngine.audio(job.audio, start: job.start, duration: job.end - job.start)
         let frames = Int(frameCount)
-        let shapes = job.singers.map { shapes(samples, frames: frames, sung: $0.sung, start: job.start) }
-        let active = job.singers.indices.filter { shapes[$0] != nil }
+        let singerLevels = job.singers.map { levels(samples, frames: frames, sung: $0.sung, start: job.start) }
+        let active = job.singers.indices.filter { singerLevels[$0].contains(where: { $0 != nil }) }
         guard !active.isEmpty else {
             throw LipSyncError.audio("No one you chose sings during this scene. Choose other singers, or check the word timing in Karaoke.")
         }
@@ -100,8 +94,8 @@ enum LipSyncStillEngine {
             faces = pick.faces
         }
         let descriptions = active.map { singerDescription(job.singers[$0].description, face: chosen[$0], of: faces, width: size.width) }
-        let plan = framePlan(active.compactMap { shapes[$0] }, frames: frames)
-        let prompts = plan.poses.map { prompt(Array(zip(descriptions, $0))) }
+        let plan = framePlan(active.map { singerLevels[$0] }, imageCount: job.imageCount)
+        let prompts = plan.openings.map { prompt(Array(zip(descriptions, $0))) }
         var drawings = job.cachedFrames.filter { prompts.contains($0.key) }
         let missing = prompts.filter { drawings[$0] == nil }
         if !missing.isEmpty {
@@ -143,23 +137,56 @@ enum LipSyncStillEngine {
         return LipSyncStillResult(frames: images, fps: fps, start: job.start, track: plan.track, drawings: drawings)
     }
 
-    /// Index zero is always the resting pose for silence and scene boundaries.
-    static func framePlan(_ shapes: [[Int]], frames: Int) -> (poses: [[Shape]], track: String) {
-        let rest = Array(repeating: Shape.closed, count: shapes.count)
-        var poses = [rest]
-        var indices = [rest: 0]
-        var track = ""
-        track.reserveCapacity(frames)
-        for frame in 0 ..< frames {
-            let pose = shapes.map { Shape.allCases[$0[frame]] }
-            let index = indices[pose] ?? poses.count
-            if index == poses.count {
-                poses.append(pose)
-                indices[pose] = index
-            }
-            track += String(index, radix: 36)
+    /// The images are described by mouth opening percentages. Index zero is the resting pose.
+    static func framePlan(_ levels: [[Double?]], imageCount: Int) -> (openings: [[Int]], track: String) {
+        let range = imageCountRange(singers: levels.count)
+        let count = min(range.upperBound, max(range.lowerBound, imageCount))
+        let maxLevel = count - 1
+        let shapes = levels.map { quantized($0, maxLevel: maxLevel) }
+        let timeline = shapes[0].indices.map { frame in shapes.map { $0[frame] } }
+        let percentage = 100.0 / Double(maxLevel)
+        if shapes.count == 1 {
+            let openings = (0...maxLevel).map { [Int((Double($0) * percentage).rounded())] }
+            return (openings, shapes[0].map { String($0, radix: 36) }.joined())
         }
-        return (poses, track)
+
+        let rest = Array(repeating: 0, count: shapes.count)
+        var seen: Set<[Int]> = [rest]
+        let observed = [rest] + timeline.filter { seen.insert($0).inserted }
+        let selection = selectPoses(observed, count: count)
+        let indices = Dictionary(uniqueKeysWithValues: zip(observed, selection.indices))
+        let track = timeline.map { String(indices[$0, default: 0], radix: 36) }.joined()
+        let openings = selection.poses.map { $0.map { Int((Double($0) * percentage).rounded()) } }
+        return (openings, track)
+    }
+
+    /// Spreads the limited image requests over the observed poses, keeping each combination of resting faces represented.
+    private static func selectPoses(_ observed: [[Int]], count: Int) -> (poses: [[Int]], indices: [Int]) {
+        guard observed.count > count else { return (observed, Array(observed.indices)) }
+        let rest = observed[0]
+        let activityPenalty = rest.count * (count - 1) * (count - 1) + 1
+        func distance(_ first: [Int], _ second: [Int]) -> Int {
+            zip(first, second).reduce(0) { total, pair in
+                let difference = pair.0 - pair.1
+                let changedActivity = (pair.0 == 0) != (pair.1 == 0)
+                return total + difference * difference + (changedActivity ? activityPenalty : 0)
+            }
+        }
+        var poses = [rest]
+        var indices = Array(repeating: 0, count: observed.count)
+        var distances = observed.map { distance($0, rest) }
+        while poses.count < count, let farthest = observed.indices.max(by: { distances[$0] < distances[$1] }) {
+            let pose = observed[farthest]
+            for index in observed.indices {
+                let candidate = distance(observed[index], pose)
+                if candidate < distances[index] {
+                    distances[index] = candidate
+                    indices[index] = poses.count
+                }
+            }
+            poses.append(pose)
+        }
+        return (poses, indices)
     }
 
     /// Keeps the generated frame's pixels and applies the same centered widescreen crop as the scene player.
@@ -202,8 +229,16 @@ enum LipSyncStillEngine {
         faces.max { $0.box.width * $0.box.height < $1.box.width * $1.box.height }!
     }
 
-    static func prompt(_ poses: [(singer: String, shape: Shape)]) -> String {
-        let changes = poses.map { "- \($0.singer): \($0.shape.instruction)." }.joined(separator: "\n")
+    static func prompt(_ poses: [(singer: String, opening: Int)]) -> String {
+        let changes = poses.map { pose -> String in
+            let instruction: String
+            switch pose.opening {
+            case 0: instruction = "lips gently closed and relaxed, as between two sung words"
+            case 100: instruction = "mouth open wide singing a long “ah”, the jaw lowered, the upper teeth and the inside of the mouth visible"
+            default: instruction = "part the lips to about \(pose.opening)% of a fully open singing “ah”, with the jaw lowered in proportion"
+            }
+            return "- \(pose.singer): \(instruction)."
+        }.joined(separator: "\n")
         return """
         Edit the attached picture into one complete animation frame. Show the entire reference composition, including all characters and the background.
         Change the mouth and natural jaw expression of the following characters only:
@@ -244,17 +279,10 @@ enum LipSyncStillEngine {
         return sung.contains { $0.lowerBound - 0.06 <= time && time <= $0.upperBound + 0.12 }
     }
 
-    /// Which mouth shows in each frame of the scene, from how loud the face's singers are. Nil when they do not sing in it.
-    static func shapes(_ samples: [Float], frames: Int, sung: [ClosedRange<Double>]?, start: Double) -> [Int]? {
+    /// Loudness of each frame relative to the loud sung frames. Nil where the face's linked singers are resting.
+    static func levels(_ samples: [Float], frames: Int, sung: [ClosedRange<Double>]?, start: Double) -> [Double?] {
         var samples = samples
         if let sung { LipSyncEngine.gate(&samples, sung: sung, start: start) }
-        let levels = levels(samples, frames: frames, sung: sung, start: start)
-        guard levels.contains(where: { $0 != nil }) else { return nil }
-        return shapes(levels, closed: 0, half: 0.5, open: 1)
-    }
-
-    /// Loudness of each frame relative to the loud sung frames; nil where no one sings.
-    static func levels(_ samples: [Float], frames: Int, sung: [ClosedRange<Double>]?, start: Double) -> [Double?] {
         let step = Double(LipSyncAudioFeatures.sampleRate) / fps
         let rms = (0 ..< frames).map { frame -> Double in
             let from = min(samples.count, Int(Double(frame) * step)), to = min(samples.count, Int(Double(frame + 1) * step))
@@ -270,24 +298,16 @@ enum LipSyncStillEngine {
         return rms.indices.map { set.contains($0) ? rms[$0] / reference : nil }
     }
 
-    /// Which mouth shows in each frame: closed while no one sings, otherwise the shape nearest to the frame's score.
-    /// A shape that lasts a single frame between two equal ones is dropped, so the mouth does not flicker.
-    static func track(_ scores: [Double?], closed: Double, half: Double, open: Double) -> String {
-        shapes(scores, closed: closed, half: half, open: open).map(String.init).joined()
-    }
-
-    static func shapes(_ scores: [Double?], closed: Double, half: Double, open: Double) -> [Int] {
-        let low = (closed + half) / 2, high = (half + open) / 2
-        var shapes = scores.map { score -> Int in
-            guard let score else { return 0 }
-            return score < low ? 0 : score < high || open <= half ? 1 : 2
+    /// Smooths the vocal envelope across three samples while keeping unvoiced frames closed.
+    private static func quantized(_ scores: [Double?], maxLevel: Int) -> [Int] {
+        let values = scores.map { min(1, max(0, $0 ?? 0)) }
+        return scores.indices.map { index in
+            guard scores[index] != nil else { return 0 }
+            let before = values[max(0, index - 1)]
+            let after = values[min(index + 1, values.count - 1)]
+            let smoothed = 0.2 * before + 0.6 * values[index] + 0.2 * after
+            return Int((smoothed * Double(maxLevel)).rounded())
         }
-        if shapes.count > 2 {
-            for index in 1 ..< shapes.count - 1 where shapes[index - 1] == shapes[index + 1] && shapes[index] != shapes[index - 1] {
-                shapes[index] = shapes[index - 1]
-            }
-        }
-        return shapes
     }
 
     // MARK: Pictures

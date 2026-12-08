@@ -7,7 +7,7 @@ type Rhyme=NonNullable<Line['rhymes']>[number];
 const storageKey='lyricstudio.analysis-popover';
 type Focus={line:number;rhyme:number|null};
 
-const palette=['#5b9dff','#f2b55f','#7fd6a4','#e58fd0','#8fd3f2','#f28b82','#c3a6ff','#d7e07a'];
+const palette=['#2f5bd0','#c26a12','#2c8a57','#b2408a','#16819f','#d2452f','#6a4fcf','#7f8417'];
 const normalize=(word:string)=>word.toLowerCase().replace(/[’‘]/g,"'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu,'');
 /** "me / busy" → {"me","busy"}; multi-word phrases contribute every word. */
 const rhymeWords=(r:Rhyme)=>new Set(r.words.split(/[\/,;|]/).flatMap(part=>part.trim().split(/\s+/)).map(normalize).filter(Boolean));
@@ -56,7 +56,7 @@ export default function AnalyzedLyrics({lines,highlighted}:{lines:Document['line
   const analyzed=enabled&&(count>0||rhymes.length>0),words=highlights.get(i);
   return <article key={i} id={`line-${i+1}`}
    className={`translation-line${analyzed?' has-analysis':''}${related.has(i)?' is-rhyme-partner':''}${focus?.line===i?' is-analysis-open':''}`}
-   style={marked.has(i+1)?{background:'#fff0b3',color:'#222',borderRadius:12,boxShadow:'inset 4px 0 #d4a017'}:undefined}
+   style={marked.has(i+1)?{background:'#e0482c14',color:'#171512',borderRadius:8,boxShadow:'inset 3px 0 #e0482c'}:undefined}
    tabIndex={analyzed?0:undefined}
    aria-describedby={analyzed?`analysis-${i+1}`:undefined}
    onMouseEnter={analyzed?()=>setFocus({line:i,rhyme:null}):undefined}
