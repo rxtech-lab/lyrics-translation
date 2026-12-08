@@ -44,6 +44,12 @@ export default function AuthNavigation() {
   }, [router]);
 
   return signedIn
-    ? <span className="pill" role="status">Signed in ✓</span>
-    : <a href="/api/auth/login" className="pill">Sign in to like ↗</a>;
+    ? <span className="pill nav-item" role="status" aria-label="Signed in" title="Signed in">
+      <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M3 20c0-3.6 3.1-6 7-6 1.4 0 2.7.3 3.8.9M15 18l2 2 4-4"/></svg>
+      <span className="nav-label">Signed in ✓</span>
+    </span>
+    : <a href="/api/auth/login" className="pill nav-item" aria-label="Sign in to like" title="Sign in to like">
+      <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.6 3.6-6 8-6s8 2.4 8 6"/></svg>
+      <span className="nav-label">Sign in to like ↗</span>
+    </a>;
 }

@@ -141,25 +141,20 @@ extension Song {
         let source = workspace.files()["storyboard.ts"]
         guard let plan = PreviewScenePlan(source), let index = plan.shots.firstIndex(where: { $0["id"]?.stringValue == id }),
               let scene = PreviewScene(plan.shots[index]) else { throw ArtworkError("Cannot find shot \(id) in the playing version.") }
-        guard scene.medium != medium else { return }
+        let movement = movement.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard scene.medium != medium || (medium == .video && !movement.isEmpty) else { return }
         var staged = plan.shots[index]
         let original = board?.shots.first { $0.id == id }
         let layers = staged["layers"]?.arrayValue ?? []
         if medium == .image {
             guard let clip = staged["clip"]?.stringValue else { throw ArtworkError("The scene’s clip is missing.") }
             if layers.isEmpty {
-                let url = try workspace.assetURL(named: clip)
-                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-                generator.appliesPreferredTrackTransform = true
-                let image = try await generator.image(at: .zero).image
-                guard let picture = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.94]) else {
-                    throw ArtworkError("Could not save the clip’s opening frame.")
-                }
+                let (picture, aspect) = try await openingFrame(workspace.assetURL(named: clip))
                 let name = "still-\(UUID().uuidString).jpg"
                 try Task.checkCancellation()
                 try VideoWorkspace.writeAssets([name: picture], to: workspace.root)
                 staged["layers"] = [["src": .string(name), "role": "background", "motion": "still", "x": 0.5, "y": 0.5,
-                                     "height": 1, "aspect": .number(Double(image.width) / Double(image.height)), "edges": ""]]
+                                     "height": 1, "aspect": .number(aspect), "edges": ""]]
             }
             staged["previousClip"] = staged.removeValue(forKey: "clip")
         } else if movement.isEmpty, let previous = staged["previousClip"]?.stringValue,
@@ -175,6 +170,9 @@ extension Song {
             if layers.count == 1, let src = layers[0]["src"]?.stringValue {
                 shot.frame = try Data(contentsOf: workspace.assetURL(named: src))
             }
+            if shot.frame == nil, context.drawsFrames, let clip = staged["clip"]?.stringValue {
+                shot.frame = try await openingFrame(workspace.assetURL(named: clip)).data
+            }
             let (name, clip) = try await generateClip(shot, in: context, onPercent: { workspace.onClipProgress?(id, $0) },
                                                       progress: { workspace.onActivity?($0) })
             try Task.checkCancellation()
@@ -185,6 +183,16 @@ extension Song {
         try Task.checkCancellation()
         guard workspace.files()["storyboard.ts"] == source else { throw ArtworkError("The shot plan changed during conversion. Read it again before retrying.") }
         try workspace.write(["storyboard.ts": plan.replacing(index, with: staged)])
+    }
+
+    private func openingFrame(_ url: URL) async throws -> (data: Data, aspect: Double) {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        let image = try await generator.image(at: .zero).image
+        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.94]) else {
+            throw ArtworkError("Could not save the clip’s opening frame.")
+        }
+        return (data, Double(image.width) / Double(image.height))
     }
 
     private func generateClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, onPercent: @escaping (Int) -> Void,
@@ -199,7 +207,7 @@ extension Song {
             let result: (String, Data)
             switch videoChoice {
             case .flowcy(let id): result = try await flowcyClip(shot, in: board, modelID: id, onPercent: onPercent, progress: progress)
-            case .local(let model): result = try await localClip(shot, in: board, model: model, progress: progress)
+            case .local(let model): result = try await localClip(shot, in: board, model: model, onPercent: onPercent, progress: progress)
             }
             MediaChoices.shared.recordSuccess(choice, .video)
             return result
@@ -210,6 +218,7 @@ extension Song {
     }
 
     private func localClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, model: LocalModelRef,
+                           onPercent: @escaping (Int) -> Void,
                            progress: @escaping @MainActor (String) -> Void) async throws -> (String, Data) {
         let mapping = LocalModelLibrary.shared.record(model)?.mapping
         let fps = mapping?.settings.fps ?? 16
@@ -220,6 +229,7 @@ extension Song {
                                                    frames: frames, fps: fps, startFrame: startFrame,
                                                    showPreview: onLocalClipProgress != nil) { update in
             progress(update.label)
+            onPercent(update.clipPercent)
             onLocalClipProgress?(update)
         }
         return ("clip-\(UUID().uuidString).mp4", clip.mp4)

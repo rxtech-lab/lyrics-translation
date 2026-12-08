@@ -108,7 +108,7 @@ import SwiftUI
         return next
     }
 
-    /// A singing still plays as its complete frame with the painted mouths swapped over it. Its kit learns to swap them.
+    /// Updates the staged storyboard with the singing still's full-image frames and timing.
     private func videoWithSingingStill(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, plan: PreviewScenePlan, at index: Int,
                                        files: [String: String]) throws -> LyricVideoScript? {
         var files = files
@@ -125,7 +125,7 @@ import SwiftUI
                                         "start": .number(sync.start), "track": .string(sync.track)])
             files["kit.tsx"] = VideoKit.source
         } else if staged["mouths"] != nil {
-            // The still stopped singing. Its frame stays; only the mouths go.
+            // Restore the original picture by removing the frame sequence.
             staged["mouths"] = nil
         } else {
             return nil

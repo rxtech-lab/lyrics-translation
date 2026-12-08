@@ -142,27 +142,26 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
         var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
     }
 
-    /// A singing still: copies of the frame with the mouth closed, half open and open, and which one shows when.
+    /// Complete images for a singing still, including versions saved with fitted mouths.
     struct MouthSync: Codable, Hashable {
-        /// The picture the mouths were painted on. Another picture makes them outdated.
+        /// The source picture's take. Replacing the picture invalidates this sequence.
         var frameTakeID: UUID
-        /// JPEG copies of the frame, from closed to wide open.
+        /// JPEG frames, with the resting pose at index zero.
         var mouths: [Data]
-        /// Frames per second of `track`.
+        /// Frames per second of the track.
         var fps: Double
-        /// Song time of the first frame of `track`.
+        /// Song time of the first frame.
         var start: Double
-        /// One base-36 digit per frame: the index of the mouth that shows. Before and after it the mouth is closed.
-        /// With several singing faces each copy is one mix of their mouths, the first with every mouth closed.
+        /// One base-36 digit per playback frame. The resting pose shows outside the track.
         var track: String
         var singers: [String]
 
-        /// The mouth that shows at song time `time`.
+        /// The image index at song time.
         func mouth(at time: Double) -> Int {
-            let frame = Int(((time - start) * fps).rounded(.down))
-            guard frame >= 0, frame < track.count else { return 0 }
-            let digit = Int(String(track[track.index(track.startIndex, offsetBy: frame)]), radix: 36) ?? 0
-            return min(max(0, digit), mouths.count - 1)
+            let frame = ((time - start) * fps).rounded(.down)
+            guard !mouths.isEmpty, frame >= 0, frame < Double(track.count) else { return 0 }
+            let digit = Int(String(track[track.index(track.startIndex, offsetBy: Int(frame))]), radix: 36) ?? 0
+            return min(digit, mouths.count - 1)
         }
     }
     struct Character: Codable, Hashable, Identifiable {
@@ -837,7 +836,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     /// A painted layer's file and how it sits in its own image.
     struct Placed {
         var file: String; var aspect: Double; var edges: String; var isCompleteFrame = false
-        /// Files of a singing still's mouths, closed to open, on the complete frame.
+        /// Files of the singing still's complete frames.
         var mouths: [String]? = nil
     }
 
@@ -849,7 +848,7 @@ struct VideoStoryboard: Codable, Identifiable, Sendable {
     static func mouthFilename(index: Int, mouth: Int) -> String { "shot-\(index + 1)-mouth-\(mouth + 1).jpg" }
     static func frameFilename(index: Int) -> String { "shot-\(index + 1)-frame.jpg" }
 
-    /// Assets and placement of a lip-synced still. It plays as its complete frame, so the mouths line up with it.
+    /// Assets and placement of a lip-synced still, including the complete frames to swap in during playback.
     func singingStill(_ shot: Shot, index: Int) -> (assets: [String: Data], placed: Placed)? {
         guard hasCurrentMouthSync(shot), let frame = shot.frame, let sync = shot.mouthSync else { return nil }
         var assets = [Self.frameFilename(index: index): frame]

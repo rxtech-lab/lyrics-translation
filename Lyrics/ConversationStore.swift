@@ -86,5 +86,10 @@ struct SavedAgentBlock: Codable, Equatable {
         return thread
     }
 
-    static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
+    static func delete(_ id: UUID) { try? deleteHistory(for: id) }
+
+    static func deleteHistory(for id: UUID) throws {
+        do { try FileManager.default.removeItem(at: file(id)) }
+        catch CocoaError.fileNoSuchFile {}
+    }
 }

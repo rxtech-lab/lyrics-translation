@@ -171,6 +171,34 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertTrue(chat.references.isEmpty)
     }
 
+    @MainActor func testClearVideoEditorHistoryPersistsWithoutDiscardingTheDraft() throws {
+        let scene = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:]))?.scenes.first)
+        let attachment = AgentAttachment(kind: .image(try picture(width: 20, height: 10), mimeType: "image/png"))
+        let chat = PreviewRefinementChat()
+        chat.draft = "Previous instruction"
+        chat.beginRefinement()
+        chat.endRefinement(reply: "Previous reply", succeeded: true)
+        chat.draft = "Keep the framing"
+        chat.images = [attachment]
+        let shot = ShotRefinement(scene: scene, medium: .image, note: "Hold the pose")
+        chat.queue(shot)
+        chat.beginRefinement()
+        XCTAssertFalse(chat.clearHistory())
+        XCTAssertEqual(chat.saved.messages.count, 2)
+        chat.endRefinement(reply: "Refinement cancelled.")
+
+        var persisted: PreviewRefinementChat.Saved?
+        chat.onSave = { persisted = $0 }
+        XCTAssertTrue(chat.clearHistory())
+        XCTAssertFalse(chat.canClearHistory)
+        let decoded = try JSONDecoder().decode(PreviewRefinementChat.Saved.self, from: JSONEncoder().encode(XCTUnwrap(persisted)))
+        let reopened = PreviewRefinementChat(saved: decoded)
+        XCTAssertTrue(reopened.messages.isEmpty)
+        XCTAssertEqual(reopened.draft, "Keep the framing")
+        XCTAssertEqual(reopened.images, [attachment])
+        XCTAssertEqual(reopened.shots, [shot])
+    }
+
     @MainActor func testRefinementShowsEditingAndEnhancingAsToolCallsWithProgress() throws {
         let scenes = try XCTUnwrap(PreviewScenePlan(legacyBoard().source([:]))).scenes
         let chat = PreviewRefinementChat()
@@ -192,10 +220,12 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertEqual(calls().first?.input["new_string"]?.stringValue?.count, 4_000, "The document keeps only the start of a large edit")
 
         chat.apply(.toolCallStarted(id: "2", name: "mcp__lyrics__set_scene_medium"))
-        chat.apply(.toolCallInput(id: "2", input: ["id": .string(scenes[0].id), "medium": .string(medium.rawValue)]))
         let edited = chat.progress
         XCTAssertGreaterThan(edited, 0)
-        chat.updateConversion(of: scenes[0].id, percent: 50)
+        // The local engine can report progress before the agent's tool input event reaches the UI.
+        let localProgress = LocalClipProgress(phase: .sampling(done: 5, total: 8), frames: 81)
+        chat.updateConversion(of: scenes[0].id, percent: localProgress.clipPercent)
+        chat.apply(.toolCallInput(id: "2", input: ["id": .string(scenes[0].id), "medium": .string(medium.rawValue)]))
         XCTAssertEqual(calls().last?.name, "Convert “\(scenes[0].title)” to \(medium.label.lowercased()) · 50%")
         XCTAssertGreaterThan(chat.progress, edited)
         chat.apply(.toolCallResult(id: "2", content: "Done", isError: false))

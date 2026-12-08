@@ -33,7 +33,7 @@ struct ArtworkModel: Identifiable, Codable, Sendable, Hashable {
     }
 }
 
-struct ArtworkConfiguration: Codable, Sendable {
+struct ArtworkConfiguration: Codable, Equatable, Sendable {
     enum Provider: String, CaseIterable, Codable, Sendable {
         case codex = "Codex", flowcy = "Flowcy", gateway = "Vercel AI Gateway", endpoint = "OpenAI-compatible", local = "On this Mac"
     }
@@ -348,11 +348,17 @@ extension ArtworkPNG {
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary) else { throw ArtworkError("Could not decode the storyboard picture.") }
-        let width = min(image.width, image.height * 16 / 9), height = min(image.height, image.width * 9 / 16)
-        guard let frame = image.cropping(to: CGRect(x: (image.width - width) / 2, y: (image.height - height) / 2, width: width, height: height)) else {
+        guard let frame = widescreenCrop(image) else {
             throw ArtworkError("Could not crop the storyboard picture.")
         }
         return try jpeg(frame, quality: 0.92)
+    }
+
+    static func widescreenCrop(_ image: CGImage) -> CGImage? {
+        let width = min(image.width, image.height * 16 / 9)
+        let height = min(image.height, image.width * 9 / 16)
+        guard width > 0, height > 0 else { return nil }
+        return image.cropping(to: CGRect(x: (image.width - width) / 2, y: (image.height - height) / 2, width: width, height: height))
     }
 
     /// Preserve every pixel of a production still when storing it as a JPEG.

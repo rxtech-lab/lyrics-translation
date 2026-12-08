@@ -151,7 +151,7 @@ import SwiftUI
     /// Saves a setting that does not change what the plan shows, so it never starts a version.
     func editWithoutVersion(_ change: (inout VideoStoryboard) -> Void) { update(changesPlan: false, change) }
 
-    /// The still a shot shows, which lip sync paints mouths on.
+    /// The still used as the reference for lip-sync frame generation.
     func stillLipSyncSource(for shotID: String) -> VideoStoryboard.Take? {
         guard let shot = board.shots.first(where: { $0.id == shotID }), shot.medium == .image, board.drawsFrames,
               board.hasCurrentFrame(shot) else { return nil }
@@ -446,16 +446,40 @@ import SwiftUI
     /// Connects the director. A new storyboard starts planning right away.
     func open(_ setting: AgentSetting) {
         save()
+        connect(setting, restoringHistory: true)
+    }
+
+    var canClearChatHistory: Bool {
+        guard !closed, let agent, !isPlanning else { return false }
+        return !agent.thread.messages.isEmpty
+    }
+
+    func clearChatHistory(_ setting: AgentSetting) -> Bool {
+        guard canClearChatHistory else { return false }
+        do {
+            try ConversationStore.deleteHistory(for: id)
+        } catch {
+            self.error = "Could not clear chat history. \(error.localizedDescription)"
+            return false
+        }
+        connect(setting, restoringHistory: false)
+        return true
+    }
+
+    private func connect(_ setting: AgentSetting, restoringHistory: Bool) {
         connectionFailure = nil
         let previous = agent
+        let pending = setup
+        pending?.cancel()
         agent = nil
-        if previous == nil { resumeMedia() }
+        if restoringHistory, previous == nil { resumeMedia() }
         setup = Task {
+            await pending?.value
             if let previous {
                 await LocalToolServer.shared.withdraw(threadID: previous.thread.id)
                 await previous.shutdown()
             }
-            guard !closed else { return }
+            guard !closed, !Task.isCancelled else { return }
             do {
                 let client = try setting.client()
                 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LyricStudio", isDirectory: true)
@@ -464,14 +488,15 @@ import SwiftUI
                 let next = Agent(clients: [client], tools: tools, context: AgentContext(segments: [.text(instructions)]), workingDirectory: folder,
                                  permissions: policy.resolver, permissionMode: policy.mode, model: setting.model.isEmpty ? nil : setting.model)
                 next.disallowedTools = ["Bash", "BashOutput", "KillShell", "WebFetch", "WebSearch", "Task", "NotebookEdit", "Write", "Edit", "Read"]
-                if let saved = previous?.thread ?? ConversationStore.load(id) { next.resume(saved) }
+                if restoringHistory, let saved = previous?.thread ?? ConversationStore.load(id) { next.resume(saved) }
+                if let previous { next.draftAttachments = previous.draftAttachments }
                 let server = try await LocalToolServer.shared.publish(tools: next.effectiveTools, for: next.thread.id,
                                                                      context: AgentToolContext(threadID: next.thread.id, workingDirectory: folder))
-                guard !closed else { await LocalToolServer.shared.withdraw(threadID: next.thread.id); return }
+                guard !closed, !Task.isCancelled else { await LocalToolServer.shared.withdraw(threadID: next.thread.id); return }
                 next.toolServer = setting.provider == "ACP" ? server?.withACPStdioBridge : server
                 agent = next
-                if previous == nil && board.shots.isEmpty && (!board.needsDesignReview || board.sceneDesigns == nil) { plan() }
-            } catch { if !closed { connectionFailure = error.localizedDescription } }
+                if restoringHistory, previous == nil, board.shots.isEmpty, !board.needsDesignReview || board.sceneDesigns == nil { plan() }
+            } catch { if !closed, !Task.isCancelled { connectionFailure = error.localizedDescription } }
         }
     }
 

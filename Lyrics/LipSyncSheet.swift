@@ -84,8 +84,7 @@ import UniformTypeIdentifiers
     static func setUsesVocals(_ value: Bool, for music: URL?) { listensToVocals[key(music)] = value }
 }
 
-/// Makes the mouth in a scene follow the vocals of a local copy of the song, entirely on this Mac.
-/// A video scene's clip is re-synced; a still gets painted mouths that the video swaps in time with the singing.
+/// Syncs video on this Mac or asks the image model for a still's animation frames. Both follow a local recording.
 struct LipSyncSheet: View {
     let studio: StoryboardStudio
     let shotID: String
@@ -126,6 +125,7 @@ struct LipSyncSheet: View {
     /// The clip's first frame, where the singing face is chosen.
     @State private var firstFrame: Data?
     @AppStorage("lipSyncStrength") private var strength = LipSyncStrength.strong
+    @AppStorage("stillLipSyncImageCount") private var preferredStillImageCount = LipSyncStillEngine.defaultImageCount
     @State private var importing: Importing?
     private struct PreviewSelection: Hashable {
         let sourceID: UUID
@@ -139,8 +139,7 @@ struct LipSyncSheet: View {
         let selection: PreviewSelection
         let singers: [String]
         var selectedClipID: UUID?
-        /// A still's singing faces, in the order of the job's singers.
-        var faceKeys: [String] = []
+        var artwork: ArtworkConfiguration?
     }
 
     @State private var reviewSource: ReviewSource?
@@ -149,8 +148,8 @@ struct LipSyncSheet: View {
     @State private var showingImporter = false
     @State private var confirmingRemoval = false
     @State private var editingStillLinks = false
-    /// Mouths fitted for a picture's face in this sheet, by `faceKey`, reused when only the singers change.
-    @State private var drawn: [String: [Data]] = [:]
+    /// Generated variants can be reused when retiming the same picture in this sheet.
+    @State private var drawn: (take: UUID, artwork: ArtworkConfiguration, frames: [String: Data])?
     @State private var applied = 0
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
@@ -185,9 +184,6 @@ struct LipSyncSheet: View {
     private func faceSpeakers(_ face: CGRect) -> [String] {
         available.isEmpty ? [] : LipSyncSingers.speakers(of: face, among: available, assignment: faceAssignment)
     }
-    private func faceKey(_ face: CGRect) -> String {
-        "\(source?.id.uuidString ?? "")/\(Int(face.minX)),\(Int(face.minY)),\(Int(face.width)),\(Int(face.height))"
-    }
     /// The faces, numbered left to right, that sing a line of `speaker`.
     private func faceNumbers(for speaker: String) -> [Int] {
         sceneFaces.indices.filter { index in
@@ -195,9 +191,16 @@ struct LipSyncSheet: View {
         }.map { $0 + 1 }
     }
 
-    /// The image setup that draws a still's mouths: the storyboard's, or this Mac's when the storyboard draws with Flowcy.
+    /// Prefer the storyboard's image model and fall back to the app settings for reference-based edits.
     private var stillArtwork: ArtworkConfiguration? {
         [studio.board.artworkConfiguration, ArtworkConfiguration.load()].first(where: LipSyncStillEngine.canDraw)
+    }
+
+    private var stillImageCountRange: ClosedRange<Int> { LipSyncStillEngine.imageCountRange(singers: singingFaces.count) }
+
+    private var stillImageCount: Int {
+        let range = stillImageCountRange
+        return min(range.upperBound, max(range.lowerBound, preferredStillImageCount))
     }
 
     var body: some View {
@@ -207,11 +210,12 @@ struct LipSyncSheet: View {
                 singersSection
                 musicSection
                 voiceSection
-                if isStill, let shot, studio.board.hasCurrentMouthSync(shot) {
+                if isStill, let shot, let sync = shot.mouthSync, studio.board.hasCurrentMouthSync(shot) {
                     Section {
                         Button("Stop This Picture Singing", systemImage: "mouth", role: .destructive) { confirmingRemoval = true }
                     } footer: {
-                        Text("The picture sings with mouths painted on \(shot.mouthSync?.singers.isEmpty == false ? "the lines of " + (shot.mouthSync?.singers.map(LipSyncSingers.label).formatted(.list(type: .and)) ?? "") : "the vocals").")
+                        Text(sync.singers.isEmpty ? "Follows the vocals."
+                             : "Follows \(sync.singers.map(LipSyncSingers.label).formatted(.list(type: .and))).")
                     }
                 }
                 if isStill { imageModelSection } else {
@@ -263,8 +267,10 @@ struct LipSyncSheet: View {
         .onDisappear { run.cancel() }
         .onChange(of: voice) { _, voice in LipSyncVocalMemory.setUsesVocals(voice == .vocals, for: musicFile) }
         .onChange(of: run.completed) {
-            if case .still(let result) = run.output, let keys = reviewSource?.faceKeys {
-                for (key, mouths) in zip(keys, result.fitted) { if let mouths { drawn[key] = mouths } }
+            if case .still(let result) = run.output, let source = reviewSource, let artwork = source.artwork {
+                let take = source.selection.sourceID
+                let frames = cachedFrames(for: take, artwork: artwork).merging(result.drawings) { _, current in current }
+                drawn = (take, artwork, frames)
             }
             reviewing = run.output != nil
         }
@@ -293,7 +299,7 @@ struct LipSyncSheet: View {
                 applied += 1
                 if let onApplied { onApplied() } else { dismiss() }
             }
-        } message: { Text("The scene shows its picture without the painted mouths. You can make it sing again later.") }
+        } message: { Text("The scene will return to its original picture.") }
         .alert("Lip Sync", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(error ?? "") }
@@ -326,7 +332,7 @@ struct LipSyncSheet: View {
                 if !isStill {
                     Text("Right-click a face to link a singer. If a face is missing, use Mark a Face. Linked mouths follow their singers’ timed lines.")
                 } else if editingStillLinks || !studio.board.hasCurrentMouthSync(shot) {
-                    Text("Your image model redraws each singing face with a closed, a half-open and an open mouth. Only the mouths are kept and fitted onto the picture, and each moves only on its own singers' lines. The video keeps the scene's camera move and effects. Click a face to choose who it sings for, or mark one the app missed.")
+                    Text("Link a singer to each face that should move, or mark a face the app missed. The image model redraws the full scene for each mouth pose, and the frames play in time with the vocals.")
                 } else if soundtrack != nil {
                     Text("Scene audio · \(StoryboardView.time(shot.start))–\(StoryboardView.time(shot.end))")
                 } else {
@@ -493,24 +499,25 @@ struct LipSyncSheet: View {
 
     private var imageModelSection: some View {
         Section {
-            LabeledContent("Draws the mouths") {
+            Stepper(value: Binding(get: { stillImageCount }, set: { preferredStillImageCount = $0 }), in: stillImageCountRange) {
+                LabeledContent("Images per scene", value: String(stillImageCount))
+            }
+            LabeledContent("Generates frames") {
                 if let artwork = stillArtwork {
                     Text([artwork.provider.rawValue, artwork.model?.name].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
                 } else {
-                    Text("No model that edits pictures").foregroundStyle(.orange)
+                    Text("No image editing model selected").foregroundStyle(.orange)
                 }
             }
             OpenSettingsTabButton(title: "Image Settings…", tab: AppSettingsView.imageTab, systemImage: "paintpalette")
         } header: {
-            Text("Image Model")
+            Text("Image Generation")
         } footer: {
             if stillArtwork == nil {
-                Text("Flowcy draws from text alone. Choose Codex, Vercel AI Gateway or an OpenAI-compatible image model to redraw this picture's mouth.")
+                Text("Pick Codex or another image model that can edit a reference picture.")
                     .foregroundStyle(.orange)
-            } else if !singingFaces.isEmpty, singingFaces.allSatisfy({ drawn[faceKey($0)] != nil }) {
-                Text("The mouths drawn for these faces are reused. Redraw them from the review if they do not look right.")
             } else {
-                Text("Three pictures are drawn with your image model for each singing face that needs new mouths. Choosing other singers afterwards reuses them.")
+                Text("Higher counts add intermediate mouth poses and take longer to generate. Scenes with multiple singers use up to the selected count.")
             }
         }
     }
@@ -592,7 +599,7 @@ struct LipSyncSheet: View {
             case .still(let result):
                 StillLipSyncReview(sync: mouthSync(result, from: reviewSource), soundtrack: selection.soundtrack,
                                    start: selection.start, end: selection.end, discard: discard, redraw: {
-                    drawn = [:]
+                    drawn = nil
                     discard()
                     start()
                 }, apply: apply)
@@ -612,13 +619,13 @@ struct LipSyncSheet: View {
         studio.setSingingFaces(faceAssignment, for: shotID, frameTakeID: source.id)
         if isStill {
             guard let artwork = stillArtwork else { return }
-            reviewSource = ReviewSource(original: source.data, selection: selection, singers: speakers, faceKeys: faces.map(faceKey))
+            reviewSource = ReviewSource(original: source.data, selection: selection, singers: speakers, artwork: artwork)
             let parts = faces.map { face in
                 let names = faceSpeakers(face)
-                return LipSyncStillJob.Singer(face: face, sung: sungRanges(names, in: shot), description: singerDescription(names, in: shot),
-                                              mouths: drawn[faceKey(face)])
+                return LipSyncStillJob.Singer(face: face, sung: sungRanges(names, in: shot), description: singerDescription(names, in: shot))
             }
-            run.start(LipSyncStillJob(image: source.data, audio: audio, start: shot.start, end: shot.end, singers: parts, artwork: artwork))
+            run.start(LipSyncStillJob(image: source.data, audio: audio, start: shot.start, end: shot.end, singers: parts,
+                                      artwork: artwork, imageCount: stillImageCount, cachedFrames: cachedFrames(for: source.id, artwork: artwork)))
             return
         }
         reviewSource = ReviewSource(original: source.data, selection: selection, singers: speakers, selectedClipID: shot.clipTakeID)
@@ -647,8 +654,13 @@ struct LipSyncSheet: View {
         return people.map { "\($0.name): \($0.look)" }.joined(separator: "; ")
     }
 
+    private func cachedFrames(for take: UUID, artwork: ArtworkConfiguration) -> [String: Data] {
+        guard let drawn, drawn.take == take, drawn.artwork == artwork else { return [:] }
+        return drawn.frames
+    }
+
     private func mouthSync(_ result: LipSyncStillResult, from source: ReviewSource) -> VideoStoryboard.MouthSync {
-        VideoStoryboard.MouthSync(frameTakeID: source.selection.sourceID, mouths: result.mouths, fps: result.fps,
+        VideoStoryboard.MouthSync(frameTakeID: source.selection.sourceID, mouths: result.frames, fps: result.fps,
                                   start: result.start, track: result.track, singers: source.singers)
     }
 

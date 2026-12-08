@@ -149,6 +149,14 @@ struct RefinementReference {
         self.saved = saved ?? Saved()
     }
 
+    var canClearHistory: Bool { pendingMessage == nil && !saved.messages.isEmpty }
+
+    func clearHistory() -> Bool {
+        guard canClearHistory else { return false }
+        saved.messages.removeAll()
+        return true
+    }
+
     var draftText: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     var canSend: Bool {
         !draftText.isEmpty || !shots.isEmpty || !images.isEmpty
@@ -232,7 +240,6 @@ struct RefinementReference {
     func updateConversion(of shot: String, percent: Int) {
         guard activeMessageID != nil else { return }
         conversions[shot] = Double(percent) / 100
-        if let call = reply.toolCalls.last(where: { !$0.isComplete && Self.toolName($0) == "set_scene_medium" }) { percents[call.id] = percent }
         advanceEditing()
     }
     /// Shows work the app does after the director's turn as a tool call. Starting another step finishes the one before it.
@@ -316,9 +323,17 @@ struct RefinementReference {
             case "check_video": call.name = "Test render"
             case "set_scene_medium":
                 let id = call.input["id"]?.stringValue
-                let title = scenes.first { $0.id == id }.map { "“\($0.title)”" } ?? "shot"
+                let scene = scenes.first { $0.id == id }
+                let title = scene.map { "“\($0.title)”" } ?? "shot"
                 let medium = call.input["medium"]?.stringValue.flatMap(StoryboardMedium.init(rawValue:))
-                call.name = "Convert \(title)" + (medium.map { " to \($0.label.lowercased())" } ?? "")
+                if scene?.medium == .video, medium == .video, call.input["movement"]?.stringValue?.isEmpty == false {
+                    call.name = "Regenerate \(title)"
+                } else {
+                    call.name = "Convert \(title)" + (medium.map { " to \($0.label.lowercased())" } ?? "")
+                }
+                if !call.isComplete, let id, let fraction = conversions[id] {
+                    call.name += " · \(Int((fraction * 100).rounded()))%"
+                }
             default: call.name = name
             }
             if let percent = percents[call.id] { call.name += " · \(percent)%" }
@@ -359,6 +374,7 @@ struct PreviewDirectorChat: View {
     /// Whether clips start from the scene picture.
     var startsFromFrame = true
     @State private var selectedCharacter: VideoStoryboard.Character?
+    @State private var clearedHistoryNotice: UUID?
     @Environment(\.agentTheme) private var theme
     @State private var focusTrigger: UUID?
     @State private var editingShotID: String?
@@ -370,6 +386,11 @@ struct PreviewDirectorChat: View {
                 Text("Director").font(.headline)
                 Spacer()
                 CharacterDesignChatMenu(cast: designBoard?.cast ?? []) { selectedCharacter = $0 }
+                ClearChatHistoryButton(title: "Clear Video Editor Chat History?",
+                                       message: "This clears the director conversation for this video version.",
+                                       canClear: !isRefining && chat.canClearHistory, notice: $clearedHistoryNotice) {
+                    !isRefining && chat.clearHistory()
+                }
             }
             .padding(.horizontal, 14)
             transcript
@@ -445,6 +466,8 @@ struct PreviewDirectorChat: View {
         }
         .padding(.vertical, 14)
         .background(theme.background)
+        .overlay(alignment: .top) { ChatHistoryClearedNotice(id: $clearedHistoryNotice) }
+        .onChange(of: ObjectIdentifier(chat)) { clearedHistoryNotice = nil }
         .sheet(item: $selectedCharacter) { selected in
             NavigationStack {
                 if let board = designBoard, let person = board.cast.first(where: { $0.name == selected.name }) {
@@ -494,6 +517,46 @@ struct PreviewDirectorChat: View {
             }
         }
         .background(theme.listBackground)
+    }
+}
+
+struct ClearChatHistoryButton: View {
+    let title: LocalizedStringKey
+    let message: LocalizedStringKey
+    let canClear: Bool
+    @Binding var notice: UUID?
+    let clear: () -> Bool
+    @State private var confirming = false
+
+    var body: some View {
+        Button("Clear Chat History…", systemImage: "trash") { confirming = true }
+            .labelStyle(.iconOnly)
+            .help("Clear chat history")
+            .disabled(!canClear)
+            .alert(title, isPresented: $confirming) {
+                Button("Clear History", role: .destructive) {
+                    if clear() { notice = UUID() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text(message) }
+    }
+}
+
+struct ChatHistoryClearedNotice: View {
+    @Binding var id: UUID?
+
+    var body: some View {
+        if let id {
+            Label("Chat history cleared", systemImage: "checkmark.circle.fill")
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 12)
+                .allowsHitTesting(false)
+                .task(id: id) {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    if !Task.isCancelled { self.id = nil }
+                }
+        }
     }
 }
 
