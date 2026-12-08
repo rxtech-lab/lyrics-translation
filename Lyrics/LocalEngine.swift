@@ -180,6 +180,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
     }
 
     enum Origin: Codable, Hashable, Sendable { case builtIn(String), agent(String, Date) }
+    enum ImageFormat: String, Codable, Sendable { case miniMaxH3 }
     enum VideoFormat: String, Codable, Sendable { case miniMaxH3 }
 
     var engine = Engine.stableDiffusion
@@ -189,6 +190,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
     var operations: Set<MediaOperation>
     var inputs: Set<MediaInput>
     var origin: Origin
+    var imageFormat: ImageFormat?
     var videoFormat: VideoFormat?
 
     var isVideo: Bool { operations.contains(.video) }
@@ -208,7 +210,13 @@ struct EngineMapping: Codable, Hashable, Sendable {
         encoder.outputFormatting = .sortedKeys
         var copy = self
         copy.origin = .builtIn("")
-        let data = (try? encoder.encode(copy)) ?? Data()
+        var data = (try? encoder.encode(copy)) ?? Data()
+        // Keep new image recipes stable across launches so their offline checks stay valid.
+        if imageFormat != nil, var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            fields["operations"] = operations.map(\.rawValue).sorted()
+            fields["inputs"] = inputs.map(\.rawValue).sorted()
+            data = (try? JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)) ?? data
+        }
         return SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -267,12 +275,33 @@ struct EngineMapping: Codable, Hashable, Sendable {
 
     struct Known { var variantName: String; var requiredPaths: [String]; var mapping: EngineMapping; var note: String? }
 
+    static func miniMaxH3Image(repo: String, paths: Set<String>) -> Known? {
+        guard repo.caseInsensitiveCompare("Comfy-Org/MiniMax-H3-Image") == .orderedSame else { return nil }
+        let encoder = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+        let vae = "vae/minimax_h3_image_vae_fp16.safetensors"
+        guard paths.contains(encoder), paths.contains(vae),
+              let diffusion = ["int8_convrot", "bf16"].first(where: {
+                  paths.contains("diffusion_models/minimax_h3_image_pruned_\($0).safetensors")
+              }) else { return nil }
+        // The pinned Metal engine crashes in this encoder. Keep diffusion on Metal.
+        let mapping = EngineMapping(
+            components: [.init(flag: .diffusionModel, file: "diffusion_models/minimax_h3_image_pruned_\(diffusion).safetensors"),
+                         .init(flag: .llm, file: encoder), .init(flag: .vae, file: vae)],
+            settings: .init(steps: 6, cfgScale: 1, sampler: "euler", clipOnCPU: true, offloadToCPU: true),
+            operations: [.textToImage, .referenceImage, .refineFrame], inputs: [.referenceImage],
+            origin: .builtIn("MiniMax H3 Image"), imageFormat: .miniMaxH3)
+        let precision = diffusion == "bf16" ? "BF16" : "INT8"
+        return Known(variantName: "MiniMax H3 Image · \(precision)", requiredPaths: mapping.requiredPaths, mapping: mapping,
+                     note: "Includes the diffusion model, text encoder and image VAE for generation and reference editing.")
+    }
+
     static let wanNegative = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
 
     /// Mappings that work without an agent, matched by the exact files a repository publishes.
     static func builtIn(for repository: HubRepository) -> [Known] {
         let paths = Set(repository.files.map(\.path))
         var result: [Known] = []
+        if let h3 = miniMaxH3Image(repo: repository.id, paths: paths) { result.append(h3) }
         for (single, name, steps) in [("flux1-schnell.safetensors", "FLUX.1 schnell", 4), ("flux1-dev.safetensors", "FLUX.1 dev", 28)] where paths.contains(single) {
             let shards = paths.filter { $0.hasPrefix("text_encoder_2/") && $0.hasSuffix(".safetensors") }.sorted()
             guard paths.contains("ae.safetensors"), paths.contains("text_encoder/model.safetensors"), !shards.isEmpty else { continue }
@@ -630,7 +659,9 @@ enum EngineProcess {
         if let problem = blocker(ref, operation, inputs: reference == nil ? [] : [.referenceImage], checking: checking) { throw LocalModelError(problem) }
         let library = LocalModelLibrary.shared
         guard let record = library.record(ref), let mapping = record.mapping, let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
-        let width = max(64, width / 16 * 16), height = max(64, height / 16 * 16)
+        let isMiniMaxH3 = mapping.imageFormat == .miniMaxH3
+        let width = isMiniMaxH3 ? max(64, (width + 31) / 32 * 32) : max(64, width / 16 * 16)
+        let height = isMiniMaxH3 ? max(64, (height + 31) / 32 * 32) : max(64, height / 16 * 16)
         let strength = operation == .refineFrame ? mapping.settings.refineStrength : mapping.settings.referenceStrength
         // The model's identity and revision are part of the key, so another model never reuses this result.
         let key = cacheKey([ref.id, StableDiffusionBuild.version, mapping.fingerprint, operation.rawValue, prompt,
@@ -644,19 +675,28 @@ enum EngineProcess {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
         var arguments = ["-M", "img_gen"] + paths(record, mapping)
-        arguments += ["-p", prompt, "-W", String(width), "-H", String(height), "--steps", String(mapping.settings.steps),
+        let enginePrompt = isMiniMaxH3 && reference != nil && !prompt.contains("<Picture 1>") ? "Edit <Picture 1>. \(prompt)" : prompt
+        arguments += ["-p", enginePrompt, "-W", String(width), "-H", String(height), "--steps", String(mapping.settings.steps),
                       "--cfg-scale", String(mapping.settings.cfgScale), "--seed", String(seed), "-o", work.appending(path: "out.png").path]
         if let sampler = mapping.settings.sampler { arguments += ["--sampling-method", sampler] }
         if let negative = mapping.settings.negativePrompt, !negative.isEmpty { arguments += ["-n", negative] }
         if let shift = mapping.settings.flowShift { arguments += ["--flow-shift", String(shift)] }
         if mapping.settings.clipOnCPU { arguments.append("--clip-on-cpu") }
         if mapping.settings.offloadToCPU { arguments.append("--offload-to-cpu") }
+        if isMiniMaxH3 {
+            arguments += ["--sigmas", "minimax-h3-image", "--rng", "cpu", "--flash-attn", "off,diffusion=on"]
+        }
         if let reference {
             let source = work.appending(path: "reference.png")
-            try LocalFrames.fitted(reference, width: width, height: height).write(to: source)
-            arguments += ["--init-img", source.path, "--strength", String(strength)]
+            if isMiniMaxH3 {
+                try ArtworkPNG.encode(reference, keyGreen: false, requireAlpha: false).write(to: source)
+                arguments += ["--ref-image", source.path]
+            } else {
+                try LocalFrames.fitted(reference, width: width, height: height).write(to: source)
+                arguments += ["--init-img", source.path, "--strength", String(strength)]
+            }
         }
-        if width * height > 1024 * 1024 { arguments.append("--vae-tiling") }
+        if isMiniMaxH3 || width * height > 1024 * 1024 { arguments.append("--vae-tiling") }
         let peak = try await EngineProcess.run(cli, arguments: arguments) { step in
             status("Step \(step.done) of \(step.total) · \(step.rate)")
         }

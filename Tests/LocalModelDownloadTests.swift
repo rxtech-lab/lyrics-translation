@@ -136,6 +136,41 @@ final class LocalModelDownloadTests: XCTestCase {
         XCTAssertNil(reopened.miniMaxH3Package)
     }
 
+    func testReopeningMiniMaxImageMapsExistingFilesAndClearsAgentFailure() throws {
+        let library = library()
+        let paths = ["diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+                     "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                     "vae/minimax_h3_image_vae_fp16.safetensors",
+                     "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors"]
+        let files = paths.enumerated().map { index, path in
+            LocalModelFile(path: path, size: 1, sha256: sha(Data([UInt8(index)])))
+        }
+        try FileManager.default.createDirectory(at: library.blobs, withIntermediateDirectories: true)
+        for (index, file) in files.enumerated() {
+            let url = library.blobURL(file)
+            try Data([UInt8(index)]).write(to: url)
+            try IntegrityMarker.write(url, key: file.integrityKey)
+        }
+        let ref = LocalModelRef(repo: "Comfy-Org/MiniMax-H3-Image", revision: "installed", variant: "Full repository")
+        let legacy = LocalModelRecord(ref: ref, group: .image, title: "MiniMax H3 Image", gated: false, files: files, hasCard: false,
+                                      installed: true, readiness: [.textToImage: .init(state: .failed, key: "previous")],
+                                      mappingBlocker: "The agent could not map these weights.")
+        let index = root.appending(path: "library.json")
+        try JSONEncoder().encode([legacy]).write(to: index)
+
+        let reopened = LocalModelLibrary(root: root)
+        let record = try XCTUnwrap(reopened.record(ref))
+        XCTAssertTrue(record.installed)
+        XCTAssertEqual(record.files, files)
+        XCTAssertNil(record.mappingBlocker)
+        XCTAssertEqual(record.mapping?.imageFormat, .miniMaxH3)
+        XCTAssertTrue(record.readiness.isEmpty)
+        XCTAssertFalse(reopened.isReady(record, .textToImage))
+        let saved = try XCTUnwrap(LocalModelLibrary(root: root).record(ref))
+        XCTAssertEqual(saved.mapping, record.mapping)
+        XCTAssertEqual(saved.mapping?.fingerprint, record.mapping?.fingerprint)
+    }
+
     func testTransferRateExcludesResumedBytesAndResetsAfterRestart() {
         var rate = TransferRate()
         let start = ContinuousClock.now

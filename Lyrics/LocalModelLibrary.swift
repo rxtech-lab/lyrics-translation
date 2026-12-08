@@ -351,9 +351,17 @@ struct ModelFileVerification: Equatable, Sendable {
 
     private func load() {
         records = (try? Data(contentsOf: index)).flatMap { try? JSONDecoder().decode([LocalModelRecord].self, from: $0) } ?? []
-        // Earlier built-in H3 installations retained the Metal encoder setting across app upgrades.
         var migrated = false
         for i in records.indices {
+            if records[i].mapping == nil, records[i].group == .image,
+               let known = EngineMapping.miniMaxH3Image(repo: records[i].ref.repo, paths: Set(records[i].files.map(\.path))) {
+                records[i].mapping = known.mapping
+                records[i].mappingBlocker = nil
+                records[i].readiness.removeAll()
+                migrated = true
+                continue
+            }
+            // Earlier built-in H3 video installations retained their Metal encoder setting.
             guard var mapping = records[i].mapping, mapping.videoFormat == .miniMaxH3,
                   case .builtIn = mapping.origin, !mapping.settings.clipOnCPU else { continue }
             mapping.settings.clipOnCPU = true
