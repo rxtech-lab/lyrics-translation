@@ -1071,7 +1071,7 @@ extension StoryboardPlanningTests {
         chat.apply(.toolCallStarted(id: "read", name: "show_character_design"))
         chat.apply(.toolCallInput(id: "read", input: ["name": "Ari"]))
         chat.apply(.toolCallResult(id: "read", content: "Ari", isError: false))
-        XCTAssertTrue(chat.onlyViewedCharacterDesigns)
+        XCTAssertTrue(chat.onlyReviewed)
         chat.endRefinement(reply: "Ari has two appearances, School days and Later years.", succeeded: true)
         let root = PreviewDirectorChat(chat: PreviewRefinementChat(saved: chat.saved), setting: .constant(AgentSetting(id: "Director")),
                                        isRefining: false, cancelling: false, cancel: {}, send: {}, designBoard: board)

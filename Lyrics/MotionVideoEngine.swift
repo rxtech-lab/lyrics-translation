@@ -149,6 +149,37 @@ final class MotionVideoEngine {
         }
     }
 
+    func renderReviewFrames(project: MotionVideoPreparedProject, frames: [Int]) async throws -> [Data] {
+        let composition = try project.composition()
+        let scale = min(1, 1280 / Double(max(composition.width, composition.height)))
+        let size = try Renderer.pixelSize(width: composition.width, height: composition.height, scale: scale)
+        let cancellation = Cancellation()
+        do {
+            return try await withTaskCancellationHandler {
+                try await Self.work(on: renderQueue) {
+                    var snapshots: [Data] = []
+                    try cancellation.check()
+                    try FramePipeline.run(bundle: project.bundle, composition: composition, frames: frames, props: "{}",
+                                          options: .init(workers: 1, backend: .cpu, scale: scale)) { rendered in
+                        try cancellation.check()
+                        let image = try Self.image(rendered.pixels, width: size.width, height: size.height)
+                        let bytes = NSMutableData()
+                        guard let destination = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else {
+                            throw MotionVideoError.rendering("Cannot encode the screenshot.")
+                        }
+                        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+                        guard CGImageDestinationFinalize(destination) else {
+                            throw MotionVideoError.rendering("Cannot encode the screenshot.")
+                        }
+                        snapshots.append(bytes as Data)
+                    }
+                    return snapshots
+                }
+            } onCancel: { cancellation.cancel() }
+        } catch let error as CancellationError { throw error }
+        catch { throw MotionVideoError.rendering(Self.message(error)) }
+    }
+
     /// Renders scattered frames at half size and lays them out on contact sheets of twelve, in `frames` order.
     func renderSheets(project: MotionVideoPreparedProject, frames: [Int], labels: [String], to directory: URL) async throws -> [URL] {
         let composition = try project.composition()

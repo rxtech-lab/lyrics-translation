@@ -7,6 +7,62 @@ import XCTest
 @testable import LyricStudio
 
 final class StoryboardRenderTests: XCTestCase {
+    @MainActor func testSceneReviewReturnsCurrentDraftImagesOverMCP() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = VideoWorkspace(root: root, probeFrame: 0, locked: [
+            "song.json": #"{"audio":""}"#,
+            "index.tsx": """
+                import React from 'react';
+                import {Composition, registerRoot} from 'remotion';
+                import {Video} from './video';
+                registerRoot(() => <Composition id="Main" component={Video} width={1920} height={1080} fps={4} durationInFrames={8}/>);
+                """
+        ], drawsArtwork: false, artwork: ArtworkConfiguration())
+        defer { workspace.close() }
+        try workspace.restoreLocked()
+        let draft = """
+        import React from 'react';
+        import {useCurrentFrame} from 'remotion';
+        export const Video = () => <div style={{width:1920,height:1080,backgroundColor:useCurrentFrame() < 3 ? '#ff0000' : '#00ff00'}}/>;
+        """
+        try workspace.write(["video.tsx": draft, "storyboard.ts":
+            #"export const storyboard = {"shots":[{"id":"chorus","title":"Chorus","start":0.5,"end":1.25}]};"#])
+        let server = try await workspace.startSceneReview(useStdio: false)
+        guard case .http(let endpoint, _) = server.transport else { return XCTFail("Expected HTTP MCP transport.") }
+        let client = MCPHTTPClient(endpoint: endpoint)
+        let tools = try await client.listTools()
+        XCTAssertEqual(tools.map(\.name), ["review_scene"])
+
+        func screenshots(_ arguments: JSONValue, frames: [Int], channels: [Int]) async throws {
+            let result = try await client.callTool(name: "review_scene", arguments: arguments)
+            let blocks = try XCTUnwrap(result["content"]?.arrayValue)
+            XCTAssertEqual(result["isError"]?.boolValue, false, blocks.first?["text"]?.stringValue ?? "")
+            guard blocks.count == frames.count * 2 else { return XCTFail("Expected a label and image for every frame.") }
+            for (index, frame) in frames.enumerated() {
+                XCTAssertTrue(blocks[index * 2]["text"]?.stringValue?.hasSuffix("(frame \(frame))") == true)
+                let block = blocks[index * 2 + 1]
+                XCTAssertEqual(block["type"]?.stringValue, "image")
+                XCTAssertEqual(block["mimeType"]?.stringValue, "image/jpeg")
+                let encoded = try XCTUnwrap(block["data"]?.stringValue)
+                let data = try XCTUnwrap(Data(base64Encoded: encoded))
+                let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+                let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+                XCTAssertEqual(image.width, 1280)
+                XCTAssertEqual(image.height, 720)
+                try assertColor(image, channel: channels[index], frame: frame, lyricsVisible: false)
+            }
+        }
+
+        try await screenshots([:], frames: [0], channels: [0])
+        try await screenshots(["shot_id": "chorus"], frames: [2, 3, 4], channels: [0, 1, 1])
+        try workspace.write(["video.tsx": draft.replacingOccurrences(of: "#00ff00", with: "#0000ff")])
+        try await screenshots(["timestamps": [1, 0.5, 0.51]], frames: [2, 4], channels: [0, 2])
+        let invalid = try await client.callTool(name: "review_scene", arguments: ["timestamps": [2]])
+        XCTAssertEqual(invalid["isError"]?.boolValue, true)
+        XCTAssertEqual(invalid["content"]?[0]?["type"]?.stringValue, "text")
+    }
+
     @MainActor func testExportResolutionPresetsProduceExpectedMP4Sizes() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -37,6 +93,57 @@ final class StoryboardRenderTests: XCTestCase {
 
     @MainActor func testSavedClipInPreviewAndExport() async throws {
         try await verifySavedStoryboard(mode: .original)
+    }
+
+    @MainActor func testMLXSceneVideoJoinsTwoShotsAndContinuesFromTheCut() async throws {
+        let plan = try MLXSceneVideoPlan(duration: 8, fps: 24, frameStep: 17, frameOffset: 5, frameReserve: 1)
+        XCTAssertEqual(plan.shots.map(\.frames), [96, 96])
+        XCTAssertEqual(plan.shots.map(\.generatedFrames), [107, 107])
+        let boundary = try MLXSceneVideoPlan(duration: 107.0 / 24, fps: 24, frameStep: 17, frameOffset: 5, frameReserve: 1)
+        XCTAssertEqual(boundary.shots.map(\.frames), [107])
+        XCTAssertEqual(boundary.shots.map(\.generatedFrames), [124])
+        let ltx = try MLXSceneVideoPlan(duration: 8.001, fps: 24, frameStep: 8, frameOffset: 1)
+        XCTAssertEqual(ltx.shots.map(\.frames), [97, 96])
+        XCTAssertEqual(ltx.shots.map(\.generatedFrames), [97, 97])
+
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let opening = try LocalFrames.syntheticFrame(layout: 0, width: 128, height: 96)
+        let continuation = try LocalFrames.syntheticFrame(layout: 1, width: 128, height: 96)
+        let expected = try LocalFrames.Samples(png: continuation)
+        var requests: [Int] = []
+        let mp4 = try await EngineVideo.assembleScene(plan, startFrame: opening, continueFromLastFrame: true) { index, shot, frame in
+            requests.append(index)
+            if index == 0 {
+                XCTAssertEqual(frame, opening)
+            } else {
+                let actual = try LocalFrames.Samples(png: XCTUnwrap(frame))
+                XCTAssertLessThan(actual.difference(expected), 0.03)
+            }
+            // Only the last retained frame in shot 1 shows the continuation. Its encoded tail is trimmed.
+            var images = Array(repeating: index == 0 ? opening : continuation, count: shot.generatedFrames)
+            images[shot.frames - 1] = continuation
+            let file = root.appending(path: "fixture-\(index).mp4")
+            let audio = EngineVideo.Soundtrack(sampleRate: 24_000, channels: 1,
+                                               pcm: Data(count: 2_000 * shot.generatedFrames))
+            try EngineVideo.write(.init(frames: images, soundtrack: audio), fps: 24, to: file)
+            return try Data(contentsOf: file)
+        }
+        XCTAssertEqual(requests, [0, 1])
+        let file = root.appending(path: "scene.mp4")
+        try mp4.write(to: file)
+        let asset = AVURLAsset(url: file)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(duration.seconds, 8, accuracy: 0.001)
+        let inspection = try await EngineVideo.inspect(mp4)
+        XCTAssertTrue(inspection.hasAudio)
+        XCTAssertLessThan(inspection.last.difference(expected), 0.03)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceAfter = .zero
+        generator.requestedTimeToleranceBefore = .zero
+        let cut = try await generator.image(at: CMTime(seconds: 4, preferredTimescale: 24)).image
+        XCTAssertLessThan(try LocalFrames.Samples(cut).difference(expected), 0.03)
     }
 
     @MainActor func testPictureOnlyStoryboardInPreviewAndExport() async throws {

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import XCTest
@@ -67,6 +68,41 @@ final class LocalModelLiveTests: XCTestCase {
         XCTAssertEqual(clip.fps, 24, accuracy: 0.1)
         XCTAssertTrue(clip.hasAudio)
         XCTAssertEqual(finalProgress, 99)
+    }
+
+    /// Run with TEST_RUNNER_MINIMAX_MLX_VERIFY_SCENE=1 to generate both shots on the installed model.
+    func testInstalledMiniMaxMLXGeneratesEightSecondScene() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MINIMAX_MLX_VERIFY_SCENE"] == "1")
+        let model = try XCTUnwrap(LocalModelLibrary.shared.records.first {
+            $0.installed && $0.ref.externalMLXPackage?.supportsStudioVideo == true
+        })
+        let start = try LocalFrames.syntheticFrame(layout: 0, width: 256, height: 160)
+        var previousLabel: String?
+        let output = try await LocalGeneration.sceneVideo(
+            model.ref, prompt: "A red ball rolls across a white table. The camera tracks it moving steadily from left to right.",
+            duration: 8, width: 256, height: 160, startFrame: start, showPreview: false
+        ) { progress in
+            if previousLabel != progress.label {
+                print(progress.label)
+                previousLabel = progress.label
+            }
+        }
+        let clip = try await EngineVideo.inspect(output.mp4)
+        XCTAssertEqual(clip.frames, 192)
+        XCTAssertTrue(clip.hasAudio)
+        let file = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try output.mp4.write(to: file)
+        let asset = AVURLAsset(url: file)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let duration = try await track.load(.timeRange).duration
+        XCTAssertEqual(duration.seconds, 8, accuracy: 0.001)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        _ = try await generator.image(at: CMTime(value: 96, timescale: 24))
+        _ = try await generator.image(at: CMTime(value: 191, timescale: 24))
     }
 
     /// Requires the downloaded GGUF package and engine. Run with TEST_RUNNER_MINIMAX_VERIFY_INSTALLED=1.

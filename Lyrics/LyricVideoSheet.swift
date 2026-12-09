@@ -1115,6 +1115,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
             try workspace.write(files)
             try VideoWorkspace.writeAssets(assets, to: workspace.root)
             try workspace.installRefinementReferences(Dictionary(references.map { ($0.filename, $0.data) }, uniquingKeysWith: { first, _ in first }))
+            let reviewTools = try await workspace.startSceneReview(useStdio: setting.provider == "ACP")
             var editorMedia: (images: [MediaOperation: StoryboardImageModel], video: VideoChoice?)?
             if case .revise = request, let current {
                 workspace.characterBoard = song.storyboards.first { $0.id == current.storyboardID }?.snapshot(current.storyboardVersionID)
@@ -1158,6 +1159,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                     do {
                         reply = try await pipeline.ask(setting, prompt, step: "Lyric video", context: agentContext,
                                                        tools: workspace.tools, workingDirectory: workspace.root,
+                                                       mcpTools: (reviewTools, [VideoWorkspace.reviewToolName]),
                                                        permissions: VideoToolPermissions(root: workspace.root.path),
                                                        disallowedTools: Self.blockedTools, idleTimeout: .seconds(Self.directorIdleSeconds),
                                                        toolTimeoutSeconds: workspace.sceneMedia == nil ? nil : Self.sceneToolTimeoutSeconds,
@@ -1172,7 +1174,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                         throw error
                     }
                     if refiningPreview { previewChat.finishDirectorReply() }
-                    if case .revise(_, let queuedShots, _, _) = request, queuedShots.isEmpty, previewChat.onlyViewedCharacterDesigns,
+                    if case .revise(_, let queuedShots, _, _) = request, queuedShots.isEmpty, previewChat.onlyReviewed,
                        workspace.designEdits.isEmpty, workspace.files() == files, try workspace.assets() == assets {
                         previewChat.endRefinement(reply: reply, succeeded: true)
                         return
@@ -1822,16 +1824,21 @@ struct LyricVideoView: DocumentWorkspaceContent {
     }
 
     private static func workspacePrompt(task: String, brief: String, staged: Bool) -> String {
+        let review = """
+        VISUAL REVIEW — Use review_scene to inspect the scenes and cuts as the video draft comes together. Pass shot_id from storyboard.ts to sample a shot's first, middle and last frames, or pass up to three absolute timestamps in seconds to see a lyric or a cut. When refining, capture the affected scenes before editing if the video renders. After editing, request fresh screenshots of the same shots or timestamps and compare what you see. Check framing, layer alignment, clip contents, lyric readability and overlap. Fix issues you find and capture the changed frames again. Run check_video before finishing. Describe what you verified in the screenshots and checks.
+        """
         if staged {
             return """
             \(task)
 
-            WORKSPACE — the video project is your working directory. Use the workspace tools (no shell): list_files, read_file, write_file, edit_file, delete_file, check_video.
+            WORKSPACE — the video project is your working directory. Use the workspace tools (no shell): list_files, read_file, write_file, edit_file, delete_file, review_scene, check_video.
             - src/song.json, src/index.tsx and src/kit.tsx are read-only. Their interfaces are described below.
             - Keep timed word accents in the lettering and small decorations. When the user explicitly requests scene or background shake in a revision, check whether the saved kit supports the lyric-shake effect. If supported, edit the requested shots’ effects in src/storyboard.ts. For older kits, apply the requested movement around Stage during those shots.
             - The first line of src/video.tsx must be the comment: // Style: <short name> — <one sentence describing the lettering>
             - MotionSwift renders inline styles with flex and absolute positioning. Give every row an explicit flexDirection. Use numeric pixels or supported percentages, one gradient per element, and two stacked copies clipped with `clipPath: 'inset(...)'` for a text wipe. Avoid CSS grid, stylesheets, CSS animations, DOM measurements, text stroke, backgroundClip: 'text', and clip paths that leave nothing visible.
-            - Write the files, call check_video, look at the contact sheets if you can open images, fix what you find and check again until it returns OK. Then reply with one sentence.
+            - Reply with one sentence after visual review and a successful check_video.
+
+            \(review)
 
             \(brief)
             """
@@ -1839,15 +1846,17 @@ struct LyricVideoView: DocumentWorkspaceContent {
         return """
         \(task)
 
-        WORKSPACE — the video project is your working directory. Use the workspace tools (no shell): list_files, read_file, write_file, edit_file, delete_file, import_image, check_video. For artwork also use the generate_image workspace tool, which saves PNGs directly to public/scenes/. The host routes generate_image to the configured Codex, Vercel AI Gateway or OpenAI-compatible provider. Never request credentials from the user or invoke a separate API/CLI yourself. If generation fails, report the tool error so the user can adjust Artwork Settings.
+        WORKSPACE — the video project is your working directory. Use the workspace tools (no shell): list_files, read_file, write_file, edit_file, delete_file, import_image, review_scene, check_video. For artwork also use the generate_image workspace tool, which saves PNGs directly to public/scenes/. The host routes generate_image to the configured Codex, Vercel AI Gateway or OpenAI-compatible provider. Never request credentials from the user or invoke a separate API/CLI yourself. If generation fails, report the tool error so the user can adjust Artwork Settings.
         - src/song.json (read-only) holds the timing data described below. Its shape and every lyric are already in this brief, so do not read it; just import it. src/index.tsx (read-only) registers the composition and scales your 1920×1080 design.
         - src/video.tsx must export the root component `Video`. Its first line must be the comment: // Style: <short name> — <one sentence describing the look>
         - Split the work into files when it helps (e.g. src/parts/Lyrics.tsx, src/parts/Background.tsx, src/theme.ts) and import them relatively.
         - MotionSwift renders inline styles with flex and absolute positioning. Use numeric pixels or supported percentages, a single gradient per layer, inline text colors, and two stacked copies clipped with `clipPath: 'inset(...)'` for a text wipe. Avoid CSS grid, stylesheets, CSS animations, DOM measurements, text stroke and `backgroundClip: 'text'`. Use SVG only for supported shapes and paths. Keep fonts system-installed and use Img with staticFile for raster artwork.
         - public/scenes/ holds generated raster layers and is preserved with the saved video. list_files lists these assets; reuse them when revising or repairing instead of regenerating unchanged art. Never embed base64 in source files or use absolute filesystem paths in React.
-        - Work in steps: plan lyric-driven scenes, generate/import their layers when the theme calls for illustration, write the files, call check_video, fix problems with edit_file, and call check_video again until it returns OK.
-        - Before marking the style finished, review the final source files yourself. A successful check_video is a technical check, not proof of smooth animation. Audit every line transition for camera pose/origin resets, discontinuous transforms, layout reflow, spring overshoot, overlapping entrances/exits and clipping at maximum zoom. Trace the formulas immediately before, at and after line boundaries, including the shortest and longest lines, overlapping singers and section changes. Confirm prominent lyric framing around 75% of the screen width and readable subtitles. Fix any issues and rerun check_video after edits. Only then reply briefly with the style and what you reviewed; do not claim visual playback review when tools only permitted source inspection.
+        - Plan lyric-driven scenes, generate or import layers when the theme calls for illustration, and write the composition.
+        - Audit every line transition for camera pose/origin resets, discontinuous transforms, layout reflow, spring overshoot, overlapping entrances/exits and clipping at maximum zoom. Trace the formulas immediately before, at and after line boundaries, including the shortest and longest lines, overlapping singers and section changes. Confirm prominent lyric framing around 75% of the screen width and readable subtitles. Reply briefly with the style and what you reviewed.
         - For layered videos, also audit the start, middle and end of each scene: confirm independent layer transforms actually change over time, local character/environment motion and animated decorations are implemented, and motion continues during instrumentals. Check combined camera/layer transforms for exposed edges, detached cutouts and decorations obscuring lyrics or faces. A moving camera or crossfading stills alone does not satisfy the layered animation requirement.
+
+        \(review)
 
         \(brief)
         """

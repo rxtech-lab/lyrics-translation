@@ -291,14 +291,9 @@ extension Song {
     private func localClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, model: LocalModelRef,
                            onPercent: @escaping (Int) -> Void,
                            progress: @escaping @MainActor (String) -> Void) async throws -> (String, Data) {
-        let record = LocalModelLibrary.shared.record(model)
-        let fps = record?.videoFrameRate ?? 16
-        let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
-        let startFrame = record?.acceptsVideoStartFrame == true ? shot.frame : nil
         defer { onLocalClipProgress?(nil) }
-        let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480,
-                                                   frames: frames, fps: fps, startFrame: startFrame,
-                                                   showPreview: onLocalClipProgress != nil) { update in
+        let clip = try await LocalGeneration.sceneVideo(model, prompt: board.clipGenerationPrompt(shot), duration: shot.end - shot.start,
+                                                        startFrame: shot.frame, showPreview: onLocalClipProgress != nil) { update in
             progress(update.label)
             onPercent(update.clipPercent)
             onLocalClipProgress?(update)

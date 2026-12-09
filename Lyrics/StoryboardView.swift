@@ -1,5 +1,6 @@
 import AVKit
 import AgentChatUI
+import ImageIO
 import RxAgentSDK
 import SwiftUI
 import UniformTypeIdentifiers
@@ -55,37 +56,7 @@ struct StoryboardView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            Group {
-                if let agent = studio.agent {
-                    AgentChatView(agent: agent, draft: $directorDraft, row: { item in
-                        CharacterDesignChatRow(item: item, cast: studio.board.cast) { chatCharacter = $0 }
-                    }) {
-                        CharacterDesignChatMenu(cast: studio.board.cast) { chatCharacter = $0 }.labelStyle(.iconOnly)
-                        DirectorModelMenu(setting: $director).disabled(studio.isPlanning)
-                        ClearChatHistoryButton(
-                            title: studio.board.needsDesignReview ? "Clear Character Design Chat History?" : "Clear Storyboard Chat History?",
-                            message: "This clears the shared director conversation for the storyboard and its character design review.",
-                            canClear: studio.canClearChatHistory, notice: $clearedHistoryNotice
-                        ) { studio.clearChatHistory(director) }
-                    }
-                    .agentToolbar(.hidden)
-                    .onChange(of: director.model) { _, model in agent.model = model.isEmpty ? nil : model }
-                } else if let failure = studio.connectionFailure {
-                    ContentUnavailableView {
-                        Label("Director Unavailable", systemImage: "exclamationmark.bubble")
-                    } description: {
-                        Text(failure)
-                    } actions: {
-                        DirectorModelMenu(setting: $director)
-                        Button("Reconnect") { studio.open(director) }
-                    }
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .frame(width: 370)
-            .overlay(alignment: .top) { ChatHistoryClearedNotice(id: $clearedHistoryNotice) }
-            .onChange(of: [director.clientSelectionID, director.executable, director.arguments]) { studio.open(director) }
+            directorChat
         }
         .overlay(alignment: .bottomLeading) { status.padding(20) }
         .overlay(alignment: .top) {
@@ -158,6 +129,51 @@ struct StoryboardView: View {
         .alert("Storyboard", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(studio.error ?? "") }
+    }
+
+    private var directorChat: some View {
+        VStack(spacing: 0) {
+            Group {
+                if let agent = studio.agent {
+                    AgentChatView(agent: agent, draft: $directorDraft, row: { item in
+                        CharacterDesignChatRow(item: item, cast: studio.board.cast) { chatCharacter = $0 }
+                    }) {
+                        DirectorModelMenu(setting: $director).disabled(studio.isPlanning)
+                    }
+                    .agentToolbar(.hidden)
+                    .onChange(of: director.model) { _, model in agent.model = model.isEmpty ? nil : model }
+                } else if let failure = studio.connectionFailure {
+                    ContentUnavailableView {
+                        Label("Director Unavailable", systemImage: "exclamationmark.bubble")
+                    } description: {
+                        Text(failure)
+                    } actions: {
+                        DirectorModelMenu(setting: $director)
+                        Button("Reconnect") { studio.open(director) }
+                    }
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                // Floats above the transcript so the composer only holds message controls.
+                HStack(alignment: .center) {
+                    CharacterDesignChatMenu(cast: studio.board.cast) { chatCharacter = $0 }
+                    Spacer(minLength: 8)
+                    NewChatButton(
+                        title: studio.board.needsDesignReview ? "Clear Character Design Chat History?" : "Clear Storyboard Chat History?",
+                        message: "This clears the shared director conversation for the storyboard and its character design review.",
+                        canClear: studio.canClearChatHistory, notice: $clearedHistoryNotice
+                    ) { studio.clearChatHistory(director) }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+            }
+            .overlay(alignment: .top) { ChatHistoryClearedNotice(id: $clearedHistoryNotice) }
+        }
+        .frame(width: 370)
+        .onChange(of: [director.clientSelectionID, director.executable, director.arguments]) { studio.open(director) }
     }
 
     static func time(_ seconds: Double) -> String { "\(Int(seconds) / 60):\(String(format: "%02d", Int(seconds) % 60))" }
@@ -474,14 +490,137 @@ struct CharacterDesignChatMenu: View {
     let cast: [VideoStoryboard.Character]
     let open: (VideoStoryboard.Character) -> Void
 
+    @State private var showingCast = false
+    private static let stackLimit = 4
+
     var body: some View {
         if !cast.isEmpty {
-            Menu {
-                ForEach(cast) { person in Button(person.name) { open(person) } }
-            } label: { Label("Character Designs", systemImage: "person.text.rectangle") }
+            Button { showingCast = true } label: {
+                HStack(spacing: 8) {
+                    HStack(spacing: -8) {
+                        ForEach(cast.prefix(Self.stackLimit)) { person in
+                            CharacterAvatar(person: person, size: 24)
+                                .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                        }
+                        if cast.count > Self.stackLimit {
+                            Text("+\(cast.count - Self.stackLimit)")
+                                .font(.caption2.weight(.semibold)).monospacedDigit()
+                                .frame(width: 24, height: 24)
+                                .background(.quaternary, in: Circle())
+                                .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                        }
+                    }
+                    Text(cast.count == 1 ? "1 Character" : "\(cast.count) Characters")
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.leading, 4).padding(.trailing, 6)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
             .fixedSize()
-            .help("Open a character design sheet")
+            .help("View character designs")
+            .accessibilityLabel("Character Designs")
+            .popover(isPresented: $showingCast, arrowEdge: .bottom) {
+                CharacterCastPicker(cast: cast) { person in
+                    showingCast = false
+                    open(person)
+                }
+            }
         }
+    }
+}
+
+/// The cast with their portraits; picking one opens that character's design.
+private struct CharacterCastPicker: View {
+    let cast: [VideoStoryboard.Character]
+    let pick: (VideoStoryboard.Character) -> Void
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Character Designs").font(.headline).padding(.horizontal, 8).padding(.top, 4)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(cast) { person in
+                        Button { pick(person) } label: {
+                            HStack(spacing: 10) {
+                                CharacterAvatar(person: person, size: 40)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(person.name).font(.body.weight(.medium)).lineLimit(1)
+                                    Text(person.look).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }
+                            .padding(8)
+                            .background(hovered == person.name ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovered = $0 ? person.name : (hovered == person.name ? nil : hovered) }
+                        .accessibilityIdentifier("chat-character-design-picker-\(person.name)")
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .padding(8)
+        .frame(width: 300)
+        .frame(maxHeight: 420)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A round crop of the character's turnaround, or their initial while it is still being drawn.
+struct CharacterAvatar: View {
+    let person: VideoStoryboard.Character
+    let size: CGFloat
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            Circle().fill(Self.tint(for: person.name).gradient)
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                Text(person.name.prefix(1).uppercased())
+                    .font(.system(size: size * 0.45, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
+        .task(id: "\(person.portraitKey ?? "")-\(person.portrait?.count ?? 0)-\(size)") {
+            image = await Self.thumbnail(person.portrait ?? person.detailSheet, size: size)
+        }
+    }
+
+    private static func tint(for name: String) -> Color {
+        let palette: [Color] = [.indigo, .teal, .orange, .pink, .purple, .blue, .mint, .brown]
+        return palette[Int(name.unicodeScalars.reduce(0) { $0 &+ $1.value } % UInt32(palette.count))]
+    }
+
+    /// Turnarounds lay out several views side by side, so the crop keeps the first (front) view's head.
+    private static func thumbnail(_ data: Data?, size: CGFloat) async -> NSImage? {
+        guard let data else { return nil }
+        return await Task.detached(priority: .utility) { () -> NSImage? in
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let full = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceThumbnailMaxPixelSize: max(size * 12, 256),
+                  ] as CFDictionary) else { return nil }
+            let width = CGFloat(full.width), height = CGFloat(full.height)
+            // A wide sheet holds several poses; take a square from the left pose's upper body.
+            let side = width > height * 1.3 ? min(height * 0.5, width / 4) : min(width, height)
+            let originX = width > height * 1.3 ? max(0, width / 8 - side / 2) : (width - side) / 2
+            let crop = CGRect(x: originX, y: height * 0.04, width: side, height: side).integral
+            guard let cropped = full.cropping(to: crop) else { return nil }
+            return NSImage(cgImage: cropped, size: NSSize(width: size, height: size))
+        }.value
     }
 }
 
