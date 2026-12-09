@@ -544,11 +544,13 @@ enum SafetensorsFile {
 /// Denoising advances the entire clip together. Frame counts become available during export.
 struct LocalClipProgress: Sendable {
     enum Phase: Sendable {
-        case preparing(steps: Int), sampling(done: Int, total: Int), decoding, encoding, saving(done: Int), finishing
+        case preparing(steps: Int), sampling(done: Int, total: Int), decoding, encoding, saving(done: Int), finishing, joining
     }
     var phase: Phase
     var frames: Int
     var picture: Data?
+    var shot = 1
+    var shots = 1
 
     var phaseFraction: Double? {
         switch phase {
@@ -560,23 +562,55 @@ struct LocalClipProgress: Sendable {
 
     /// Denoising and writing frames report separate counters. Keep the clip's progress moving forward between them.
     var clipPercent: Int {
-        switch phase {
+        let percent = switch phase {
         case .preparing: 0
         case .sampling: Int((phaseFraction ?? 0) * 80)
         case .decoding, .encoding: 80
         case .saving: 80 + Int((phaseFraction ?? 0) * 19)
-        case .finishing: 99
+        case .finishing, .joining: 99
         }
+        return ((shot - 1) * 100 + percent) / shots
     }
 
     var label: String {
-        switch phase {
+        let detail = switch phase {
         case let .preparing(steps): "Preparing \(frames) frames · 0/\(steps) steps"
         case let .sampling(done, total): "Denoising \(done * 100 / total)% · Step \(done)/\(total) · \(frames) frames"
         case .decoding: "Decoding \(frames) frames"
         case .encoding: "Preparing \(frames) frames for MP4"
         case let .saving(done): "Saving frame \(done)/\(frames)"
         case .finishing: "Finalizing \(frames)-frame clip"
+        case .joining: "Joining \(shots) shots"
+        }
+        if case .joining = phase { return detail }
+        return shots > 1 ? "Shot \(shot) of \(shots) · \(detail)" : detail
+    }
+}
+
+/// Divide the timeline evenly, then round each generation request up to the model's frame grid.
+struct MLXSceneVideoPlan {
+    struct Shot {
+        let frames: Int
+        let generatedFrames: Int
+    }
+
+    let fps: Int
+    let shots: [Shot]
+
+    init(duration: Double, fps: Int, frameStep: Int, frameOffset: Int, frameReserve: Int = 0) throws {
+        guard fps > 0, let frames = Int(exactly: (duration * Double(fps)).rounded(.up)), frames > 0 else {
+            throw LocalModelError("The scene needs a positive video duration.")
+        }
+        self.fps = fps
+        func aligned(_ requested: Int) -> Int {
+            (requested - frameOffset + frameStep - 1) / frameStep * frameStep + frameOffset
+        }
+        // Keep each MLX request around five seconds at the model's own frame rate.
+        let maximumFrames = aligned(5 * fps) - frameReserve
+        let count = (frames - 1) / maximumFrames + 1
+        shots = (0..<count).map { index in
+            let kept = frames / count + (index < frames % count ? 1 : 0)
+            return Shot(frames: kept, generatedFrames: aligned(max(9, kept + frameReserve)))
         }
     }
 }
@@ -853,6 +887,49 @@ enum EngineProcess {
     nonisolated static func frameCount(_ frames: Int, step: Int) -> Int {
         let step = max(1, step)
         return max(1, (frames - 1 + step / 2) / step * step + 1)
+    }
+
+    static func sceneVideo(_ ref: LocalModelRef, prompt: String, duration: Double,
+                           width: Int = 832, height: Int = 480, startFrame: Data?,
+                           showPreview: Bool, progress: @escaping @MainActor (LocalClipProgress) -> Void) async throws -> Clip {
+        let record = LocalModelLibrary.shared.record(ref)
+        let fps = record?.videoFrameRate ?? 16
+        let openingFrame = record?.acceptsVideoStartFrame == true ? startFrame : nil
+        let mapping = record?.mapping
+        let isMiniMaxMLX = ref.externalMLXPackage?.supportsStudioVideo == true
+        guard isMiniMaxMLX || mapping?.engine == .mlx else {
+            let frames = Int(min(81, max(9, duration * Double(fps))))
+            return try await video(ref, prompt: prompt, width: width, height: height, frames: frames, fps: fps,
+                                   startFrame: openingFrame, showPreview: showPreview, progress: progress)
+        }
+        let step = isMiniMaxMLX ? 17 : max(1, mapping?.mlx?.recipe.temporalStep ?? mapping?.settings.frameStep ?? 1)
+        // The external MiniMax runtime can emit one fewer frame than its requested count.
+        let plan = try MLXSceneVideoPlan(duration: duration, fps: fps, frameStep: step,
+                                        frameOffset: isMiniMaxMLX ? 5 : 1, frameReserve: isMiniMaxMLX ? 1 : 0)
+        let count = plan.shots.count
+        var peakMemory: UInt64 = 0
+        let mp4 = try await EngineVideo.assembleScene(plan, startFrame: openingFrame,
+                                                      continueFromLastFrame: record?.acceptsVideoStartFrame == true,
+                                                      willJoin: {
+            if count > 1 { progress(.init(phase: .joining, frames: 0, shot: count, shots: count)) }
+        }) { index, shot, frame in
+            var shotPrompt = prompt
+            if count > 1 {
+                let direction = index == 0 ? "Begin the scene's action." : "Continue the action from the previous shot."
+                shotPrompt = "Shot \(index + 1) of \(count). \(direction) Keep the same characters, setting, lighting, and visual style.\n\(prompt)"
+            }
+            let clip = try await video(ref, prompt: shotPrompt, width: width, height: height, frames: shot.generatedFrames, fps: fps,
+                                       seed: 42 + index, startFrame: frame, showPreview: showPreview) { update in
+                var update = update
+                update.shot = index + 1
+                update.shots = count
+                if showPreview, update.picture == nil { update.picture = frame }
+                progress(update)
+            }
+            peakMemory = max(peakMemory, clip.peakMemory)
+            return clip.mp4
+        }
+        return Clip(mp4: mp4, peakMemory: peakMemory)
     }
 
     static func video(_ ref: LocalModelRef, prompt: String, width: Int, height: Int, frames: Int, fps: Int? = nil, seed: Int = 42,

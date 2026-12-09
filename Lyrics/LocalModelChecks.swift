@@ -404,6 +404,75 @@ enum EngineVideo {
         return sample
     }
 
+    /// Build one scene asset from sequential local shots, including any generated soundtrack.
+    @MainActor static func assembleScene(_ plan: MLXSceneVideoPlan, startFrame: Data?, continueFromLastFrame: Bool,
+                                         willJoin: () -> Void = {},
+                                         generate: (Int, MLXSceneVideoPlan.Shot, Data?) async throws -> Data) async throws -> Data {
+        let work = FileManager.default.temporaryDirectory.appending(path: "LyricScene-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+
+        let composition = AVMutableComposition()
+        let fps = CMTimeScale(plan.fps)
+        guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw LocalModelError("Could not create the scene's video track.")
+        }
+        var audio: AVMutableCompositionTrack?
+        var position = CMTime.zero
+        var frame = startFrame
+        for (index, shot) in plan.shots.enumerated() {
+            try Task.checkCancellation()
+            let data = try await generate(index, shot, frame)
+            try Task.checkCancellation()
+            let file = work.appending(path: "shot-\(index).mp4")
+            try data.write(to: file)
+            let asset = AVURLAsset(url: file)
+            let duration = CMTime(value: Int64(shot.frames), timescale: fps)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                throw LocalModelError("Shot \(index + 1) has no video track.")
+            }
+            let available = try await track.load(.timeRange)
+            guard available.duration >= duration else {
+                throw LocalModelError("Shot \(index + 1) is shorter than its part of the scene.")
+            }
+            let range = CMTimeRange(start: available.start, duration: duration)
+            if index == 0 { video.preferredTransform = try await track.load(.preferredTransform) }
+            try video.insertTimeRange(range, of: track, at: position)
+            if let sound = try await asset.loadTracks(withMediaType: .audio).first {
+                let audible = range.intersection(try await sound.load(.timeRange))
+                if audible.isValid, !audible.isEmpty {
+                    if audio == nil { audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) }
+                    guard let audio else { throw LocalModelError("Could not create the scene's audio track.") }
+                    try audio.insertTimeRange(audible, of: sound, at: position + (audible.start - range.start))
+                }
+            }
+            position = position + duration
+
+            if continueFromLastFrame, index + 1 < plan.shots.count {
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                let lastTime = range.end - CMTime(value: 1, timescale: fps)
+                frame = try await LocalFrames.png(generator.image(at: lastTime).image)
+            }
+        }
+        try Task.checkCancellation()
+        willJoin()
+        let output = work.appending(path: "scene.mp4")
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw LocalModelError("Could not assemble the scene's video.")
+        }
+        try await session.export(to: output, as: .mp4)
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: output)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first,
+              try await track.load(.timeRange).duration >= position else {
+            throw LocalModelError("The assembled video does not cover the whole scene.")
+        }
+        return try Data(contentsOf: output)
+    }
+
     /// What the app reads back from a clip: decoded size, frame count, rate, and samples of its frames.
     struct Inspection: Sendable {
         var width: Int; var height: Int; var frames: Int; var fps: Double

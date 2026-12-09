@@ -1475,13 +1475,9 @@ import SwiftUI
                 localClipProgress[shot.id] = nil
             }
             do {
-                let fps = record?.videoFrameRate ?? 16
-                // Measured clip limits are not known for every model; five seconds is the longest the built-in Wan mapping is tested at.
-                let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
                 let id = shot.id
-                let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480, frames: frames, fps: fps,
-                                                           startFrame: startsFromFrame && board.drawsFrames ? shot.frame : nil,
-                                                           showPreview: true) { update in
+                let clip = try await LocalGeneration.sceneVideo(model, prompt: board.clipGenerationPrompt(shot), duration: shot.end - shot.start,
+                                                                startFrame: board.drawsFrames ? shot.frame : nil, showPreview: true) { update in
                     self.progressText[id] = update.label
                     self.localClipProgress[id] = update
                 }

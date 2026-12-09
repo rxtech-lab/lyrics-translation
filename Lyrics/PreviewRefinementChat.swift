@@ -216,7 +216,8 @@ struct RefinementReference {
             }
         case .toolCallResult(let id, let content, let isError):
             updateCall("\(turn)-\(id)") {
-                $0.result = String(content.prefix(Self.textLimit))
+                let reviewed = Self.toolName($0) == VideoWorkspace.reviewToolName && !isError
+                $0.result = reviewed ? "Scene screenshots rendered." : String(content.prefix(Self.textLimit))
                 $0.isError = isError
                 if !isError, Self.toolName($0) == "set_scene_medium", let shot = $0.input["id"]?.stringValue { conversions[shot] = 1 }
             }
@@ -224,10 +225,11 @@ struct RefinementReference {
         default: break
         }
     }
-    var onlyViewedCharacterDesigns: Bool {
+    var onlyReviewed: Bool {
         let calls = reply.toolCalls
-        let reads: Set<String> = ["show_character_design", "list_files", "read_file", "read_latest_lyrics", "check_video"]
-        return calls.contains { Self.toolName($0) == "show_character_design" && $0.isComplete && !$0.isError } &&
+        let reviews: Set<String> = ["show_character_design", VideoWorkspace.reviewToolName]
+        let reads = reviews.union(["list_files", "read_file", "read_latest_lyrics", "check_video"])
+        return calls.contains { reviews.contains(Self.toolName($0)) && $0.isComplete && !$0.isError } &&
             calls.allSatisfy { reads.contains(Self.toolName($0)) }
     }
 
@@ -320,6 +322,7 @@ struct RefinementReference {
             case "import_image": call.name = "Import \(asset)"
             case "read_latest_lyrics": call.name = "Read latest lyrics and translations"
             case "refresh_video_lyrics": call.name = "Refresh video lyrics and translations"
+            case VideoWorkspace.reviewToolName: call.name = "Review scene screenshots"
             case "check_video": call.name = "Test render"
             case "set_scene_medium":
                 let id = call.input["id"]?.stringValue
@@ -386,9 +389,9 @@ struct PreviewDirectorChat: View {
                 Text("Director").font(.headline)
                 Spacer()
                 CharacterDesignChatMenu(cast: designBoard?.cast ?? []) { selectedCharacter = $0 }
-                ClearChatHistoryButton(title: "Clear Video Editor Chat History?",
-                                       message: "This clears the director conversation for this video version.",
-                                       canClear: !isRefining && chat.canClearHistory, notice: $clearedHistoryNotice) {
+                NewChatButton(title: "Clear Video Editor Chat History?",
+                              message: "This clears the director conversation for this video version.",
+                              canClear: !isRefining && chat.canClearHistory, notice: $clearedHistoryNotice) {
                     !isRefining && chat.clearHistory()
                 }
             }
@@ -520,7 +523,7 @@ struct PreviewDirectorChat: View {
     }
 }
 
-struct ClearChatHistoryButton: View {
+struct NewChatButton: View {
     let title: LocalizedStringKey
     let message: LocalizedStringKey
     let canClear: Bool
@@ -529,9 +532,14 @@ struct ClearChatHistoryButton: View {
     @State private var confirming = false
 
     var body: some View {
-        Button("Clear Chat History…", systemImage: "trash") { confirming = true }
+        Button("New Chat", systemImage: "square.and.pencil") { confirming = true }
             .labelStyle(.iconOnly)
-            .help("Clear chat history")
+            .font(.system(size: 14, weight: .medium))
+            .frame(width: 22, height: 22)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
+            .help("New Chat")
             .disabled(!canClear)
             .alert(title, isPresented: $confirming) {
                 Button("Clear History", role: .destructive) {

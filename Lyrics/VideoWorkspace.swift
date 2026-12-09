@@ -7,7 +7,9 @@ import RxAgentSDK
 /// Layout: `src/index.tsx` (app entry) and `src/song.json` (timings) belong to the app; everything else under
 /// `src/` belongs to the agent, with `src/video.tsx` exporting the root `Video` component.
 @MainActor final class VideoWorkspace {
-    nonisolated static let toolNames: Set<String> = Set(["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video"]).union(CharacterDesignTools.names)
+    nonisolated static let reviewToolName = "review_scene"
+    nonisolated static let reviewServerName = "lyric-video-review"
+    nonisolated static let toolNames: Set<String> = Set(["list_files", "read_file", "write_file", "edit_file", "delete_file", "import_image", "generate_image", "set_scene_medium", "read_latest_lyrics", "refresh_video_lyrics", "check_video", reviewToolName]).union(CharacterDesignTools.names)
     static let reserved: Set<String> = ["index.tsx", "song.json"]
     static let extensions: Set<String> = ["tsx", "ts", "jsx", "js", "css"]
     private static let maxFileSize = 200_000, maxFiles = 24
@@ -80,6 +82,10 @@ import RxAgentSDK
 
     private var generatingImage = false
     private var imageTask: Task<Data, Error>?
+    private var isRendering = false
+    private var screenshotTask: Task<[Data], Error>?
+    private let reviewServer = LoopbackHTTPServer()
+    private let reviewPath = "/mcp/\(UUID().uuidString)"
     private var closed = false
 
     init(root: URL, probeFrame: Int, moments: [Moment] = [], locked: [String: String] = [:], drawsArtwork: Bool = true,
@@ -92,7 +98,14 @@ import RxAgentSDK
         artist = VideoArtist(artwork)
     }
 
-    func close() { closed = true; conversion?.cancel(); imageTask?.cancel(); engine.closeAll() }
+    func close() {
+        closed = true
+        conversion?.cancel()
+        imageTask?.cancel()
+        screenshotTask?.cancel()
+        engine.closeAll()
+        Task { [reviewServer] in await reviewServer.stop() }
+    }
 
     /// Agent-owned files keyed by path relative to src/.
     func files() -> [String: String] {
@@ -293,10 +306,15 @@ import RxAgentSDK
 
     /// Compiles the project, then renders a frame inside the first sung line and every requested moment; nil means it passed.
     func check() async -> String? {
+        guard !closed else { return "The video workspace is closed." }
+        guard !isRendering else { return "Wait for the current render to finish." }
         checks += 1
-        engine.close(projectURL: root)
+        isRendering = true
+        defer {
+            engine.close(projectURL: root)
+            isRendering = false
+        }
         do {
-            try restoreLocked()
             if let lyricRefreshFailure { return "Retry refresh_video_lyrics to finish the lyric update. \(lyricRefreshFailure)" }
             if conversion != nil { return "Wait for the shot conversion to finish." }
             if let failure = conversionFailures.first { return "Shot \(failure.key): \(failure.value)" }
@@ -309,12 +327,8 @@ import RxAgentSDK
                     return "Shot \(id) must use the requested \(medium.label) medium."
                 }
             }
-            guard FileManager.default.fileExists(atPath: src.appendingPathComponent("video.tsx").path) else {
-                return "src/video.tsx does not exist. Create it and export the root component: export const Video = () => …"
-            }
-            let project = try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx")
-            let compositions = try await engine.compositions(in: project)
-            guard let main = compositions.first(where: { $0.id == "Main" }) else { return "No composition was registered." }
+            let project = try await prepareVideo()
+            let main = try project.composition()
             try await engine.renderStill(project: project, frame: min(probeFrame, main.durationInFrames - 1),
                                          to: root.appendingPathComponent("probe.png"))
             if locked["kit.tsx"] != nil, !files().contains(where: { $0.key != "kit.tsx" && $0.value.contains("<Stage") }) {
@@ -323,11 +337,83 @@ import RxAgentSDK
             if !moments.isEmpty {
                 sheets = try await engine.renderSheets(project: project, frames: moments.map(\.frame), labels: moments.map(\.label), to: root)
             }
-            engine.close(projectURL: root)
             return nil
         } catch {
-            engine.close(projectURL: root)
             return error.localizedDescription
+        }
+    }
+
+    private func prepareVideo() async throws -> MotionVideoPreparedProject {
+        try restoreLocked()
+        guard FileManager.default.fileExists(atPath: src.appendingPathComponent("video.tsx").path) else {
+            throw MotionVideoError.compilation("src/video.tsx does not exist. Create it and export the root component: export const Video = () => …")
+        }
+        return try await engine.prepare(projectURL: root, entryPoint: "src/index.tsx")
+    }
+
+    private func reviewScene(_ arguments: JSONValue) async throws -> [JSONValue] {
+        guard !closed else { throw CancellationError() }
+        guard !isRendering, !isConvertingScene else {
+            throw MotionVideoError.rendering("Wait for the current render or scene conversion to finish.")
+        }
+        guard let input = arguments.objectValue, input.keys.allSatisfy({ $0 == "shot_id" || $0 == "timestamps" }),
+              input.count <= 1 else {
+            throw MotionVideoError.rendering("Provide either shot_id or timestamps, or omit both to review the default frame.")
+        }
+        isRendering = true
+        defer {
+            engine.close(projectURL: root)
+            isRendering = false
+            screenshotTask = nil
+        }
+        onActivity?("Rendering scene screenshots…")
+        let project = try await prepareVideo()
+        let main = try project.composition()
+        let last = main.durationInFrames - 1
+        guard last >= 0, main.fps.isFinite, main.fps > 0 else {
+            throw MotionVideoError.rendering("The video has no frames to review.")
+        }
+
+        let frames: [Int]
+        let label: String
+        if let shotID = input["shot_id"] {
+            let source = try? String(contentsOf: src.appendingPathComponent("storyboard.ts"), encoding: .utf8)
+            guard let id = shotID.stringValue, let shot = PreviewScenePlan(source)?.scenes.first(where: { $0.id == id }) else {
+                throw MotionVideoError.rendering("Use a shot_id from storyboard.ts, or pass absolute timestamps in seconds.")
+            }
+            func boundaryFrame(_ time: Double) -> Int {
+                Int(min(max(0, ceil(time * main.fps)), Double(main.durationInFrames)))
+            }
+            let first = boundaryFrame(shot.start), end = boundaryFrame(shot.end)
+            guard first < end else { throw MotionVideoError.rendering("This shot has no frames in the current video.") }
+            frames = [first, first + (end - first) / 2, end - 1]
+            label = "\(shot.title) (\(shot.id))"
+        } else if let timestamps = input["timestamps"] {
+            guard let values = timestamps.arrayValue, (1...3).contains(values.count) else {
+                throw MotionVideoError.rendering("Provide one to three timestamps in seconds.")
+            }
+            frames = try values.map { value in
+                guard let time = value.numberValue, time.isFinite, time >= 0, time < main.duration else {
+                    throw MotionVideoError.rendering("Each timestamp must be within the current video's \(String(format: "%.3f", main.duration))s duration.")
+                }
+                return min(last, Int(floor(time * main.fps)))
+            }
+            label = "Current video"
+        } else {
+            frames = [min(max(0, probeFrame), last)]
+            label = "Current video"
+        }
+        let sorted = Set(frames).sorted()
+        let render = Task { try await engine.renderReviewFrames(project: project, frames: sorted) }
+        screenshotTask = render
+        let screenshots = try await withTaskCancellationHandler { try await render.value } onCancel: { render.cancel() }
+        guard !closed else { throw CancellationError() }
+        return zip(sorted, screenshots).flatMap { frame, screenshot -> [JSONValue] in
+            let time = String(format: "%.3f", Double(frame) / main.fps)
+            return [
+                ["type": "text", "text": .string("\(label) at \(time)s (frame \(frame))")],
+                ["type": "image", "mimeType": "image/jpeg", "data": .string(screenshot.base64EncodedString())]
+            ]
         }
     }
 
@@ -573,12 +659,77 @@ import RxAgentSDK
     private func checkTool() async -> AgentToolResult {
         onActivity?("Test-rendering the video")
         if let failure = await check() { return .error("check_video failed:\n\(failure)") }
-        guard !sheets.isEmpty else { return .text("OK — the video compiles and renders.") }
-        return .text("OK — the video compiles and every shot and cut renders. Contact sheets with a frame from each shot are in \(sheets.map(\.path).joined(separator: ", ")). If you can open images, look at them and fix lyrics that are hard to read, clipped, cover a face or look the same in every shot.")
+        guard !sheets.isEmpty else { return .text("OK — the video compiles and renders. Use review_scene to see screenshots.") }
+        return .text("OK — the video compiles and every shot and cut renders. Use review_scene for full screenshots. Contact sheets are in \(sheets.map(\.path).joined(separator: ", ")).")
     }
 
     private func relative(_ url: URL) -> String {
         String(url.standardizedFileURL.path.dropFirst(src.standardizedFileURL.path.count + 1))
+    }
+}
+
+extension VideoWorkspace {
+    /// The SDK's workspace tools return text. Serve screenshots as MCP image blocks via the same loopback transport.
+    func startSceneReview(useStdio: Bool) async throws -> MCPServerSpec {
+        let name = Self.reviewServerName
+        let path = reviewPath
+        try await reviewServer.start(portRange: 19947...20046) { [weak self] request in
+            guard request.path == path, let self else { return .notFound }
+            guard request.method == "POST" else { return .init(status: 405) }
+            return await self.handleSceneReview(request.bodyString)
+        }
+        guard let port = await reviewServer.port, let endpoint = URL(string: "http://127.0.0.1:\(port)\(path)") else {
+            throw MotionVideoError.resource("Could not start the scene review tool.")
+        }
+        if useStdio, let bridge = LocalToolServerHandle(name: name, httpURL: endpoint).withACPStdioBridge.stdioBridge {
+            return .stdio(name: name, command: bridge.command, args: bridge.args)
+        }
+        return .http(name: name, url: endpoint)
+    }
+
+    private func handleSceneReview(_ body: String) async -> LoopbackHTTPServer.Response {
+        let request = JSONValue(jsonString: body)
+        let id = request?["id"] ?? .null
+        func response(_ key: String, _ value: JSONValue) -> LoopbackHTTPServer.Response {
+            let envelope: JSONValue = ["jsonrpc": "2.0", "id": id, key: value]
+            return .json(string: envelope.jsonString)
+        }
+        guard let request, let method = request["method"]?.stringValue else {
+            return response("error", ["code": -32600, "message": "Invalid request"])
+        }
+        guard !id.isNull else { return .noContent }
+        switch method {
+        case "initialize":
+            return response("result", [
+                "protocolVersion": .string(request["params"]?["protocolVersion"]?.stringValue == "2024-11-05" ? "2024-11-05" : "2025-06-18"),
+                "capabilities": ["tools": [:]], "serverInfo": ["name": .string(Self.reviewServerName), "version": "1.0.0"]
+            ])
+        case "ping":
+            return response("result", [:])
+        case "tools/list":
+            return response("result", ["tools": [[
+                "name": .string(Self.reviewToolName),
+                "description": "Render and see fresh screenshots of the current video draft, including its layers, clips, effects and lyrics. Call after editing to verify the result.",
+                "annotations": ["readOnlyHint": true],
+                "inputSchema": ["type": "object", "additionalProperties": false, "properties": [
+                    "shot_id": ["type": "string", "description": "Shot ID from storyboard.ts. Samples its first, middle and last frames."],
+                    "timestamps": ["type": "array", "minItems": 1, "maxItems": 3, "items": ["type": "number", "minimum": 0],
+                                   "description": "Absolute song times in seconds. Use instead of shot_id. With neither, show the default review frame."]
+                ]]
+            ]]])
+        case "tools/call":
+            guard request["params"]?["name"]?.stringValue == Self.reviewToolName else {
+                return response("error", ["code": -32602, "message": "Unknown tool"])
+            }
+            do {
+                let content = try await reviewScene(request["params"]?["arguments"] ?? [:])
+                return response("result", ["content": .array(content), "isError": false])
+            } catch {
+                return response("result", ["content": [["type": "text", "text": .string(error.localizedDescription)]], "isError": true])
+            }
+        default:
+            return response("error", ["code": -32601, "message": "Method not found"])
+        }
     }
 }
 
@@ -594,7 +745,8 @@ struct VideoToolPermissions: PermissionResolving {
               let data = try? JSONEncoder().encode(request.toolInput),
               let text = String(data: data, encoding: .utf8) else { return .deny }
         // Codex routes MCP tool approval through a generic request that names this app's tool server.
-        if text.contains(LocalToolServer.serverName) || VideoWorkspace.toolNames.contains(where: { text.contains($0) }) { return .allow }
+        if text.contains(LocalToolServer.serverName) || text.contains(VideoWorkspace.reviewServerName) ||
+            VideoWorkspace.toolNames.contains(where: { text.contains($0) }) { return .allow }
         // Codex asks before applying a patch with only item ids (no paths). Its workspace-write sandbox already confines
         // writes to the project folder, which is its working directory, so allow those unless it asks to widen the root.
         if request.toolInput["itemId"] != nil, request.toolInput["serverName"] == nil,
