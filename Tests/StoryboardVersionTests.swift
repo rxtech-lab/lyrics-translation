@@ -580,6 +580,86 @@ final class StoryboardVersionTests: XCTestCase {
         XCTAssertNil(LyricVideoView.updatableVideo(for: revised, in: song), "A video without lettering files cannot be updated")
     }
 
+    @MainActor func testStoryboardUpdateCarriesForwardTheLatestPlayerEdit() throws {
+        var base = legacyBoard()
+        base.shots[2].layers = [.init(role: "background", prompt: "Stage")]
+        let original = LyricVideoScript(track: base.track, files: ["video.tsx": "original"], style: "Concert",
+                                        agent: "Director", storyboardID: base.id)
+        var assets: [String: Data] = [
+            "closeup.jpg": Data([1]),
+            "caption.png": Data([2]),
+            "mouth.jpg": Data([3])
+        ]
+        try base.addClips(to: &assets)
+        let source = try base.source(["shot-2": [.init(file: "closeup.jpg", aspect: 16.0 / 9.0, edges: "")]])
+        let staged = try XCTUnwrap(PreviewScenePlan(source))
+        var still = staged.shots[2]
+        still["layers"] = [["src": "closeup.jpg", "motion": "float"]]
+        still["mouths"] = ["files": ["mouth.jpg"], "fps": 25, "start": 8, "track": "0"]
+        var refined = LyricVideoScript(track: base.track, files: ["storyboard.ts": try staged.replacing(2, with: still),
+                                                                "kit.tsx": "kit", "video.tsx": "player lettering"],
+                                       assets: assets, style: "Concert", agent: "Director")
+        var song = Song()
+        song.storyboards = [base]
+        song.videoHistory = [original]
+        try song.recordRefinement(&refined, of: original, note: "Refine the close-up and lettering")
+
+        let savedBoard = try XCTUnwrap(song.storyboards.first)
+        var board = savedBoard
+        board.startVersion("Rename a scene and replace a clip")
+        board.shots[2].title = "New scene title"
+        let replacementClip = Data([4])
+        board.receive(replacementClip, medium: .video, at: 0)
+        let latest = try XCTUnwrap(LyricVideoView.updatableVideo(for: board, in: song))
+        XCTAssertEqual(latest.id, refined.id)
+        XCTAssertEqual(LyricVideoView.lettering(from: latest, madeFrom: savedBoard, for: &board)?["video.tsx"], "player lettering")
+
+        let previous = try XCTUnwrap(PreviewScenePlan(latest.files?["storyboard.ts"]))
+        var mergedAssets = try XCTUnwrap(latest.assets)
+        let retained = previous.reusableImages(from: savedBoard, in: board, assets: mergedAssets)
+        XCTAssertEqual(retained, ["shot-2"])
+        var generatedAssets: [String: Data] = [:]
+        try board.addClips(to: &generatedAssets)
+        let generated = try XCTUnwrap(PreviewScenePlan(board.source([:])))
+        let updated = try XCTUnwrap(PreviewScenePlan(generated.retainingImages(retained, from: previous, assets: &mergedAssets,
+                                                                              adding: generatedAssets)))
+        XCTAssertEqual(updated.shots[2]["title"]?.stringValue, "New scene title")
+        XCTAssertEqual(updated.shots[2]["layers"], still["layers"])
+        XCTAssertEqual(updated.shots[2]["mouths"], still["mouths"])
+        XCTAssertEqual(mergedAssets["closeup.jpg"], assets["closeup.jpg"])
+        XCTAssertEqual(mergedAssets["caption.png"], assets["caption.png"])
+        XCTAssertEqual(mergedAssets["mouth.jpg"], assets["mouth.jpg"])
+        let clip = try XCTUnwrap(updated.shots[0]["clip"]?.stringValue)
+        XCTAssertEqual(mergedAssets[clip], replacementClip)
+        XCTAssertEqual(mergedAssets[VideoStoryboard.clipFilename(index: 0)], assets[VideoStoryboard.clipFilename(index: 0)])
+
+        board.shots[2].picture = "A different shot"
+        XCTAssertTrue(previous.reusableImages(from: savedBoard, in: board, assets: mergedAssets).isEmpty)
+    }
+
+    @MainActor func testPlayerRefinementCarriesSceneOrderAndMembershipBackToStoryboard() throws {
+        let base = legacyBoard()
+        let original = LyricVideoScript(track: base.track, files: [:], style: "Concert", agent: "Director", storyboardID: base.id)
+        var staged = base
+        staged.shots = [base.shots[1], .init(id: "new", start: 4, end: 8, title: "New shot"), base.shots[2]]
+        staged.shots[0].end = 4
+        staged.shots[0].start = 0
+        staged.shots[0].clipKey = staged.clipKey(staged.shots[0])
+        var assets: [String: Data] = [:]
+        try staged.addClips(to: &assets)
+        var refined = LyricVideoScript(track: base.track, files: ["storyboard.ts": try staged.source([:])],
+                                       assets: assets, style: "Concert", agent: "Director")
+        var song = Song()
+        song.storyboards = [base]
+        song.videoHistory = [original]
+        try song.recordRefinement(&refined, of: original, note: "Reorder and replace a scene")
+        let saved = try XCTUnwrap(song.storyboards.first)
+        XCTAssertEqual(saved.shots.map(\.id), ["shot-1", "new", "shot-2"])
+        XCTAssertEqual(saved.shots.map(\.start), [0, 4, 8])
+        XCTAssertTrue(saved.hasCurrentClip(saved.shots[0]))
+        XCTAssertEqual(saved.snapshot(original.storyboardVersionID)?.shots.map(\.id), base.shots.map(\.id))
+    }
+
     func testDocumentStoresSharedMediaOnce() throws {
         var board = legacyBoard()
         let clip = try XCTUnwrap(board.shots[1].clip)

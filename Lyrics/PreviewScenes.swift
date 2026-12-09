@@ -61,16 +61,85 @@ struct PreviewScenePlan {
     }
 
     func replacing(_ index: Int, with shot: [String: JSONValue]) throws -> String {
-        var root = root, shots = shots
+        var shots = shots
         shots[index] = shot
+        return try replacingShots(with: shots)
+    }
+
+    private func replacingShots(with shots: [[String: JSONValue]]) throws -> String {
+        var root = root
         root["shots"] = .array(shots.map(JSONValue.object))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return source.replacingCharacters(in: range, with: String(decoding: try encoder.encode(root), as: UTF8.self))
     }
 
+    /// Carries the rendered pictures forward when the storyboard still calls for the same artwork.
+    func reusableImages(from previous: VideoStoryboard, in board: VideoStoryboard, assets: [String: Data]) -> Set<String> {
+        guard board.drawsFrames, previous.artworkConfiguration == board.artworkConfiguration else { return [] }
+        return Set(board.imageShots.compactMap { shot in
+            guard let before = previous.shots.first(where: { $0.id == shot.id && $0.medium == .image }),
+                  let staged = shots.first(where: { $0["id"]?.stringValue == shot.id }),
+                  staged["clip"]?.stringValue?.isEmpty != false, let layers = staged["layers"]?.arrayValue, !layers.isEmpty,
+                  layers.allSatisfy({ $0["src"]?.stringValue.flatMap { assets[$0] } != nil }),
+                  (staged["mouths"]?["files"]?.arrayValue ?? []).allSatisfy({ $0.stringValue.flatMap { assets[$0] } != nil }),
+                  shot.frame == before.frame, shot.layers == before.layers, shot.mouthSync == before.mouthSync,
+                  board.frameKey(shot) == previous.frameKey(before) else { return nil }
+            return shot.id
+        })
+    }
+
+    /// Combines revised storyboard fields with rendered artwork and assets from the video being updated.
+    func retainingImages(_ ids: Set<String>, from previous: PreviewScenePlan?, assets: inout [String: Data],
+                         adding generated: [String: Data]) throws -> String {
+        // The previous source can refer directly to its asset filenames.
+        var renamed: [String: String] = [:]
+        for (original, data) in generated {
+            var name = original, suffix = 2
+            while let existing = assets[name], existing != data {
+                name = "update-\(suffix)-\(original)"
+                suffix += 1
+            }
+            assets[name] = data
+            renamed[original] = name
+        }
+        let revised = shots.map { shot in
+            var shot = shot
+            if let clip = shot["clip"]?.stringValue, let name = renamed[clip] { shot["clip"] = .string(name) }
+            if let id = shot["id"]?.stringValue, ids.contains(id),
+               let saved = previous?.shots.first(where: { $0["id"]?.stringValue == id }) {
+                shot["layers"] = saved["layers"]
+                shot["mouths"] = saved["mouths"]
+                return shot
+            }
+            if let layers = shot["layers"]?.arrayValue {
+                shot["layers"] = .array(layers.map { layer in
+                    guard var fields = layer.objectValue, let src = fields["src"]?.stringValue,
+                          let name = renamed[src] else { return layer }
+                    fields["src"] = .string(name)
+                    return .object(fields)
+                })
+            }
+            if var mouths = shot["mouths"]?.objectValue, let files = mouths["files"]?.arrayValue {
+                mouths["files"] = .array(files.map { file in
+                    file.stringValue.flatMap { renamed[$0] }.map(JSONValue.string) ?? file
+                })
+                shot["mouths"] = .object(mouths)
+            }
+            return shot
+        }
+        return try replacingShots(with: revised)
+    }
+
     /// Transfer the finished staging back to its editable shots, retaining their prompts and footage history.
     func apply(to board: inout VideoStoryboard, assets: [String: Data]) throws {
+        let scenes = scenes
+        if !scenes.isEmpty, scenes.count == shots.count {
+            let saved = board.shots
+            board.shots = scenes.map { scene in
+                saved.first { $0.id == scene.id } ?? .init(id: scene.id, start: scene.start, end: scene.end, title: scene.title)
+            }
+        }
         for staged in shots {
             guard let scene = PreviewScene(staged),
                   let index = board.shots.firstIndex(where: { $0.id == scene.id }) else { continue }
@@ -98,6 +167,8 @@ struct PreviewScenePlan {
                     board.receive(clip, medium: .video, at: index, sourceTake: board.shots[index].frameTakeID)
                 } else if scene.medium != before.medium, let takeID = before.clipTakeID {
                     board.use(takeID, at: index)
+                } else {
+                    board.shots[index].clipKey = board.clipKey(board.shots[index])
                 }
             }
         }
@@ -220,10 +291,10 @@ extension Song {
     private func localClip(_ shot: VideoStoryboard.Shot, in board: VideoStoryboard, model: LocalModelRef,
                            onPercent: @escaping (Int) -> Void,
                            progress: @escaping @MainActor (String) -> Void) async throws -> (String, Data) {
-        let mapping = LocalModelLibrary.shared.record(model)?.mapping
-        let fps = mapping?.settings.fps ?? 16
+        let record = LocalModelLibrary.shared.record(model)
+        let fps = record?.videoFrameRate ?? 16
         let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
-        let startFrame = mapping?.inputs.contains(.startFrame) == true ? shot.frame : nil
+        let startFrame = record?.acceptsVideoStartFrame == true ? shot.frame : nil
         defer { onLocalClipProgress?(nil) }
         let clip = try await LocalGeneration.video(model, prompt: board.clipGenerationPrompt(shot), width: 832, height: 480,
                                                    frames: frames, fps: fps, startFrame: startFrame,

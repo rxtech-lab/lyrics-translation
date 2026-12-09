@@ -101,21 +101,24 @@ enum LipSyncEngine {
         }
         try Task.checkCancellation()
 
-        progress(0.17, "Loading " + job.model.title + "…")
-        let models = try LipSyncModels.load(job.model, from: directory)
-        func features(_ samples: [Float]) throws -> MLXArray {
-            let states = try models.whisper.hiddenStates(LipSyncAudioFeatures.mel(samples, filters: models.melFilters))
-            return LipSyncAudioFeatures.frameFeatures(states, sampleCount: samples.count, frames: faces.count, fps: fps)
-        }
-        let voiced = try features(samples)
-        // The resting mouth MuseTalk paints for silence is the point the mouth is pushed away from.
-        let silent = job.strength == 1 ? nil : try features([Float](repeating: 0, count: samples.count))
-        eval([voiced] + (silent.map { [$0] } ?? []))
-        try Task.checkCancellation()
+        try await MLXGPUGate.shared.withLock(evictingDiffusion: true) {
+            defer { MLX.Memory.clearCache() }
+            progress(0.17, "Loading " + job.model.title + "…")
+            let models = try LipSyncModels.load(job.model, from: directory)
+            func features(_ samples: [Float]) throws -> MLXArray {
+                let states = try models.whisper.hiddenStates(LipSyncAudioFeatures.mel(samples, filters: models.melFilters))
+                return LipSyncAudioFeatures.frameFeatures(states, sampleCount: samples.count, frames: faces.count, fps: fps)
+            }
+            let voiced = try features(samples)
+            // The resting mouth MuseTalk paints for silence is the point the mouth is pushed away from.
+            let silent = job.strength == 1 ? nil : try features([Float](repeating: 0, count: samples.count))
+            eval([voiced] + (silent.map { [$0] } ?? []))
+            try Task.checkCancellation()
 
-        let audio = LipSyncAudio(voiced: voiced, silent: silent, strength: Float(job.strength))
-        try await render(asset: asset, track: track, faces: faces, audio: audio, models: models, to: output) { done in
-            progress(0.22 + 0.77 * Double(done) / Double(max(1, faces.count)), "Syncing frame \(done) of \(faces.count)…")
+            let audio = LipSyncAudio(voiced: voiced, silent: silent, strength: Float(job.strength))
+            try await render(asset: asset, track: track, faces: faces, audio: audio, models: models, to: output) { done in
+                progress(0.22 + 0.77 * Double(done) / Double(max(1, faces.count)), "Syncing frame \(done) of \(faces.count)…")
+            }
         }
         progress(1, "Finishing…")
         let size = try await track.load(.naturalSize)

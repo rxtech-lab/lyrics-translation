@@ -193,11 +193,15 @@ enum MediaSelection: Hashable, Sendable {
         guard let record = library.record(ref) else { return "Deleted" }
         if !record.installed, record.integrityProblem != nil { return "Needs repair" }
         guard record.installed, !library.pendingRemoval.contains(record.id) else { return "Not downloaded" }
+        if ref.externalMLXPackage != nil {
+            guard requirement.operation == .video else { return requirement.operation.inability }
+            return library.externalVideoProblem(record, inputs: requirement.inputs)
+        }
         guard let mapping = record.mapping else { return "No engine settings" }
         guard mapping.operations.contains(requirement.operation) else { return requirement.operation.inability }
         if requirement.inputs.contains(.startFrame), !mapping.inputs.contains(.startFrame) { return "Cannot start from a picture" }
         if requirement.inputs.contains(.referenceImage), !mapping.inputs.contains(.referenceImage) { return MediaOperation.referenceImage.inability }
-        guard LocalEngine.cli() != nil else { return "Engine not installed" }
+        if mapping.requiresCLI, LocalEngine.cli() == nil { return "Engine not installed" }
         guard library.isReady(record, requirement.operation) else {
             return library.readiness(record, requirement.operation).map { $0.state == .ready ? "Not ready" : "Check failed" } ?? "Not checked"
         }
@@ -278,7 +282,7 @@ enum MediaSelection: Hashable, Sendable {
             if let saved = systemVideo, case .flowcy(let id) = saved, !flowcy.contains(id) { flowcy.insert(id, at: 0) }
             choices += flowcy.map { .video(.flowcy($0)) }
         } else {
-            choices += library.records.filter { $0.group == .image }.map {
+            choices += library.records.filter { $0.group == .image && $0.ref.externalMLXPackage == nil }.map {
                 .image(StoryboardImageModel(provider: .local, model: nil, localModel: $0.ref))
             }
             if codexInstalled != false { choices.append(.image(StoryboardImageModel(provider: .codex, model: nil))) }

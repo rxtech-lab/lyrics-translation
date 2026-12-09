@@ -27,11 +27,6 @@ import SwiftUI
         var board = family
         board.replacePlan(with: snapshot)
         if let plan = PreviewScenePlan(video.files?["storyboard.ts"]) {
-            // A director may have added, reordered or removed scenes in the rendered version.
-            let saved = board.shots
-            board.shots = plan.scenes.map { scene in
-                saved.first { $0.id == scene.id } ?? .init(id: scene.id, start: scene.start, end: scene.end, title: scene.title)
-            }
             try plan.apply(to: &board, assets: video.assets ?? [:])
             if let index = board.shots.firstIndex(where: { $0.id == sceneID }), board.shots[index].medium == .video,
                !board.hasCurrentClip(board.shots[index]), let clip = board.shots[index].clip {

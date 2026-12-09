@@ -24,15 +24,28 @@ struct FootageSettingsView: View {
                         Text("Flowcy · \(id)").tag(Optional(VideoChoice.flowcy(id)))
                     }
                     ForEach(flowcyModels) { Text("Flowcy · \($0.name)").tag(Optional(VideoChoice.flowcy($0.id))) }
-                    let local = library.records.filter { $0.group == .video }
+                    let local = library.records.filter { record in
+                        record.group == .video &&
+                            (record.ref.externalMLXPackage?.supportsStudioVideo != false || choices.systemVideo == .local(record.ref))
+                    }
                     if !local.isEmpty { Divider() }
                     ForEach(local) { record in
                         Text(record.installed ? "\(record.title) · On this Mac" : "\(record.title) (Not downloaded)").tag(Optional(VideoChoice.local(record.ref)))
                     }
                 }
                 if case .local(let ref)? = choices.systemVideo, let record = library.record(ref) {
-                    LocalReadinessSummary(record: record)
-                    if record.mapping?.inputs.contains(.startFrame) != true {
+                    if record.ref.externalMLXPackage != nil {
+                        LabeledContent("Status") {
+                            if let problem = library.externalVideoProblem(record, inputs: []) {
+                                Text(problem).foregroundStyle(.orange)
+                            } else {
+                                Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            }
+                        }
+                    } else {
+                        LocalReadinessSummary(record: record)
+                    }
+                    if record.ref.externalMLXPackage?.supportsStudioVideo != false, !record.acceptsVideoStartFrame {
                         Label("Text to video only: storyboard clips that start from their picture need another model.", systemImage: "info.circle")
                             .foregroundStyle(.secondary)
                     }

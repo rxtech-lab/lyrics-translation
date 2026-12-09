@@ -337,7 +337,7 @@ final class MotionVideoEngine {
         }
     }
 
-    private nonisolated static func addAudio(_ audio: URL, to video: URL, output: URL) async throws {
+    nonisolated static func addAudio(_ audio: URL, to video: URL, output: URL) async throws {
         let normalized = output.deletingLastPathComponent().appendingPathComponent("audio.m4a")
         let imported = AVURLAsset(url: audio)
         guard let encoder = AVAssetExportSession(asset: imported, presetName: AVAssetExportPresetAppleM4A) else {

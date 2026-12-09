@@ -120,6 +120,33 @@ final class LocalModelLibraryTests: XCTestCase {
         XCTAssertEqual(mapping.videoParameters(width: 832, height: 480, frames: 5, fps: nil).frames, 5)
     }
 
+    func testMiniMaxImageVariantSelectsOnlyTheCompatibleImageWeights() throws {
+        let prefix = "diffusion_models/minimax_h3_image_pruned_"
+        let diffusion = prefix + "int8_convrot.safetensors"
+        let encoder = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+        let vae = "vae/minimax_h3_image_vae_fp16.safetensors"
+        let paths = [prefix + "bf16.safetensors", prefix + "w4a8.safetensors", diffusion, encoder, vae,
+                     "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors"]
+        var repository = HubRepository(id: "Comfy-Org/MiniMax-H3-Image", revision: "installed", pipelineTag: "text-to-image",
+                                       gated: false, libraryName: "comfyui", tags: [],
+                                       files: paths.map { .init(path: $0, size: 42, sha256: nil) }, card: nil, configuration: nil)
+        let plan = try XCTUnwrap(LocalModelPlanner.variants(of: repository).first)
+        let mapping = try XCTUnwrap(plan.mapping)
+        XCTAssertEqual(plan.name, "MiniMax H3 Image · INT8")
+        XCTAssertEqual(Set(plan.files.map(\.path)), [diffusion, encoder, vae])
+        XCTAssertEqual(mapping.components, [.init(flag: .diffusionModel, file: diffusion),
+                                             .init(flag: .llm, file: encoder), .init(flag: .vae, file: vae)])
+        XCTAssertEqual(mapping.imageFormat, .miniMaxH3)
+        XCTAssertEqual(mapping.operations, [.textToImage, .referenceImage, .refineFrame])
+        XCTAssertTrue(mapping.settings.clipOnCPU)
+        XCTAssertNil(mapping.problem(installed: Set(plan.files.map(\.path))))
+
+        repository.files.removeAll { $0.path == diffusion }
+        XCTAssertEqual(LocalModelPlanner.variants(of: repository).first?.name, "MiniMax H3 Image · BF16")
+        repository.files.removeAll { $0.path == encoder }
+        XCTAssertTrue(LocalModelPlanner.variants(of: repository).allSatisfy { $0.mapping == nil })
+    }
+
     // MARK: Mappings
 
     private func mapping(_ components: [EngineMapping.Component], operations: Set<MediaOperation> = [.textToImage],

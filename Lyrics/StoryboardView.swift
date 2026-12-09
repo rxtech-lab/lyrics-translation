@@ -1433,7 +1433,7 @@ struct LocalClipProgressOverlay: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
                 }
             }
-            .overlay(alignment: .bottom) {
+            .overlay {
                 VStack(spacing: 4) {
                     if let fraction = progress.phaseFraction {
                         ProgressView(value: fraction).progressViewStyle(.linear)
