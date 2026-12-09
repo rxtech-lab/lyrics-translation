@@ -24,6 +24,13 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
         case .features: URL(string: "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/preprocessor_config.json")!
         }
     }
+    var repository: String {
+        switch self {
+        case .unet, .unetV1: "TMElyralab/MuseTalk"
+        case .vae: "stabilityai/sd-vae-ft-mse"
+        case .whisper, .features: "openai/whisper-tiny"
+        }
+    }
     var digest: String {
         switch self {
         case .unet: "7ebf6c98c181e20838e4c0054e96e944ac60d5d692cc01db42839fe11b787007"
@@ -82,12 +89,21 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
     private(set) var downloading: LipSyncModel?
     private(set) var diskBytes: Int64 = 0
     private(set) var verifiedFiles: Set<LipSyncModelFile> = []
+    private(set) var partialBytesByFile: [LipSyncModelFile: Int64] = [:]
     private var presentFiles: Set<LipSyncModelFile> = []
     private let storage: URL
     private let defaults: UserDefaults
     private static let preference = "lipSyncVideoModel"
     private var activeRuns: [LipSyncModel: Int] = [:]
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// Downloads one file to a resumable staging path; replaced in tests.
+    @ObservationIgnored var fetcher: @Sendable (URL, String, URL, @escaping @Sendable (Int64) -> Void) async throws -> Void = { url, repo, destination, progress in
+        try await HubDownload.fetch(url, repo: repo, to: destination, progress: progress)
+    }
+    /// Installs one downloaded file after verification; replaced in tests.
+    @ObservationIgnored var installer: @Sendable (LipSyncModelFile, URL, URL) throws -> Void = { file, staging, destination in
+        try LipSyncModelStore.install(file, from: staging, in: destination)
+    }
 
     init(directory: URL = LipSyncModelStore.directory, defaults: UserDefaults = .standard) {
         storage = directory
@@ -104,7 +120,12 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
     func status(for model: LipSyncModel) -> String {
         if downloading == model { return "Installing…" }
         if isInstalled(model) { return "Installed" }
-        return hasDownload(for: model) ? "Partially installed" : "Available to download"
+        guard hasDownload(for: model) else { return "Available to download" }
+        let total = model.files.reduce(Int64(0)) { $0 + $1.bytes }
+        let downloaded = downloadedBytes(for: model)
+        guard total > 0, downloaded > 0 else { return "Partially installed" }
+        let percent = (Double(min(downloaded, total)) / Double(total)).formatted(.percent.precision(.fractionLength(0)))
+        return "Partially installed · \(percent)"
     }
 
     func hasDownload(for model: LipSyncModel) -> Bool {
@@ -113,8 +134,22 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
         return !presentFiles.isEmpty && !LipSyncModel.allCases.contains { presentFiles.contains($0.checkpoint) }
     }
 
+    func partialBytes(for file: LipSyncModelFile) -> Int64 {
+        _ = partialBytesByFile[file]
+        let staging = storage.appending(path: file.rawValue + ".download")
+        return (try? FileManager.default.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    func downloadedBytes(for model: LipSyncModel) -> Int64 {
+        model.files.reduce(0) { sum, file in
+            if verifiedFiles.contains(file) { return sum + file.bytes }
+            return sum + min(file.bytes, partialBytes(for: file))
+        }
+    }
+
     func remainingBytes(for model: LipSyncModel) -> Int64 {
-        model.files.filter { !verifiedFiles.contains($0) }.reduce(0) { $0 + $1.bytes }
+        model.files.filter { !verifiedFiles.contains($0) }
+            .reduce(0) { $0 + max(0, $1.bytes - partialBytes(for: $1)) }
     }
 
     func select(_ model: LipSyncModel) {
@@ -129,6 +164,14 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
         diskBytes = files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         presentFiles = Set(LipSyncModelFile.allCases.filter { !names.isDisjoint(with: $0.localNames) })
         verifiedFiles = Set(LipSyncModelFile.allCases.filter { Self.isInstalled($0, in: storage) })
+        var partials: [LipSyncModelFile: Int64] = [:]
+        for file in LipSyncModelFile.allCases {
+            let staging = storage.appending(path: file.rawValue + ".download")
+            if let size = (try? FileManager.default.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value, size > 0 {
+                partials[file] = size
+            }
+        }
+        partialBytesByFile = partials
         if !isReady, let first = LipSyncModel.allCases.first(where: isInstalled) { select(first) }
     }
 
@@ -141,33 +184,45 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
         refresh()
         guard !isInstalled(model) else { return }
         let missing = model.files.filter { !verifiedFiles.contains($0) }
-        let total = remainingBytes(for: model)
+        let total = model.files.reduce(Int64(0)) { $0 + $1.bytes }
+        let fetcher = self.fetcher
+        let installer = self.installer
         downloading = model
         phase = .preparing("Checking model files…")
         task = Task {
             defer { downloading = nil; task = nil; refresh() }
             do {
                 try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-                var completed: Int64 = 0
                 for file in missing {
                     try Task.checkCancellation()
-                    phase = .downloading(file: file.title, received: completed, total: total)
-                    let base = completed
+                    let base = model.files.filter { $0 != file }.reduce(Int64(0)) { sum, other in
+                        if verifiedFiles.contains(other) { return sum + other.bytes }
+                        return sum + min(other.bytes, partialBytes(for: other))
+                    }
                     let staging = storage.appending(path: file.rawValue + ".download")
-                    defer { try? FileManager.default.removeItem(at: staging) }
-                    try await LipSyncDownload.fetch(file.downloadURL, to: staging) { written in
-                        Task { @MainActor in
-                            if case .downloading(let title, let received, _) = self.phase, title == file.title {
-                                self.phase = .downloading(file: title, received: max(received, base + min(file.bytes, written)), total: total)
+                    var existing = partialBytes(for: file)
+                    if existing > file.bytes {
+                        try? FileManager.default.removeItem(at: staging)
+                        existing = 0
+                    }
+                    let hasCompleteStaging = FileManager.default.fileExists(atPath: staging.path) && existing == file.bytes
+                    phase = .downloading(file: file.title, received: base + min(file.bytes, existing), total: total)
+                    if !hasCompleteStaging {
+                        try await fetcher(file.downloadURL, file.repository, staging) { written in
+                            Task { @MainActor in
+                                if case .downloading(let title, _, _) = self.phase, title == file.title {
+                                    self.phase = .downloading(file: title, received: base + min(file.bytes, written), total: total)
+                                }
                             }
                         }
                     }
                     try Task.checkCancellation()
                     phase = .preparing("Verifying and preparing " + file.title + "…")
                     let destination = storage
-                    let install = Task.detached(priority: .utility) { try Self.install(file, from: staging, in: destination) }
+                    let install = Task.detached(priority: .utility) { try installer(file, staging, destination) }
                     try await withTaskCancellationHandler { try await install.value } onCancel: { install.cancel() }
-                    completed += file.bytes
+                    try? FileManager.default.removeItem(at: staging)
+                    refresh()
                 }
                 phase = .idle
                 AppNotifications.post(title: "Lip sync model ready", body: model.title)
@@ -208,18 +263,28 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
     }
 
     nonisolated static func install(_ file: LipSyncModelFile, from staging: URL, in storage: URL) throws {
+        let manager = FileManager.default
+        let actual = (try manager.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+        if actual < file.bytes {
+            throw LipSyncError.model("\(file.title) stopped before finishing (\(LocalModelLibrary.size(actual)) of \(LocalModelLibrary.size(file.bytes))). Retry to continue.")
+        }
+        if actual > file.bytes {
+            try? manager.removeItem(at: staging)
+            throw LipSyncError.model("The downloaded \(file.title) has an unexpected size. Download it again.")
+        }
         guard try sha256(of: staging) == file.digest else {
+            try? manager.removeItem(at: staging)
             throw LipSyncError.model("The downloaded " + file.title + " could not be verified. Download it again.")
         }
         try Task.checkCancellation()
         let destination = storage.appending(path: file.filename)
-        let manager = FileManager.default
         if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
         switch file {
         case .unet, .unetV1: try convertCheckpoint(staging, to: destination)
         default: try manager.moveItem(at: staging, to: destination)
         }
         try file.digest.write(to: storage.appending(path: file.filename + ".source"), atomically: true, encoding: .utf8)
+        if manager.fileExists(atPath: staging.path) { try? manager.removeItem(at: staging) }
     }
 
     nonisolated static func sha256(of url: URL, progress: ((Int64) -> Void)? = nil) throws -> String {
@@ -274,66 +339,5 @@ struct LipSyncModels: @unchecked Sendable {
         let filters = try JSONDecoder().decode(Features.self, from: Data(contentsOf: file(.features))).mel_filters
         guard filters.count == 80, filters.allSatisfy({ $0.count == 201 }) else { throw LipSyncError.model("The voice features file is invalid.") }
         return LipSyncModels(whisper: whisper, vae: vae, unet: unet, melFilters: MLXArray(filters.flatMap { $0 }, [80, 201]))
-    }
-}
-
-/// A download written straight to disk, reporting the bytes received so far.
-private final class LipSyncDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let destination: URL
-    private let progress: @Sendable (Int64) -> Void
-    private var continuation: CheckedContinuation<Void, Error>?
-    private let lock = NSLock()
-
-    private init(destination: URL, progress: @escaping @Sendable (Int64) -> Void) {
-        self.destination = destination
-        self.progress = progress
-    }
-
-    static func fetch(_ url: URL, to destination: URL, progress: @escaping @Sendable (Int64) -> Void) async throws {
-        let download = LipSyncDownload(destination: destination, progress: progress)
-        let session = URLSession(configuration: .default, delegate: download, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.downloadTask(with: url)
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                download.lock.withLock {
-                    download.continuation = continuation
-                    task.resume()
-                    if Task.isCancelled { task.cancel() }
-                }
-            }
-        } onCancel: {
-            download.lock.withLock {
-                if download.continuation != nil { task.cancel() }
-            }
-        }
-    }
-
-    private func finish(_ result: Result<Void, Error>) {
-        let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
-            defer { self.continuation = nil }
-            return self.continuation
-        }
-        continuation?.resume(with: result)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        do {
-            guard let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 200 else {
-                throw LipSyncError.model("The lip sync model download failed. Check your connection and try again.")
-            }
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: location, to: destination)
-            finish(.success(()))
-        } catch { finish(.failure(error)) }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { finish(.failure(error)) }
     }
 }

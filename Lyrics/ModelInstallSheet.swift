@@ -16,7 +16,19 @@ enum ModelCategory: String, CaseIterable, Identifiable {
         }
     }
 
+    func includes(group: LocalModelGroup, acceptsImageInput: Bool) -> Bool {
+        switch self {
+        case .textToImage: group == .image
+        case .imageToImage: group == .image && acceptsImageInput
+        case .textToVideo: group == .video
+        case .imageToVideo: group == .video && acceptsImageInput
+        }
+    }
+
     func includes(_ record: LocalModelRecord) -> Bool {
+        if let package = record.ref.externalMLXPackage {
+            return includes(group: package.group, acceptsImageInput: package.acceptsImageInput)
+        }
         guard let mapping = record.mapping else { return record.pipelineTag == rawValue }
         switch self {
         case .textToImage: return mapping.operations.contains(.textToImage)
@@ -37,6 +49,7 @@ struct ModelInstallSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var category = ModelCategory.textToImage
+    @State private var mlxOnly = false
     @State private var selection: String?
     @State private var catalog = CatalogState.loading
     @State private var retry = 0
@@ -44,13 +57,44 @@ struct ModelInstallSheet: View {
     @State private var showingCompatibleMiniMax = false
     @State private var library = LocalModelLibrary.shared
 
-    private struct Filter: Equatable {
+    struct Filter: Equatable {
         let category: ModelCategory
         let query: String
+        let mlxOnly: Bool
         let retry: Int
+
+        var recommendations: [RecommendedModel] {
+            guard mlxOnly else { return [] }
+            return RecommendedModel.presets.filter { preset in
+                category.includes(group: preset.group, acceptsImageInput: preset.externalPackage?.acceptsImageInput ?? true)
+                    && matches(repo: preset.repo, title: preset.title)
+            }
+        }
+
+        func includes(_ record: LocalModelRecord) -> Bool {
+            guard category.includes(record), matches(repo: record.ref.repo, title: record.title) else { return false }
+            guard mlxOnly else { return true }
+            if let mapping = record.mapping { return mapping.engine == .mlx }
+            return record.ref.externalMLXPackage != nil || isMLXLibrary(record.hubLibraryName)
+        }
+
+        func includes(_ model: HubSearchResult) -> Bool {
+            !mlxOnly || isMLXLibrary(model.libraryName)
+        }
+
+        private func isMLXLibrary(_ name: String?) -> Bool {
+            let library = name?.lowercased() ?? ""
+            return library == "mlx" || library == "mflux" || library.hasPrefix("mlx-")
+        }
+
+        private func matches(repo: String, title: String) -> Bool {
+            query.isEmpty || repo.localizedCaseInsensitiveContains(query) || title.localizedCaseInsensitiveContains(query)
+        }
     }
 
-    private var filter: Filter { Filter(category: category, query: query.trimmingCharacters(in: .whitespacesAndNewlines), retry: retry) }
+    private var filter: Filter {
+        Filter(category: category, query: query.trimmingCharacters(in: .whitespacesAndNewlines), mlxOnly: mlxOnly, retry: retry)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -76,23 +120,34 @@ struct ModelInstallSheet: View {
                         }
                         .padding(8)
                         .background(.background, in: RoundedRectangle(cornerRadius: 7))
-                        Picker("Category", selection: $category) {
-                            ForEach(ModelCategory.allCases) { Text($0.title).tag($0) }
+                        HStack {
+                            Picker("Category", selection: $category) {
+                                ForEach(ModelCategory.allCases) { Text($0.title).tag($0) }
+                            }
+                            Picker("Format", selection: $mlxOnly) {
+                                Text("All Formats").tag(false)
+                                Text("MLX").tag(true)
+                            }
                         }
+                        .labelsHidden()
                     }
                     .padding(12)
                     Divider()
                     sidebar
                 }
-                .frame(minWidth: 250, idealWidth: 280, maxWidth: 350)
+                .frame(minWidth: 270, idealWidth: 290, maxWidth: 350)
                 .background(.bar)
 
                 Group {
                     if let selection {
                         let reference = HuggingFaceHub.reference(from: filter.query)
-                        let revision = reference?.repo == selection ? reference?.revision : nil
-                        HubModelDetail(repo: selection, revision: revision) { record in download = record.id }
-                            .id(revision)
+                        let preset = reference == nil ? filter.recommendations.first(where: { $0.repo == selection }) : nil
+                        let revision = reference?.repo == selection ? reference?.revision : preset?.revision
+                        HubModelDetail(repo: selection, revision: revision, showDownloads: preset != nil,
+                                       preferredVariant: preset?.variant, preferMLX: mlxOnly && reference == nil) { record in
+                            download = record.id
+                        }
+                        .id(preset?.id ?? revision)
                     } else {
                         ContentUnavailableView("Select a Model", systemImage: "doc.text",
                                                description: Text("Choose a model to read its README and see download options."))
@@ -137,9 +192,9 @@ struct ModelInstallSheet: View {
     }
 
     private var downloadedMatches: [LocalModelRecord] {
-        library.records.filter {
-            $0.installed && category.includes($0) && !library.pendingRemoval.contains($0.id)
-                && (filter.query.isEmpty || $0.ref.repo.localizedCaseInsensitiveContains(filter.query) || $0.title.localizedCaseInsensitiveContains(filter.query))
+        let filter = filter
+        return library.records.filter {
+            $0.installed && filter.includes($0) && !library.pendingRemoval.contains($0.id)
         }
     }
 
@@ -151,6 +206,8 @@ struct ModelInstallSheet: View {
             .listStyle(.sidebar)
         } else {
             let downloaded = downloadedMatches
+            let recommended = filter.recommendations
+            let hasLocalResults = !downloaded.isEmpty || !recommended.isEmpty
             List(selection: $selection) {
                 if !downloaded.isEmpty {
                     Section("Downloaded") {
@@ -162,21 +219,34 @@ struct ModelInstallSheet: View {
                         }
                     }
                 }
+                if !recommended.isEmpty {
+                    Section("Recommended MLX Models") {
+                        ForEach(recommended) { preset in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(preset.title).fontWeight(.medium)
+                                Text(preset.externalPackage.map { "Requires \($0.runtime)" } ?? MLXEngineBuild.title)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                            .tag(preset.repo)
+                        }
+                    }
+                }
                 Section {
                     if case .loaded(let models) = catalog {
                         ForEach(models) { model in hubRow(model).tag(model.id) }
                     }
-                    if !downloaded.isEmpty { catalogStatus }
+                    if hasLocalResults { catalogStatus(showEmpty: false) }
                 } header: {
-                    if !downloaded.isEmpty { Text("Hugging Face") }
+                    if hasLocalResults { Text("Hugging Face") }
                 }
             }
             .listStyle(.sidebar)
-            .overlay { if downloaded.isEmpty { catalogStatus } }
+            .overlay { if !hasLocalResults { catalogStatus(showEmpty: true) } }
         }
     }
 
-    @ViewBuilder private var catalogStatus: some View {
+    @ViewBuilder private func catalogStatus(showEmpty: Bool) -> some View {
         switch catalog {
         case .loading:
             ProgressView("Loading models…").controlSize(.small)
@@ -184,9 +254,9 @@ struct ModelInstallSheet: View {
             ContentUnavailableView {
                 Label("Couldn’t Load Models", systemImage: "wifi.exclamationmark")
             } description: { Text(message) } actions: { Button("Retry") { retry += 1 } }
-        case .loaded(let models) where models.isEmpty:
+        case .loaded(let models) where models.isEmpty && showEmpty:
             ContentUnavailableView("No Matching Models", systemImage: "magnifyingglass",
-                                   description: Text("Try another search or category."))
+                                   description: Text("Try adjusting the search, category, or format."))
         case .loaded: EmptyView()
         }
     }
@@ -215,13 +285,18 @@ struct ModelInstallSheet: View {
             selection = ref.repo
             return
         }
+        let recommendations = requested.recommendations
+        selection = recommendations.first?.repo
         catalog = .loading
         do {
             if !requested.query.isEmpty { try await Task.sleep(for: .milliseconds(300)) }
-            let models = try await HuggingFaceHub.search(requested.query, task: requested.category.rawValue)
+            let models = try await HuggingFaceHub.search(requested.query, task: requested.category.rawValue,
+                                                        tag: requested.mlxOnly ? "mlx" : nil)
             guard !Task.isCancelled, requested == filter else { return }
-            catalog = .loaded(models)
-            selection = models.first?.id
+            let recommendedRepos = Set(recommendations.map { $0.repo.lowercased() })
+            let matches = models.filter { requested.includes($0) && !recommendedRepos.contains($0.id.lowercased()) }
+            catalog = .loaded(matches)
+            if selection == nil { selection = matches.first?.id }
         } catch {
             guard !Task.isCancelled, requested == filter else { return }
             catalog = .failed(error.localizedDescription)

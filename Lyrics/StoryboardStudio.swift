@@ -629,11 +629,13 @@ import SwiftUI
     private func drawReferenceGroups(_ groups: [[DesignReference]], adapting: Bool = false, using renderer: ReferenceRenderer?) {
         guard !groups.isEmpty else { return }
         let draw: ReferenceRenderer
+        var isLocal = (board.imageModel ?? MediaChoices.shared.systemImage).provider == .local
         if let renderer { draw = renderer } else {
             guard let choice = captureImage([referenceRequirement(groups.flatMap { $0 }, adapting: adapting)]) else { return }
+            isLocal = choice.provider == .local
             draw = { try await self.drawReferenceImage($0, choice: choice) }
         }
-        let workers = board.imageGeneration.parallelWorkers
+        let workers = isLocal ? 1 : board.imageGeneration.parallelWorkers
         startDrawingReferences {
             self.referenceProgress = (0, groups.reduce(0) { $0 + $1.count })
             let result = await withTaskGroup(of: (saved: Bool, problem: String?).self) { group in
@@ -1456,7 +1458,8 @@ import SwiftUI
     /// Clips from a model on this Mac, one scene at a time. Each starts from its picture when the model accepts one.
     private func runLocalClips(_ scenes: [(id: String, revision: String)], model: LocalModelRef) async -> Bool {
         let choice = MediaChoice.video(.local(model))
-        let startsFromFrame = LocalModelLibrary.shared.record(model)?.mapping?.inputs.contains(.startFrame) == true
+        let record = LocalModelLibrary.shared.record(model)
+        let startsFromFrame = record?.acceptsVideoStartFrame == true
         var saved = false
         for scene in scenes {
             guard !Task.isCancelled, !closed,
@@ -1472,7 +1475,7 @@ import SwiftUI
                 localClipProgress[shot.id] = nil
             }
             do {
-                let fps = LocalModelLibrary.shared.record(model)?.mapping?.settings.fps ?? 16
+                let fps = record?.videoFrameRate ?? 16
                 // Measured clip limits are not known for every model; five seconds is the longest the built-in Wan mapping is tested at.
                 let frames = min(81, max(9, Int((shot.end - shot.start) * Double(fps))))
                 let id = shot.id
@@ -1675,8 +1678,9 @@ import SwiftUI
         return await withTaskGroup(of: ([Request], Result<[Data], any Error>).self) { group in
             var waiting = batches.makeIterator(), running = 0, failuresThisPass = 0
             var saved = false
+            let maxWorkers = choice.provider == .local ? 1 : board.imageGeneration.parallelWorkers
             while true {
-                while running < board.imageGeneration.parallelWorkers, !Task.isCancelled, !isPlanning,
+                while running < maxWorkers, !Task.isCancelled, !isPlanning,
                       failuresThisPass < failureLimit, let batch = waiting.next() {
                     drawing.formUnion(batch.map(\.id))
                     running += 1

@@ -16,6 +16,9 @@ packages:
   MLXSwift:
     url: https://github.com/ml-explore/mlx-swift
     exactVersion: 0.32.3
+  SwiftTransformers:
+    url: https://github.com/huggingface/swift-transformers
+    exactVersion: 1.4.0
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     from: 2.8.0
@@ -40,6 +43,14 @@ targets:
         product: cmark-gfm-extensions
       - package: MLXSwift
         product: MLX
+      - package: MLXSwift
+        product: MLXNN
+      - package: MLXSwift
+        product: MLXRandom
+      - package: MLXSwift
+        product: MLXFast
+      - package: SwiftTransformers
+        product: Tokenizers
       - package: Sparkle
       - target: LyricPreview
         embed: true

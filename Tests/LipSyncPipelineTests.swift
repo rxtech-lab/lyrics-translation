@@ -1,3 +1,4 @@
+import os
 @preconcurrency import AVFoundation
 import CoreGraphics
 import Foundation
@@ -127,6 +128,73 @@ final class LipSyncPipelineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
+    @MainActor func testLipSyncDownloadInterruptAndRetryPreservesPartialBytesAndProgress() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = LipSyncModelStore(directory: directory, defaults: defaults)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Mark the smaller shared files as already installed so only .unet is downloaded.
+        for file in [LipSyncModelFile.vae, .whisper, .features] {
+            try Data([1]).write(to: directory.appending(path: file.filename))
+            try file.digest.write(to: directory.appending(path: file.filename + ".source"), atomically: true, encoding: .utf8)
+        }
+        store.refresh()
+
+        let modelTotal = LipSyncModel.museTalk15.files.reduce(Int64(0)) { $0 + $1.bytes }
+        let sharedTotal = LipSyncModelFile.vae.bytes + LipSyncModelFile.whisper.bytes + LipSyncModelFile.features.bytes
+        let partialSize = 250_000
+        let attempt = OSAllocatedUnfairLock(initialState: 0)
+
+        store.fetcher = { _, _, staging, progress in
+            let current = attempt.withLock { $0 += 1; return $0 }
+            let manager = FileManager.default
+            if !manager.fileExists(atPath: staging.path) { manager.createFile(atPath: staging.path, contents: nil) }
+            let handle = try FileHandle(forWritingTo: staging)
+            defer { try? handle.close() }
+            let existing = Int(try handle.seekToEnd())
+            progress(Int64(existing))
+            if current == 1 {
+                try handle.write(contentsOf: Data(repeating: 0xAB, count: partialSize))
+                progress(Int64(partialSize))
+                throw LipSyncError.model("Connection interrupted")
+            }
+            XCTAssertEqual(existing, partialSize, "LipSync retry must resume from the preserved .download file")
+            progress(Int64(existing + 100_000))
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        store.installer = { file, staging, storage in
+            try Data([1]).write(to: storage.appending(path: file.filename))
+            try file.digest.write(to: storage.appending(path: file.filename + ".source"), atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: staging)
+        }
+
+        store.download(.museTalk15)
+        for _ in 0..<200 where store.downloading != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.phase, .failed("Connection interrupted"))
+        XCTAssertEqual(store.partialBytes(for: .unet), Int64(partialSize))
+        XCTAssertEqual(store.remainingBytes(for: .museTalk15), LipSyncModelFile.unet.bytes - Int64(partialSize))
+        XCTAssertEqual(store.downloadedBytes(for: .museTalk15), sharedTotal + Int64(partialSize))
+
+        var retryObserved: [(received: Int64, total: Int64)] = []
+        store.download(.museTalk15)
+        for _ in 0..<200 where store.downloading != nil {
+            if case .downloading(_, let received, let total) = store.phase {
+                retryObserved.append((received, total))
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(store.isInstalled(.museTalk15))
+        XCTAssertFalse(retryObserved.isEmpty)
+        for sample in retryObserved {
+            XCTAssertEqual(sample.total, modelTotal)
+            XCTAssertGreaterThanOrEqual(sample.received, sharedTotal + Int64(partialSize))
+        }
+    }
+
     /// Explicitly opt in to the 3.4 GB transfer. Seed the existing model in an isolated store and exercise
     /// the same download, conversion, selection and rendering paths as Settings and the storyboard sheet.
     @MainActor func testDownloadAndRenderAlternateModel() async throws {
@@ -148,6 +216,7 @@ final class LipSyncPipelineTests: XCTestCase {
         }
         store.refresh()
         let total = LipSyncModelFile.unetV1.bytes
+        let modelTotal = LipSyncModel.museTalk10.files.reduce(Int64(0)) { $0 + $1.bytes }
         XCTAssertEqual(store.remainingBytes(for: .museTalk10), total)
         if let checkpoint {
             try await Task.detached {
@@ -165,7 +234,7 @@ final class LipSyncPipelineTests: XCTestCase {
             store.download(.museTalk10)
             while store.downloading != nil, Date() < deadline {
                 if case .downloading(_, let bytes, let expected) = store.phase, bytes > 0 {
-                    XCTAssertEqual(expected, total)
+                    XCTAssertEqual(expected, modelTotal)
                     break
                 }
                 try await Task.sleep(for: .milliseconds(50))

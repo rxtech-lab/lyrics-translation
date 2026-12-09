@@ -283,7 +283,7 @@ struct LyricVideoView: DocumentWorkspaceContent {
                 Button("Create From Scratch") { direct(.create(studio.board, .fresh)) }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
-                Text("A video was made from an earlier version of this storyboard. Update it to keep its lettering and adapt it to the changes, or create a new video from scratch. Both are saved as a new version.")
+                Text("Update the latest video to carry its edits into the revised storyboard, or create a new video from scratch. Both are saved as a new version.")
             }
             .sheet(isPresented: $configuringStoryboard, onDismiss: { artworkConfiguration = .load() }) { storyboardSettings }
             .sheet(isPresented: $choosingLook) { lookSheet }
@@ -824,11 +824,12 @@ struct LyricVideoView: DocumentWorkspaceContent {
         case fresh
     }
 
-    /// The newest video of this storyboard, made from another version, whose lettering a new video can continue.
+    /// The newest video of this storyboard, made from another version, that a storyboard update can continue.
     static func updatableVideo(for board: VideoStoryboard, in song: Song) -> LyricVideoScript? {
-        guard board.track != VideoLyricMode.none.rawValue,
-              let video = song.videoHistory.first(where: { $0.storyboardID == board.id }),
-              video.storyboardVersionID != board.versionID, video.files?["video.tsx"] != nil else { return nil }
+        guard let video = song.videoHistory.first(where: { $0.storyboardID == board.id }),
+              video.storyboardVersionID != board.versionID, video.files?["video.tsx"] != nil,
+              board.track != VideoLyricMode.none.rawValue ||
+                (video.track == board.track && video.files?["storyboard.ts"] != nil) else { return nil }
         return video
     }
 
@@ -1018,24 +1019,36 @@ struct LyricVideoView: DocumentWorkspaceContent {
             switch request {
             case .create(var plan, let start, let playingVideo):
                 let approved = plan
-                // The newest video of this storyboard, including refinements made after it, unless the user starts over.
-                let previous = playingVideo ?? (start == .update ? song.videoHistory.first { $0.storyboardID == plan.id } : nil)
+                let previous = playingVideo ?? (start == .update ? Self.updatableVideo(for: plan, in: song) : nil)
+                let version = previous.flatMap { video in
+                    song.storyboards.first { $0.id == plan.id }?.snapshot(video.storyboardVersionID)
+                }
                 let lettering = previous.flatMap { video in
-                    song.storyboards.first { $0.id == plan.id }?.snapshot(video.storyboardVersionID).flatMap { Self.lettering(from: video, madeFrom: $0, for: &plan) }
+                    version.flatMap { Self.lettering(from: video, madeFrom: $0, for: &plan) }
                 }
                 if let last = plan.shots.indices.last, plan.shots[last].medium == .image, data.duration > plan.shots[last].start + 1 { plan.shots[last].end = data.duration }
+                let previousStaging = PreviewScenePlan(previous?.files?["storyboard.ts"])
+                let retainedImages = version.flatMap {
+                    previousStaging?.reusableImages(from: $0, in: plan, assets: previous?.assets ?? [:])
+                } ?? []
                 var placed: [String: [VideoStoryboard.Placed]] = [:]
                 if plan.look.style.usesArtwork {
                     status = "Painting the scenes…"
-                    (assets, placed) = try await VideoArtist(plan.artworkConfiguration).paint(plan) { done, total in
+                    (assets, placed) = try await VideoArtist(plan.artworkConfiguration).paint(plan, excluding: retainedImages) { done, total in
                         if !cancelling { detail = "\(done) of \(total)" }
                     }
                 }
                 try plan.addClips(to: &assets)
-                locked = ["kit.tsx": VideoKit.source, "storyboard.ts": try plan.source(placed)]
+                var staging = try plan.source(placed)
+                if let previous, let generated = PreviewScenePlan(staging) {
+                    let generatedAssets = assets
+                    assets = previous.assets ?? [:]
+                    staging = try generated.retainingImages(retainedImages, from: previousStaging, assets: &assets, adding: generatedAssets)
+                }
+                locked = ["kit.tsx": VideoKit.source, "storyboard.ts": staging]
                 if lyricMode == .none {
-                    var files = locked
-                    files["video.tsx"] = Self.pictureOnlyStage
+                    let source = previous.flatMap { $0.track == plan.track ? Self.previousLettering($0) : nil }
+                    let files = (source ?? ["video.tsx": Self.pictureOnlyStage]).merging(locked) { $1 }
                     var video = LyricVideoScript(track: plan.track, files: files, assets: assets, style: "\(plan.title) · \(plan.look.label)",
                                                 agent: "Storyboard", storyboardID: plan.id, storyboardVersionID: plan.versionID)
                     video.note = approved.versionNote

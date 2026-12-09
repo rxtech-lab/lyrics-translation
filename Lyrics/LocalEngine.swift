@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import MLX
+import RxAgentSDK
 
 /// stable-diffusion.cpp's `sd-cli`: one native Metal engine for local image and video models.
 /// It is a separate download, pinned to one release and verified by its SHA-256. It is never shipped in the app.
@@ -102,7 +103,21 @@ enum StableDiffusionBuild {
 struct EngineMapping: Codable, Hashable, Sendable {
     enum Engine: String, Codable, Sendable {
         case stableDiffusion = "stable-diffusion.cpp"
-        var title: String { rawValue }
+        case mlx = "mlx"
+
+        var title: String {
+            switch self {
+            case .stableDiffusion: StableDiffusionBuild.title
+            case .mlx: MLXEngineBuild.title
+            }
+        }
+
+        var shortBadge: String {
+            switch self {
+            case .stableDiffusion: "sd.cpp"
+            case .mlx: "Apple MLX"
+            }
+        }
     }
 
     /// Engine options that take a model file.
@@ -173,7 +188,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
         var referenceStrength: Double = 0.75
         var refineStrength: Double = 0.6
         var fps: Int?
-        /// Frame counts the model accepts are 4n + 1 for Wan.
+        /// Frame counts the model accepts are 4n + 1 for Wan, 8n + 1 for LTX-Video.
         var frameStep: Int?
         var clipOnCPU = false
         var offloadToCPU = false
@@ -192,19 +207,83 @@ struct EngineMapping: Codable, Hashable, Sendable {
     var origin: Origin
     var imageFormat: ImageFormat?
     var videoFormat: VideoFormat?
+    /// Native Apple MLX component and tokenizer manifest; omitted for `stable-diffusion.cpp` mappings.
+    var mlx: MLXManifest? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case engine, components, preparations, settings, operations, inputs, origin, imageFormat, videoFormat, mlx
+    }
+
+    init(engine: Engine = .stableDiffusion, components: [Component], preparations: [Preparation] = [],
+         settings: Settings, operations: Set<MediaOperation>, inputs: Set<MediaInput>, origin: Origin,
+         imageFormat: ImageFormat? = nil, videoFormat: VideoFormat? = nil, mlx: MLXManifest? = nil) {
+        self.engine = engine
+        self.components = components
+        self.preparations = preparations
+        self.settings = settings
+        self.operations = operations
+        self.inputs = inputs
+        self.origin = origin
+        self.imageFormat = imageFormat
+        self.videoFormat = videoFormat
+        self.mlx = mlx
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try c.decodeIfPresent(Engine.self, forKey: .engine) ?? .stableDiffusion
+        components = try c.decodeIfPresent([Component].self, forKey: .components) ?? []
+        preparations = try c.decodeIfPresent([Preparation].self, forKey: .preparations) ?? []
+        settings = try c.decode(Settings.self, forKey: .settings)
+        operations = try c.decode(Set<MediaOperation>.self, forKey: .operations)
+        inputs = try c.decode(Set<MediaInput>.self, forKey: .inputs)
+        origin = try c.decode(Origin.self, forKey: .origin)
+        imageFormat = try c.decodeIfPresent(ImageFormat.self, forKey: .imageFormat)
+        videoFormat = try c.decodeIfPresent(VideoFormat.self, forKey: .videoFormat)
+        mlx = try c.decodeIfPresent(MLXManifest.self, forKey: .mlx)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(engine, forKey: .engine)
+        try c.encode(components, forKey: .components)
+        try c.encode(preparations, forKey: .preparations)
+        try c.encode(settings, forKey: .settings)
+        try c.encode(operations, forKey: .operations)
+        try c.encode(inputs, forKey: .inputs)
+        try c.encode(origin, forKey: .origin)
+        try c.encodeIfPresent(imageFormat, forKey: .imageFormat)
+        try c.encodeIfPresent(videoFormat, forKey: .videoFormat)
+        try c.encodeIfPresent(mlx, forKey: .mlx)
+    }
 
     var isVideo: Bool { operations.contains(.video) }
+    var requiresCLI: Bool { engine == .stableDiffusion }
+    var engineVersion: String { engine == .mlx ? MLXEngineBuild.version : StableDiffusionBuild.version }
 
     func videoParameters(width: Int, height: Int, frames: Int, fps: Int?) -> (width: Int, height: Int, frames: Int, fps: Int) {
         if videoFormat == .miniMaxH3 {
-            // H3 generates on a 32-pixel grid at 24 fps with 17n + 5 frames.
-            return (max(64, (width + 31) / 32 * 32), max(64, (height + 31) / 32 * 32),
-                    (max(0, frames - 5) + 16) / 17 * 17 + 5, 24)
+            return Self.miniMaxVideoParameters(width: width, height: height, frames: frames)
+        }
+        if engine == .mlx, let manifest = mlx {
+            let grid = max(16, manifest.recipe.spatialGrid)
+            let alignedW = grid >= 32 ? max(64, (width + grid - 1) / grid * grid) : max(64, width / grid * grid)
+            let alignedH = grid >= 32 ? max(64, (height + grid - 1) / grid * grid) : max(64, height / grid * grid)
+            let step = manifest.recipe.temporalStep ?? settings.frameStep ?? 1
+            return (alignedW, alignedH, LocalGeneration.frameCount(frames, step: step), fps ?? settings.fps ?? 24)
         }
         return (max(64, width / 16 * 16), max(64, height / 16 * 16),
                 LocalGeneration.frameCount(frames, step: settings.frameStep ?? 1), fps ?? settings.fps ?? 16)
     }
 
+    static func miniMaxVideoParameters(width: Int, height: Int, frames: Int) -> (width: Int, height: Int, frames: Int, fps: Int) {
+        // H3 generates on a 32-pixel grid at 24 fps with 17n + 5 frames.
+        (max(64, (width + 31) / 32 * 32), max(64, (height + 31) / 32 * 32),
+         (max(0, frames - 5) + 16) / 17 * 17 + 5, 24)
+    }
+
+    /// Legacy-compatible fingerprint for `stable-diffusion.cpp`. Because `mlx` is omitted when nil,
+    /// existing `stable-diffusion.cpp` readiness and cache keys remain byte-for-byte identical.
     var fingerprint: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -220,6 +299,12 @@ struct EngineMapping: Codable, Hashable, Sendable {
         return SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Order-independent canonical identity for Apple MLX readiness and cache keys.
+    func mlxIdentity(files: [LocalModelFile]) -> String {
+        guard let mlx else { return fingerprint }
+        return mlx.deterministicFingerprint(files: files, settings: settings, operations: operations, inputs: inputs)
+    }
+
     var originDescription: String {
         switch origin {
         case .builtIn(let name): "Built-in mapping · \(name)"
@@ -231,12 +316,23 @@ struct EngineMapping: Codable, Hashable, Sendable {
 
     /// Paths an installation must contain for this mapping, before preparation.
     var requiredPaths: [String] {
+        if engine == .mlx {
+            return mlx?.requiredPaths ?? []
+        }
         let prepared = Set(preparations.map(\.output))
         return Array(Set(components.filter { !$0.prepared || !prepared.contains($0.file) }.map(\.file) + preparations.flatMap(\.inputs))).sorted()
     }
 
     /// Why a mapping cannot be used with `files`, or nil when every reference is recognized and inside the installation.
     func problem(installed files: Set<String>) -> String? {
+        if engine == .mlx {
+            guard let manifest = mlx else { return "The Apple MLX mapping is missing its manifest." }
+            guard components.isEmpty, preparations.isEmpty else {
+                return "Apple MLX mappings use an MLX manifest instead of sd-cli components or preparations."
+            }
+            return MLXManifestValidator.structuralProblem(manifest, installed: files, operations: operations,
+                                                          inputs: inputs, settings: settings)
+        }
         let outputs = Set(preparations.map(\.output))
         guard !components.isEmpty else { return "The mapping names no model files." }
         guard components.contains(where: { $0.flag == .diffusionModel || $0.flag == .model }) else { return "The mapping has no diffusion model file." }
@@ -336,7 +432,7 @@ struct EngineMapping: Codable, Hashable, Sendable {
 // MARK: Safetensors
 
 enum SafetensorsFile {
-    struct Entry { var name: String; var dtype: String; var shape: [Int]; var source: URL; var offset: UInt64; var length: UInt64 }
+    struct Entry: Sendable { var name: String; var dtype: String; var shape: [Int]; var source: URL; var offset: UInt64; var length: UInt64 }
 
     static func entries(_ url: URL) throws -> [Entry] {
         let handle = try FileHandle(forReadingFrom: url)
@@ -352,6 +448,7 @@ enum SafetensorsFile {
             guard let info = value as? [String: Any], let dtype = info["dtype"] as? String, let shape = info["shape"] as? [Int],
                   let offsets = info["data_offsets"] as? [NSNumber], offsets.count == 2 else { throw LocalModelError("\(name) has an invalid entry.") }
             let start = offsets[0].uint64Value, end = offsets[1].uint64Value
+            guard end >= start else { throw LocalModelError("\(name) has invalid data offsets.") }
             return Entry(name: name, dtype: dtype, shape: shape, source: url, offset: 8 + length + start, length: end - start)
         }
     }
@@ -613,12 +710,15 @@ enum EngineProcess {
     struct Image: Sendable { var png: Data; var peakMemory: UInt64 }
     struct Clip: Sendable { var mp4: Data; var peakMemory: UInt64 }
 
-    /// What a job needs before it can start: an installed engine and a model that is Ready for the operation.
+    /// What a job needs before it can start: an installed engine (when required) and a model that is Ready for the operation.
     static func blocker(_ ref: LocalModelRef, _ operation: MediaOperation, inputs: Set<MediaInput> = [], checking: Bool = false) -> String? {
         let library = LocalModelLibrary.shared
         guard let record = library.record(ref) else { return "\(ref.repo) was deleted. Choose another model." }
         guard record.installed else { return "\(record.title) is not fully downloaded. Finish the download in Settings → Models." }
         guard !library.pendingRemoval.contains(record.id) else { return "\(record.title) is being removed." }
+        if ref.externalMLXPackage != nil, operation == .video {
+            return library.externalVideoProblem(record, inputs: inputs)
+        }
         guard let mapping = record.mapping else {
             if LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files) {
                 return "Open Settings → Models and choose the compatible MiniMax H3 download."
@@ -629,7 +729,9 @@ enum EngineProcess {
         if let missing = inputs.subtracting(mapping.inputs).first {
             return missing == .startFrame ? "\(record.title) cannot start a clip from a picture." : "\(record.title) cannot use reference pictures."
         }
-        guard LocalEngine.cli() != nil else { return "Install the \(StableDiffusionBuild.title) engine in Settings → Models." }
+        if mapping.requiresCLI, LocalEngine.cli() == nil {
+            return "Install the \(StableDiffusionBuild.title) engine in Settings → Models."
+        }
         if !checking, !library.isReady(record, operation) {
             if let failed = library.readiness(record, operation), failed.state != .ready {
                 return "\(record.title) failed its \(operation.title.lowercased()) check: \(failed.reason ?? "unknown error"). Retry it in Settings → Models."
@@ -658,11 +760,49 @@ enum EngineProcess {
                       reference: Data? = nil, checking: Bool = false, status: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Image {
         if let problem = blocker(ref, operation, inputs: reference == nil ? [] : [.referenceImage], checking: checking) { throw LocalModelError(problem) }
         let library = LocalModelLibrary.shared
-        guard let record = library.record(ref), let mapping = record.mapping, let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
+        guard let record = library.record(ref), let mapping = record.mapping else { throw LocalModelError("The model is unavailable.") }
+        let strength = operation == .refineFrame ? mapping.settings.refineStrength : mapping.settings.referenceStrength
+
+        if mapping.engine == .mlx {
+            guard let manifest = mapping.mlx else { throw LocalModelError("The Apple MLX mapping is missing its manifest.") }
+            let grid = max(16, manifest.recipe.spatialGrid)
+            let alignedW = max(64, width / grid * grid)
+            let alignedH = max(64, height / grid * grid)
+            let identity = mapping.mlxIdentity(files: record.files)
+            let key = cacheKey(["mlx", ref.id, MLXEngineBuild.version, identity, operation.rawValue, prompt,
+                                "\(alignedW)x\(alignedH)", String(seed), reference.map { VideoStoryboard.hash($0) } ?? "", String(strength)])
+            let cached = cacheDirectory.appending(path: key + ".png")
+            if !checking, let data = try? Data(contentsOf: cached) { return Image(png: data, peakMemory: 0) }
+            library.beginUse(record.id)
+            running += 1
+            defer { library.endUse(record.id); running -= 1 }
+            let sources = Dictionary(record.files.map { ($0.path, library.blobURL($0)) }, uniquingKeysWith: { first, _ in first })
+            let result = try await MLXMediaRuntime.shared.generateImage(
+                modelID: record.id,
+                title: record.title,
+                manifest: manifest,
+                fingerprint: identity,
+                sources: sources,
+                settings: mapping.settings,
+                operation: operation,
+                prompt: prompt,
+                width: alignedW,
+                height: alignedH,
+                seed: seed,
+                reference: reference,
+                status: status
+            )
+            if !checking {
+                try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                try? result.png.write(to: cached, options: .atomic)
+            }
+            return result
+        }
+
+        guard let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
         let isMiniMaxH3 = mapping.imageFormat == .miniMaxH3
         let width = isMiniMaxH3 ? max(64, (width + 31) / 32 * 32) : max(64, width / 16 * 16)
         let height = isMiniMaxH3 ? max(64, (height + 31) / 32 * 32) : max(64, height / 16 * 16)
-        let strength = operation == .refineFrame ? mapping.settings.refineStrength : mapping.settings.referenceStrength
         // The model's identity and revision are part of the key, so another model never reuses this result.
         let key = cacheKey([ref.id, StableDiffusionBuild.version, mapping.fingerprint, operation.rawValue, prompt,
                             "\(width)x\(height)", String(seed), reference.map { VideoStoryboard.hash($0) } ?? "", String(strength)])
@@ -709,8 +849,7 @@ enum EngineProcess {
         return Image(png: png, peakMemory: peak)
     }
 
-    /// An MP4. Frame counts are rounded to what the model accepts.
-    /// The nearest frame count the model accepts (Wan takes 4n + 1).
+    /// The nearest frame count the model accepts (Wan takes 4n + 1, LTX-Video takes 8n + 1).
     nonisolated static func frameCount(_ frames: Int, step: Int) -> Int {
         let step = max(1, step)
         return max(1, (frames - 1 + step / 2) / step * step + 1)
@@ -721,8 +860,67 @@ enum EngineProcess {
                       progress: @escaping @MainActor (LocalClipProgress) -> Void = { _ in }) async throws -> Clip {
         if let problem = blocker(ref, .video, inputs: startFrame == nil ? [] : [.startFrame], checking: checking) { throw LocalModelError(problem) }
         let library = LocalModelLibrary.shared
-        guard let record = library.record(ref), let mapping = record.mapping, let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
+        guard let record = library.record(ref) else { throw LocalModelError("The model is unavailable.") }
+        if let package = ref.externalMLXPackage, package.supportsStudioVideo {
+            return try await externalMiniMaxVideo(record, package: package, prompt: prompt, width: width, height: height,
+                                                  frames: frames, seed: seed, startFrame: startFrame, checking: checking,
+                                                  showPreview: showPreview, progress: progress)
+        }
+        guard let mapping = record.mapping else { throw LocalModelError("The model is unavailable.") }
         let (width, height, frames, fps) = mapping.videoParameters(width: width, height: height, frames: frames, fps: fps)
+
+        if mapping.engine == .mlx {
+            guard let manifest = mapping.mlx else { throw LocalModelError("The Apple MLX mapping is missing its manifest.") }
+            let identity = mapping.mlxIdentity(files: record.files)
+            let key = cacheKey(["mlx", ref.id, MLXEngineBuild.version, identity, "video", prompt, "\(width)x\(height)",
+                                String(frames), String(fps), String(seed), startFrame.map { VideoStoryboard.hash($0) } ?? ""])
+            let cached = cacheDirectory.appending(path: key + ".mp4")
+            if !checking, let data = try? Data(contentsOf: cached) { return Clip(mp4: data, peakMemory: 0) }
+            library.beginUse(record.id)
+            running += 1
+            defer { library.endUse(record.id); running -= 1 }
+            let sources = Dictionary(record.files.map { ($0.path, library.blobURL($0)) }, uniquingKeysWith: { first, _ in first })
+            let (updates, channel) = AsyncStream<LocalClipProgress>.makeStream()
+            let display = Task { @MainActor in
+                var picture: Data?
+                for await var update in updates {
+                    if showPreview {
+                        if let pic = update.picture { picture = pic }
+                        update.picture = picture
+                    }
+                    if !Task.isCancelled { progress(update) }
+                }
+            }
+            defer { channel.finish(); display.cancel() }
+            let clip = try await MLXMediaRuntime.shared.generateVideo(
+                modelID: record.id,
+                title: record.title,
+                manifest: manifest,
+                fingerprint: identity,
+                sources: sources,
+                settings: mapping.settings,
+                prompt: prompt,
+                width: width,
+                height: height,
+                frames: frames,
+                fps: fps,
+                seed: seed,
+                startFrame: startFrame,
+                showPreview: showPreview
+            ) { update in
+                channel.yield(update)
+            }
+            channel.finish()
+            await display.value
+            try Task.checkCancellation()
+            if !checking {
+                try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                try? clip.mp4.write(to: cached, options: .atomic)
+            }
+            return clip
+        }
+
+        guard let cli = LocalEngine.cli() else { throw LocalModelError("The model is unavailable.") }
         let key = cacheKey([ref.id, StableDiffusionBuild.version, mapping.fingerprint, "video", prompt, "\(width)x\(height)",
                             String(frames), String(fps), String(seed), startFrame.map { VideoStoryboard.hash($0) } ?? ""])
         let cached = cacheDirectory.appending(path: key + ".mp4")
@@ -790,5 +988,83 @@ enum EngineProcess {
             try? data.write(to: cached, options: .atomic)
         }
         return Clip(mp4: data, peakMemory: peak)
+    }
+
+    private static func externalMiniMaxVideo(
+        _ record: LocalModelRecord, package: ExternalMLXPackage, prompt: String, width: Int, height: Int, frames: Int,
+        seed: Int, startFrame: Data?, checking: Bool, showPreview: Bool,
+        progress: @escaping @MainActor (LocalClipProgress) -> Void
+    ) async throws -> Clip {
+        let library = LocalModelLibrary.shared
+        let (width, height, frames, fps) = EngineMapping.miniMaxVideoParameters(width: width, height: height, frames: frames)
+        let steps = 16
+        let cacheKey = cacheKey(["external-minimax-h3", record.id, library.externalMLXCheckKey(record), prompt,
+                                 "\(width)x\(height)", String(frames), String(steps), String(seed),
+                                 startFrame.map { VideoStoryboard.hash($0) } ?? ""])
+        let cached = cacheDirectory.appending(path: cacheKey + ".mp4")
+        if !checking, let data = try? Data(contentsOf: cached) { return Clip(mp4: data, peakMemory: 0) }
+
+        library.beginUse(record.id)
+        running += 1
+        defer { library.endUse(record.id); running -= 1 }
+        progress(.init(phase: .preparing(steps: steps - 1), frames: frames, picture: showPreview ? startFrame : nil))
+        let runtime = await library.runtimeDetector(package)
+        guard runtime.installed, let launcher = runtime.location else {
+            throw LocalModelError("Install or repair \(package.runtime) in Settings → Models.")
+        }
+        let layout = try library.externalMLXFolder(for: record)
+        let work = FileManager.default.temporaryDirectory.appending(path: "LyricLocal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let start = try startFrame.map { data in
+            let url = work.appending(path: "start.png")
+            try LocalFrames.fitted(data, width: width, height: height).write(to: url)
+            return url
+        }
+        let output = work.appending(path: "out.mp4")
+        let arguments = try ExternalMLXPackageCheck.miniMaxArguments(
+            package: package, layout: layout, output: output, prompt: prompt, width: width, height: height,
+            duration: Double(frames) / Double(fps), steps: steps, seed: seed, startFrame: start
+        )
+        var environment = await ShellEnvironment.shared.environment()
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["TRANSFORMERS_OFFLINE"] = "1"
+        let (updates, channel) = AsyncStream<LocalClipProgress>.makeStream()
+        let display = Task { @MainActor in
+            for await update in updates where !Task.isCancelled { progress(update) }
+        }
+        defer { channel.finish(); display.cancel() }
+        let result = try await ExternalMLXRuntimeInstaller.defaultRunCommand(
+            executable: launcher, arguments: arguments, environment: environment, workingDirectory: work
+        ) { output in
+            for line in output.split(whereSeparator: \.isNewline) {
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                guard fields.count >= 2, fields[0] == "step" else { continue }
+                let counts = fields[1].split(separator: "/").compactMap { Int($0) }
+                guard counts.count == 2, counts[0] > 0, counts[0] <= counts[1] else { continue }
+                channel.yield(.init(phase: .sampling(done: counts[0], total: counts[1]), frames: frames,
+                                    picture: showPreview ? startFrame : nil))
+                if counts[0] == counts[1] {
+                    channel.yield(.init(phase: .decoding, frames: frames, picture: showPreview ? startFrame : nil))
+                }
+            }
+        }
+        channel.finish()
+        await display.value
+        try Task.checkCancellation()
+        guard result.exitCode == 0 else {
+            let reason = ExternalMLXPackageCheck.lastOutputLine(result.output)
+            throw LocalModelError("\(package.runtime) failed to generate a clip. \(reason)")
+        }
+        progress(.init(phase: .encoding, frames: frames))
+        let (mp4, inspection) = try await ExternalMLXPackageCheck.videoOutput(at: output, runtime: package.runtime)
+        try Task.checkCancellation()
+        if !checking {
+            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            try? mp4.write(to: cached, options: .atomic)
+        }
+        progress(.init(phase: .finishing, frames: inspection.frames))
+        return Clip(mp4: mp4, peakMemory: 0)
     }
 }

@@ -1,7 +1,10 @@
+import AVKit
+import AppKit
 import RxAgentSDK
 import SwiftUI
 
 private enum ModelListItem: Hashable, Identifiable {
+    case mlxEngine
     case engine
     case recommended(RecommendedModel)
     case library(String)
@@ -16,23 +19,39 @@ private enum InstallCatalog: String, Identifiable {
     var id: Self { self }
 }
 
-private struct RecommendedModel: Identifiable, Hashable {
+struct RecommendedModel: Identifiable, Hashable {
     let repo: String
     let title: String
     let group: LocalModelGroup
-    var variant: String?
-    var id: String { repo }
+    let variant: String
+    let revision: String?
+    var id: String { "\(repo)@\(revision ?? "")#\(variant)" }
+    var externalPackage: ExternalMLXPackage? { revision.flatMap { ExternalMLXPackage.match(repo: repo, revision: $0) } }
 
     static let miniMaxH3 = Self(repo: LocalModelPlanner.miniMaxH3GGUFRepository, title: "MiniMax H3 · Quantized",
-                                group: .video, variant: LocalModelPlanner.miniMaxH3Variant)
+                                group: .video, variant: LocalModelPlanner.miniMaxH3Variant, revision: nil)
 
-    static let presets: [Self] = [
-        miniMaxH3,
-        .init(repo: "Wan-AI/Wan2.1-T2V-1.3B", title: "Wan 2.1 T2V · 1.3B", group: .video),
-        .init(repo: "Lightricks/LTX-Video", title: "LTX-Video", group: .video, variant: "ltxv-2b-0.9.8-distilled.safetensors"),
-        .init(repo: "black-forest-labs/FLUX.1-schnell", title: "FLUX.1 schnell", group: .image),
-        .init(repo: "black-forest-labs/FLUX.1-dev", title: "FLUX.1 dev", group: .image),
-    ]
+    static let ltxVideoDistilledMLX = Self(repo: MLXCatalog.ltxVideoRepo, title: MLXCatalog.ltxVideoDistilledVariant,
+                                           group: .video, variant: MLXCatalog.ltxVideoDistilledVariant,
+                                           revision: MLXCatalog.ltxVideoRevision)
+    static let flux1SchnellMLX = Self(repo: MLXCatalog.flux1SchnellRepo, title: MLXCatalog.flux1SchnellVariant,
+                                      group: .image, variant: MLXCatalog.flux1SchnellVariant,
+                                      revision: MLXCatalog.flux1SchnellRevision)
+
+    static let presets: [Self] = [.ltxVideoDistilledMLX, .flux1SchnellMLX] + ExternalMLXPackage.catalog.map { package in
+        Self(repo: package.repo, title: package.title, group: package.group,
+             variant: package.title, revision: package.revision)
+    }
+
+    static func visiblePresets(for group: LocalModelGroup, records: [LocalModelRecord]) -> [Self] {
+        presets.filter { preset in
+            preset.group == group && !records.contains { record in
+                record.installed && record.ref.repo.caseInsensitiveCompare(preset.repo) == .orderedSame
+                    && record.ref.variant == preset.variant
+                    && (preset.revision == nil || record.ref.revision == preset.revision)
+            }
+        }
+    }
 }
 
 struct ModelsSettingsView: View {
@@ -121,9 +140,11 @@ struct ModelsSettingsView: View {
             recommendations(for: .video)
             recommendations(for: .image)
 
-            Section("Generation Engine") {
-                modelRow(.engine, title: engine.title, subtitle: engine.installed ? "Installed" : "Not installed",
-                         symbol: "cpu", tint: .secondary)
+            Section("Generation Engines") {
+                modelRow(.mlxEngine, title: MLXEngineBuild.title, subtitle: "Built-in · Ready on Apple Silicon",
+                         symbol: "cpu", tint: .teal)
+                modelRow(.engine, title: engine.title, subtitle: engine.installed ? "Optional · Installed" : "Optional · Not installed",
+                         symbol: "terminal", tint: .secondary)
             }
         }
         .formStyle(.grouped)
@@ -149,10 +170,11 @@ struct ModelsSettingsView: View {
                             ContentUnavailableView("Model Removed", systemImage: "trash")
                         }
                     case .recommended(let preset):
-                        HubModelDetail(repo: preset.repo, revision: nil, showDownloads: true, preferredVariant: preset.variant) {
+                        HubModelDetail(repo: preset.repo, revision: preset.revision, showDownloads: true, preferredVariant: preset.variant) {
                             selection = .library($0.id)
                         }
                         .navigationTitle(preset.title)
+                    case .mlxEngine: MLXEngineDetail().navigationTitle(MLXEngineBuild.title)
                     case .engine: EngineDetail().navigationTitle(engine.title)
                     case .lipSync(let model): LipSyncModelDetail(model: model).navigationTitle(model.title)
                     case .upscaler(let model): UpscalerModelDetail(model: model).navigationTitle(model.title)
@@ -176,12 +198,7 @@ struct ModelsSettingsView: View {
     }
 
     @ViewBuilder private func recommendations(for group: LocalModelGroup) -> some View {
-        let presets = RecommendedModel.presets.filter { preset in
-            preset.group == group && !library.records.contains { record in
-                record.installed && record.ref.repo.caseInsensitiveCompare(preset.repo) == .orderedSame
-                    && (preset.variant == nil || record.ref.variant == preset.variant)
-            }
-        }
+        let presets = RecommendedModel.visiblePresets(for: group, records: library.records)
         if !presets.isEmpty {
             Section(group == .video ? "Recommended Video Models" : "Recommended Image Models") {
                 ForEach(presets) { preset in
@@ -189,7 +206,8 @@ struct ModelsSettingsView: View {
                         icon(group.symbol, tint: group == .video ? .indigo : .blue)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(preset.title).fontWeight(.medium)
-                            Text(preset.repo).font(.callout).foregroundStyle(.secondary)
+                            Text(preset.externalPackage.map { "\(preset.repo) · Requires \($0.runtime)" } ?? preset.repo)
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button("Get") { selection = .recommended(preset) }
@@ -221,16 +239,25 @@ struct ModelsSettingsView: View {
     }
 
     private func recordRow(_ record: LocalModelRecord) -> some View {
-        modelRow(.library(record.id), title: record.title, subtitle: record.group.title + " · " + status(record),
-                 symbol: record.group.symbol, tint: record.group == .video ? .indigo : .blue)
+        let badge: (String, Color)? = record.mapping.map { mapping in
+            (mapping.engine.shortBadge, mapping.engine == .mlx ? .teal : .secondary)
+        }
+        return modelRow(.library(record.id), title: record.title, subtitle: record.group.title + " · " + status(record),
+                        symbol: record.group.symbol, tint: record.group == .video ? .indigo : .blue, badge: badge)
     }
 
-    private func modelRow(_ item: ModelListItem, title: String, subtitle: String, symbol: String, tint: Color) -> some View {
+    private func modelRow(_ item: ModelListItem, title: String, subtitle: String, symbol: String, tint: Color,
+                          badge: (String, Color)? = nil) -> some View {
         Button { selection = item } label: {
             HStack(spacing: 12) {
                 icon(symbol, tint: tint)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).fontWeight(.medium)
+                    HStack(spacing: 6) {
+                        Text(title).fontWeight(.medium)
+                        if let (text, color) = badge {
+                            EngineBadge(text: text, tint: color)
+                        }
+                    }
                     Text(subtitle).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -242,12 +269,54 @@ struct ModelsSettingsView: View {
         .buttonStyle(.plain)
     }
 
+    private func stoppedProgressSummary(_ record: LocalModelRecord) -> String? {
+        let downloaded = library.downloadedBytes(record.files)
+        guard downloaded > 0 else { return nil }
+        if !record.hasUnknownSizes, record.downloadBytes > 0 {
+            let fraction = min(1, Double(downloaded) / Double(record.downloadBytes))
+            return fraction.formatted(.percent.precision(.fractionLength(0)))
+        }
+        return LocalModelLibrary.size(downloaded)
+    }
+
     private func status(_ record: LocalModelRecord) -> String {
         if let activity = library.activity[record.id] { return ModelActivityText(activity: activity).short }
         if library.pendingRemoval.contains(record.id) { return "Removing after the current job…" }
         if record.integrityProblem != nil, !record.installed { return "Needs repair" }
-        if record.downloadProblem != nil { return "Download stopped" }
-        guard record.installed else { return "Not downloaded" }
+        if record.downloadProblem != nil {
+            if let summary = stoppedProgressSummary(record) { return "Download stopped · \(summary)" }
+            return "Download stopped"
+        }
+        guard record.installed else {
+            if let summary = stoppedProgressSummary(record) { return "Partially downloaded · \(summary)" }
+            return "Not downloaded"
+        }
+        if let package = record.ref.externalMLXPackage {
+            let sampleLabel = package.sampleKind == .video ? "video" : "image"
+            if let result = library.externalMLXCheck(record) {
+                switch result.state {
+                case .passed:
+                    if let sample = result.sample {
+                        switch sample.state {
+                        case .passed:
+                            return "Verified · Sample \(sampleLabel) passed"
+                        case .failed:
+                            return "Weights verified · Sample \(sampleLabel) failed"
+                        case .skipped:
+                            break
+                        }
+                    }
+                    return result.runtime?.installed == true
+                        ? "Verified · \(package.runtime) installed"
+                        : "Verified · Requires \(package.runtime)"
+                case .failed:
+                    return "Check failed · Requires \(package.runtime)"
+                case .cancelled:
+                    return "Check cancelled · Requires \(package.runtime)"
+                }
+            }
+            return "Downloaded · Requires \(package.runtime)"
+        }
         guard let mapping = record.mapping else {
             if LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files) {
                 return library.miniMaxH3Package?.installed == true ? "Installed · quantized weights downloaded" : "Installed · requires compatible weights"
@@ -258,6 +327,20 @@ struct ModelsSettingsView: View {
         return ready == mapping.operations.count ? "Installed · Ready" : "Installed · \(ready) of \(mapping.operations.count) ready"
     }
 
+}
+
+private struct EngineBadge: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
 }
 
 /// Human text for a library activity.
@@ -271,6 +354,7 @@ struct ModelActivityText {
         case .verifying: return "Verifying files…"
         case .preparing: return "Preparing files…"
         case .checking(let operation, _): return "Checking \(operation.title.lowercased())…"
+        case .checkingPackage: return "Checking model files…"
         case .mapping: return "Mapping with agent…"
         }
     }
@@ -361,13 +445,19 @@ struct HubModelDetail: View {
     @State private var library = LocalModelLibrary.shared
 
     let preferredVariant: String?
+    let preferMLX: Bool
 
-    init(repo: String, revision: String?, showDownloads: Bool = false, preferredVariant: String? = nil,
+    private var externalPackage: ExternalMLXPackage? {
+        repository.flatMap { ExternalMLXPackage.match(repo: $0.id, revision: $0.revision) }
+    }
+
+    init(repo: String, revision: String?, showDownloads: Bool = false, preferredVariant: String? = nil, preferMLX: Bool = false,
          added: @escaping (LocalModelRecord) -> Void) {
         self.repo = repo
         self.revision = revision
         self.added = added
         self.preferredVariant = preferredVariant
+        self.preferMLX = preferMLX
         _tab = State(initialValue: showDownloads ? .downloads : .readme)
     }
 
@@ -391,7 +481,7 @@ struct HubModelDetail: View {
             detail
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if tab == .downloads, let repository, let selected = plans.first(where: { $0.name == plan }) {
+            if tab == .downloads, !loading, failure == nil, let repository, let selected = plans.first(where: { $0.name == plan }) {
                 let ref = LocalModelRef(repo: repository.id, revision: repository.revision, variant: selected.name)
                 let existing = library.record(ref)
                 let filesOnDisk = !selected.files.isEmpty && selected.files.allSatisfy(library.hasDownloaded)
@@ -447,7 +537,9 @@ struct HubModelDetail: View {
                         Label("Restricted repository: accept its terms on Hugging Face and sign in under Settings → Models to download it.", systemImage: "lock.fill")
                             .foregroundStyle(.secondary)
                     }
-                    if let mapping = plans.first(where: { $0.name == plan })?.mapping {
+                    if let externalPackage {
+                        LabeledContent("Kind", value: externalPackage.group.title)
+                    } else if let mapping = plans.first(where: { $0.name == plan })?.mapping {
                         LabeledContent("Kind", value: mapping.isVideo ? LocalModelGroup.video.title : LocalModelGroup.image.title)
                     } else {
                         Picker("Kind", selection: $group) {
@@ -460,20 +552,37 @@ struct HubModelDetail: View {
                     if plans.isEmpty {
                         Text("No model files were found in this repository.").foregroundStyle(.secondary)
                     } else {
-                        Picker("Variant", selection: $plan) { ForEach(plans) { Text($0.name).tag($0.name) } }
+                        if plans.count > 1 {
+                            Picker("Variant", selection: $plan) { ForEach(plans) { Text($0.name).tag($0.name) } }
+                        }
                         if let selected = plans.first(where: { $0.name == plan }) {
                             if let note = selected.note { Text(note).font(.caption).foregroundStyle(.secondary) }
                             let unknown = selected.files.contains { $0.size == nil }
                             LabeledContent("Download size", value: LocalModelLibrary.size(selected.bytes) + (unknown ? " + files of unknown size" : ""))
                             LabeledContent("Still to download", value: LocalModelLibrary.size(library.remainingBytes(selected.files)))
                             LabeledContent("Available on this Mac", value: library.availableBytes.map(LocalModelLibrary.size) ?? "Unknown")
-                            if selected.mapping == nil,
+                            if let externalPackage {
+                                ExternalMLXCompatibility(package: externalPackage)
+                            } else if selected.mapping == nil,
                                LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: repository.id, files: selected.files) {
                                 MiniMaxH3CompatibilityNotice(package: library.miniMaxH3Package, open: added)
+                            } else if let mapping = selected.mapping {
+                                LabeledContent("Engine") {
+                                    HStack(spacing: 6) {
+                                        Text(mapping.engine == .mlx ? "\(MLXEngineBuild.title) · Built-in" : StableDiffusionBuild.title)
+                                        EngineBadge(text: mapping.engine.shortBadge, tint: mapping.engine == .mlx ? .teal : .secondary)
+                                    }
+                                }
+                                if let mlx = mapping.mlx {
+                                    LabeledContent("Precision", value: mlx.precisionLabel)
+                                }
+                                LabeledContent("Engine settings", value: mapping.originDescription)
                             } else {
-                                LabeledContent("Engine settings", value: selected.mapping?.originDescription ?? "None built in · map with an agent after download")
+                                LabeledContent("Engine settings", value: "None built in · map with an agent after download")
                             }
-                            LabeledContent("Tested on this Mac", value: measured ?? "Untested configuration · memory and clip limits are unverified")
+                            if externalPackage == nil {
+                                LabeledContent("Tested on this Mac", value: measured ?? "Untested configuration · memory and clip limits are unverified")
+                            }
                             DisclosureGroup("\(selected.files.count) files") {
                                 ForEach(selected.files, id: \.path) { file in
                                     LabeledContent(file.path) {
@@ -507,14 +616,20 @@ struct HubModelDetail: View {
         defer { loading = false }
         do {
             let repository = try await HuggingFaceHub.repository(repo, revision: revision)
+            let plans = LocalModelPlanner.variants(of: repository)
+            if let preferredVariant, !plans.contains(where: { $0.name == preferredVariant }) {
+                throw LocalModelError("The \(preferredVariant) download is unavailable at this revision.")
+            }
             self.repository = repository
-            plans = LocalModelPlanner.variants(of: repository)
+            self.plans = plans
             library.refresh()
             let downloaded = plans.first { variant in
                 library.record(LocalModelRef(repo: repository.id, revision: repository.revision, variant: variant.name))?.installed == true
             }
-            plan = plans.first(where: { $0.name == preferredVariant })?.name ?? downloaded?.name ?? plans.first?.name ?? ""
-            group = LocalModelGroup.from(pipelineTag: repository.pipelineTag, tags: repository.tags) ?? (plans.first?.mapping?.isVideo == true ? .video : .image)
+            let mlxVariant = preferMLX ? plans.first(where: { $0.mapping?.engine == .mlx }) : nil
+            plan = preferredVariant ?? mlxVariant?.name ?? downloaded?.name ?? plans.first?.name ?? ""
+            group = externalPackage?.group ?? LocalModelGroup.from(pipelineTag: repository.pipelineTag, tags: repository.tags)
+                ?? (plans.first?.mapping?.isVideo == true ? .video : .image)
         } catch {
             failure = error.localizedDescription
         }
@@ -527,8 +642,12 @@ struct InstalledModelDetail: View {
     let record: LocalModelRecord
     let showCompatibleMiniMax: (LocalModelRecord?) -> Void
     @State private var library = LocalModelLibrary.shared
+    @State private var runtimeInstaller = ExternalMLXRuntimeInstaller.shared
     @State private var confirmingDelete = false
     @State private var showingMapper = false
+    @State private var runtimeSheetPackage: ExternalMLXPackage?
+    @State private var samplePreview: ExternalMLXSamplePreviewItem?
+    @State private var detectedRuntime: ExternalMLXCheckResult.RuntimeStatus?
     @State private var feedback: String?
 
     var body: some View {
@@ -546,7 +665,13 @@ struct InstalledModelDetail: View {
                     .help("Open on Hugging Face")
                 }
             }
-            if record.installed { compatibility }
+            if record.installed {
+                if let package = record.ref.externalMLXPackage {
+                    externalMLXCompatibility(package)
+                } else {
+                    compatibility
+                }
+            }
             Section {
                 Button(record.installed ? "Delete Model…" : "Delete Download…", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     .disabled(library.pendingRemoval.contains(record.id))
@@ -555,6 +680,16 @@ struct InstalledModelDetail: View {
         .formStyle(.grouped)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showingMapper) { MapModelSheet(record: record) }
+        .sheet(item: $runtimeSheetPackage) { package in
+            ExternalMLXRuntimeSheet(recordID: record.id, package: package)
+        }
+        .sheet(item: $samplePreview) { item in
+            ExternalMLXSampleSheet(item: item)
+        }
+        .task(id: "\(record.id)|\(runtimeInstaller.installedRevision)") {
+            guard record.installed, record.ref.externalMLXPackage != nil else { return }
+            detectedRuntime = await library.refreshExternalMLXRuntime(record.id)
+        }
         .confirmationDialog("Delete \(record.title)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Delete and Free \(LocalModelLibrary.size(library.reclaimableBytes(record)))", role: .destructive) {
                 do {
@@ -595,11 +730,29 @@ struct InstalledModelDetail: View {
         } else {
             let repair = record.integrityProblem != nil
             let retry = record.downloadProblem != nil
+            let partialCheckpoint = record.ref.externalMLXPackage?.checkpoint != nil && record.files.contains(where: library.hasDownloaded)
+            let downloaded = library.downloadedBytes(record.files)
+            let remaining = library.remainingBytes(record.files)
+            let total = record.downloadBytes
             HStack {
-                Text(repair ? "Needs Repair" : retry ? "Download Stopped" : "Not Downloaded").font(.headline)
+                Text(repair ? "Needs Repair" : retry ? "Download Stopped" : partialCheckpoint ? "Additional Files Required" : downloaded > 0 ? "Download Paused" : "Not Downloaded").font(.headline)
                 Spacer()
-                Button(repair ? "Repair Download" : retry ? "Retry" : "Download") { library.download(record.id) }
+                Button(repair ? "Repair Download" : retry ? "Retry" : partialCheckpoint ? "Download Missing Files" : downloaded > 0 ? "Resume Download" : "Download") { library.download(record.id) }
                     .buttonStyle(.borderedProminent)
+            }
+            if downloaded > 0 {
+                if !record.hasUnknownSizes, total > 0 {
+                    let fraction = min(1, Double(downloaded) / Double(total))
+                    ProgressView(value: Double(min(downloaded, total)), total: Double(total))
+                    Text("\(fraction.formatted(.percent.precision(.fractionLength(0)))) · \(LocalModelLibrary.size(downloaded)) of \(LocalModelLibrary.size(total)) downloaded")
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                } else {
+                    Text("\(LocalModelLibrary.size(downloaded)) downloaded")
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                }
+                LabeledContent("Still to download", value: LocalModelLibrary.size(remaining))
+            } else if record.ref.externalMLXPackage?.checkpoint != nil {
+                LabeledContent("Still to download", value: LocalModelLibrary.size(remaining))
             }
             if let problem = record.downloadProblem ?? record.integrityProblem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -607,15 +760,70 @@ struct InstalledModelDetail: View {
         }
     }
 
+    @ViewBuilder private func externalMLXCompatibility(_ package: ExternalMLXPackage) -> some View {
+        let result = library.externalMLXCheck(record)
+        let effectiveRuntime = detectedRuntime ?? result?.runtime
+        let busy = library.isBusy(record.id) || library.pendingRemoval.contains(record.id)
+        let sampleLabel = package.sampleKind == .video ? "video" : "image"
+        Section {
+            ExternalMLXCompatibility(package: package)
+            ExternalMLXCheckRow(record: record, result: result)
+            ExternalMLXRuntimeRow(
+                package: package,
+                runtime: effectiveRuntime,
+                onOpenRuntimeSheet: { runtimeSheetPackage = package }
+            )
+            ExternalMLXSampleRow(
+                record: record,
+                package: package,
+                result: result,
+                runtime: effectiveRuntime,
+                onPreview: { sample in
+                    if let path = sample.outputPath {
+                        samplePreview = ExternalMLXSamplePreviewItem(
+                            title: record.title,
+                            sample: sample,
+                            fileURL: URL(filePath: path)
+                        )
+                    }
+                }
+            )
+            HStack {
+                Button(result?.state == .passed && result?.sample?.state == .passed ? "Run Check Again" : "Run Check") {
+                    library.checkExternalMLX(record.id)
+                }
+                .disabled(busy)
+                if case .checkingPackage? = library.activity[record.id] {
+                    Button("Cancel Check") { library.cancel(record.id) }
+                }
+                Spacer()
+                Button("Show Model Files in Finder", systemImage: "folder") {
+                    do { NSWorkspace.shared.open(try library.externalMLXFolder(for: record)) }
+                    catch { feedback = error.localizedDescription }
+                }
+                .disabled(library.pendingRemoval.contains(record.id))
+            }
+        } header: {
+            Text("Compatibility on this Mac")
+        } footer: {
+            Text("Checks downloaded file integrity, safetensors headers, shard indexes, quantization metadata, config files, and the MLX folder layout, detects \(package.runtime), and generates a small sample \(sampleLabel) to verify end-to-end output.")
+        }
+    }
+
     @ViewBuilder private var compatibility: some View {
         let needsMiniMaxH3Pipeline = record.mapping == nil
             && LocalModelPlanner.isOriginalMiniMaxH3Checkpoint(repo: record.ref.repo, files: record.files)
+        let needsCLI = (record.mapping?.requiresCLI ?? true) && LocalEngine.cli() == nil
         Section {
-            if LocalEngine.cli() == nil, !needsMiniMaxH3Pipeline {
-                Label("Install the \(StableDiffusionBuild.title) engine (Engine in the list) to run this model.", systemImage: "exclamationmark.triangle.fill")
+            if needsCLI, !needsMiniMaxH3Pipeline {
+                Label("Install the \(StableDiffusionBuild.title) engine (Generation Engines in the list) to run this model.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             }
             if let mapping = record.mapping {
+                LabeledContent("Engine", value: mapping.engine == .mlx ? "\(MLXEngineBuild.title) · Built-in" : StableDiffusionBuild.title)
+                if let mlx = mapping.mlx {
+                    LabeledContent("Precision", value: mlx.precisionLabel)
+                }
                 LabeledContent("Engine settings", value: mapping.originDescription)
                 LabeledContent("Accepts", value: mapping.inputs.isEmpty ? "Text prompt only" : (["Text prompt"] + mapping.inputs.map { $0 == .referenceImage ? "Reference picture" : "Start frame" }).joined(separator: ", "))
                 ForEach(MediaOperation.allCases.filter(mapping.operations.contains)) { operation in
@@ -623,7 +831,7 @@ struct InstalledModelDetail: View {
                 }
                 HStack {
                     Button("Run All Checks") { library.check(record.id, MediaOperation.allCases.filter(mapping.operations.contains)) }
-                        .disabled(library.isBusy(record.id) || LocalEngine.cli() == nil)
+                        .disabled(library.isBusy(record.id) || (mapping.requiresCLI && LocalEngine.cli() == nil))
                     if case .checking? = library.activity[record.id] { Button("Cancel Check") { library.cancel(record.id) } }
                     Spacer()
                     if case .agent = mapping.origin { Button("Map Again…") { showingMapper = true } }
@@ -652,6 +860,484 @@ struct InstalledModelDetail: View {
     }
 }
 
+private struct ExternalMLXCompatibility: View {
+    let package: ExternalMLXPackage
+
+    var body: some View {
+        LabeledContent("Generation Runtime", value: "\(package.runtime) · External MLX")
+        if let additionalFiles = package.additionalFiles {
+            Text(additionalFiles).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct ExternalMLXCheckRow: View {
+    let record: LocalModelRecord
+    let result: ExternalMLXCheckResult?
+    @State private var library = LocalModelLibrary.shared
+
+    private func formattedSeconds(_ seconds: Double) -> String {
+        seconds < 1 ? String(format: "%.1f s", seconds) : "\(Int(seconds.rounded())) s"
+    }
+
+    var body: some View {
+        let disabled = library.isBusy(record.id) || library.pendingRemoval.contains(record.id)
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent("Package & weights") {
+                if case .checkingPackage(let message)? = library.activity[record.id],
+                   !message.localizedCaseInsensitiveContains("sample") {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(message).lineLimit(1)
+                    }
+                } else if case .checkingPackage(let message)? = library.activity[record.id],
+                          message.localizedCaseInsensitiveContains("sample") {
+                    Label("Verified", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if let result, result.state == .passed {
+                    Label("Verified", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if let result {
+                    HStack {
+                        Label(result.state == .failed ? "Failed" : "Cancelled", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Button("Retry") { library.checkExternalMLX(record.id) }.disabled(disabled)
+                    }
+                } else {
+                    Button("Run Check") { library.checkExternalMLX(record.id) }.disabled(disabled)
+                }
+            }
+            if let result, result.state == .passed {
+                let shards = "\(result.shardCount) \(result.shardCount == 1 ? "shard" : "shards")"
+                let quant = result.quantizationSummary.map { " · \($0)" } ?? ""
+                let duration = result.seconds.map { " · \(formattedSeconds($0))" } ?? ""
+                Text("Checked \(result.checked.formatted(date: .abbreviated, time: .shortened))\(duration) · \(result.tensorCount.formatted()) tensors across \(shards)\(quant) · revision \(record.ref.shortRevision) · macOS \(result.macOS)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let reason = result?.reason {
+                Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(6)
+            }
+        }
+    }
+}
+
+private struct ExternalMLXRuntimeRow: View {
+    let package: ExternalMLXPackage
+    let runtime: ExternalMLXCheckResult.RuntimeStatus?
+    let onOpenRuntimeSheet: () -> Void
+    @State private var installer = ExternalMLXRuntimeInstaller.shared
+
+    var body: some View {
+        let managed = package.runtimeInstall.map { ExternalMLXRuntimeInstaller.isManagedLocation(runtime?.location, for: $0) } ?? false
+        let working = package.runtimeInstall.map { installer.isWorking(for: $0) } ?? false
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent("Runtime (\(package.runtime))") {
+                HStack(spacing: 8) {
+                    if working, let spec = package.runtimeInstall, case .working(let step) = installer.phase(for: spec) {
+                        ProgressView().controlSize(.small)
+                        Text(step).lineLimit(1).truncationMode(.tail)
+                        Button("Details…") { onOpenRuntimeSheet() }
+                    } else if let runtime {
+                        if runtime.installed {
+                            Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            if package.runtimeInstall != nil {
+                                Button("Manage…") { onOpenRuntimeSheet() }
+                            }
+                        } else {
+                            Label("Not found", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                            if package.runtimeInstall != nil {
+                                Button("Download…", systemImage: "arrow.down.circle") { onOpenRuntimeSheet() }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    } else {
+                        Text("Not checked").foregroundStyle(.secondary)
+                        if package.runtimeInstall != nil {
+                            Button("Download…", systemImage: "arrow.down.circle") { onOpenRuntimeSheet() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+            }
+            if let runtime {
+                if runtime.installed, let location = runtime.location {
+                    Text(managed ? "Managed by LyricStudio · \(location)" : location)
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+                } else if !runtime.installed {
+                    Text("Install \(package.runtime) on this Mac to run generation with these weights.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct ExternalMLXRuntimeSheet: View {
+    let recordID: String
+    let package: ExternalMLXPackage
+    @Environment(\.dismiss) private var dismiss
+    @State private var library = LocalModelLibrary.shared
+    @State private var installer = ExternalMLXRuntimeInstaller.shared
+    @State private var status: ExternalMLXCheckResult.RuntimeStatus?
+    @State private var confirmingRemove = false
+    @State private var showingLog = false
+    @State private var feedback: String?
+
+    var body: some View {
+        NavigationStack {
+            if let spec = package.runtimeInstall {
+                let phase = installer.phase(for: spec)
+                let working = installer.isWorking(for: spec)
+                let managed = ExternalMLXRuntimeInstaller.isManagedLocation(status?.location, for: spec)
+                let installed = status?.installed == true
+                let log = installer.log(for: spec)
+
+                Form {
+                    Section {
+                        LabeledContent("Runtime", value: spec.displayName)
+                        LabeledContent("Source") {
+                            Link(destination: spec.sourceURL) {
+                                HStack(spacing: 5) {
+                                    Text(spec.sourceLabel)
+                                    Image(systemName: "arrow.up.right").font(.caption)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        LabeledContent("License") {
+                            Link(spec.licenseName, destination: spec.licenseURL)
+                        }
+                        LabeledContent("Install method", value: spec.method.label)
+                        LabeledContent("Status") {
+                            if installed {
+                                Label(managed ? "Installed · Managed by LyricStudio" : "Installed on this Mac",
+                                      systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text("Not installed").foregroundStyle(.secondary)
+                            }
+                        }
+                        if installed, let location = status?.location {
+                            LabeledContent("Location") {
+                                Text(location)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.trailing)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    } footer: {
+                        Text(spec.summary)
+                    }
+
+                    Section {
+                        if case .failed(let message) = phase {
+                            Label(message, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
+                        if installed {
+                            HStack {
+                                if let location = status?.location {
+                                    if location.hasSuffix(".app") {
+                                        Button("Open \(spec.displayName)", systemImage: "arrow.up.forward.app") {
+                                            NSWorkspace.shared.open(URL(filePath: location))
+                                        }
+                                    }
+                                    Button("Show in Finder", systemImage: "folder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: location)])
+                                    }
+                                }
+                                Spacer()
+                                if managed {
+                                    Button("Remove Runtime…", systemImage: "trash", role: .destructive) {
+                                        confirmingRemove = true
+                                    }
+                                    .disabled(working)
+                                }
+                            }
+                        } else {
+                            let retry: Bool = {
+                                if case .failed = phase { return true }
+                                return false
+                            }()
+                            Button(retry ? "Retry Download" : "Download & Install \(spec.displayName)",
+                                   systemImage: "arrow.down.circle") {
+                                installer.install(spec) { succeeded in
+                                    status = await library.refreshExternalMLXRuntime(recordID)
+                                    if succeeded {
+                                        feedback = "Installed \(spec.displayName)"
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(working)
+                        }
+                    }
+
+                    if !log.isEmpty {
+                        Section {
+                            DisclosureGroup("Installer Output", isExpanded: $showingLog) {
+                                ScrollView {
+                                    Text(log)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .frame(maxHeight: 140)
+                            }
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(installed ? spec.displayName : "Download \(spec.displayName)")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                            .disabled(working)
+                    }
+                }
+                .overlay {
+                    if case .working(let step) = phase {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text(step)
+                                .font(.headline)
+                                .multilineTextAlignment(.center)
+                            Button("Cancel") { installer.cancel(spec) }
+                        }
+                        .padding(24)
+                        .frame(minWidth: 260)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .shadow(radius: 10)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if let feedback {
+                        Label(feedback, systemImage: "checkmark.circle.fill")
+                            .padding(12)
+                            .background(.regularMaterial, in: Capsule())
+                            .padding()
+                            .task {
+                                try? await Task.sleep(for: .seconds(2.5))
+                                self.feedback = nil
+                            }
+                    }
+                }
+                .interactiveDismissDisabled(working)
+                .confirmationDialog("Remove \(spec.displayName)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
+                    Button("Remove Runtime", role: .destructive) {
+                        installer.removeAsync(spec) { errorMessage in
+                            status = await library.refreshExternalMLXRuntime(recordID)
+                            if errorMessage == nil { feedback = "Removed \(spec.displayName)" }
+                        }
+                    }
+                } message: {
+                    Text("Removes LyricStudio's managed copy of \(spec.displayName). Your downloaded model weights are kept.")
+                }
+                .task(id: installer.installedRevision) {
+                    status = await library.refreshExternalMLXRuntime(recordID)
+                }
+            } else {
+                ContentUnavailableView("No Installer Available", systemImage: "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { dismiss() }
+                        }
+                    }
+            }
+        }
+        .frame(width: 540, height: 460)
+    }
+}
+
+private struct ExternalMLXSampleRow: View {
+    let record: LocalModelRecord
+    let package: ExternalMLXPackage
+    let result: ExternalMLXCheckResult?
+    let runtime: ExternalMLXCheckResult.RuntimeStatus?
+    let onPreview: (ExternalMLXCheckResult.SampleResult) -> Void
+    @State private var library = LocalModelLibrary.shared
+
+    private var title: String {
+        package.sampleKind == .video ? "Sample video" : "Sample image"
+    }
+
+    private func formattedSeconds(_ seconds: Double) -> String {
+        seconds < 1 ? String(format: "%.1f s", seconds) : "\(Int(seconds.rounded())) s"
+    }
+
+    private func summaryLine(_ sample: ExternalMLXCheckResult.SampleResult) -> String {
+        var parts: [String] = []
+        if let width = sample.width, let height = sample.height {
+            parts.append("\(width)×\(height)")
+        }
+        if let frames = sample.frameCount {
+            parts.append("\(frames) \(frames == 1 ? "frame" : "frames")")
+        }
+        if let fps = sample.fps, fps > 0 {
+            parts.append("\(Int(fps.rounded())) fps")
+        }
+        if sample.hasAudio == true {
+            parts.append("audio")
+        }
+        if let seconds = sample.seconds {
+            parts.append(formattedSeconds(seconds))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let disabled = library.isBusy(record.id) || library.pendingRemoval.contains(record.id)
+        let runtimeInstalled = runtime?.installed == true
+        let sample = result?.sample
+        let isRunningSample: Bool = {
+            if case .checkingPackage(let message)? = library.activity[record.id] {
+                return message.localizedCaseInsensitiveContains("sample")
+            }
+            return false
+        }()
+
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent(title) {
+                HStack(spacing: 8) {
+                    if isRunningSample, case .checkingPackage(let message)? = library.activity[record.id] {
+                        ProgressView().controlSize(.small)
+                        Text(message).lineLimit(1).truncationMode(.tail)
+                    } else if let sample, sample.state == .passed {
+                        Label("Passed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        if let path = sample.outputPath, FileManager.default.fileExists(atPath: path) {
+                            Button("Preview…", systemImage: sample.kind == .video ? "play.circle" : "photo") {
+                                onPreview(sample)
+                            }
+                        }
+                    } else if let sample, sample.state == .failed {
+                        Label("Failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Button("Retry") { library.generateExternalMLXSample(record.id) }
+                            .disabled(disabled || !runtimeInstalled)
+                    } else if let sample, sample.state == .skipped {
+                        Text("Skipped").foregroundStyle(.secondary)
+                        if runtimeInstalled {
+                            Button("Generate Sample") { library.generateExternalMLXSample(record.id) }
+                                .disabled(disabled)
+                        }
+                    } else if runtimeInstalled {
+                        Button("Generate Sample") { library.generateExternalMLXSample(record.id) }
+                            .disabled(disabled)
+                    } else {
+                        Text("Requires \(package.runtime)").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let sample, sample.state == .passed {
+                let summary = summaryLine(sample)
+                if !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let reason = sample?.reason {
+                Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(6)
+            } else if !runtimeInstalled {
+                Text("Install \(package.runtime) first, then run check to generate and verify a sample \(package.sampleKind == .video ? "video" : "image").")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct ExternalMLXSamplePreviewItem: Identifiable {
+    let id = UUID()
+    let title: String
+    let sample: ExternalMLXCheckResult.SampleResult
+    let fileURL: URL
+}
+
+private struct ExternalMLXSampleSheet: View {
+    let item: ExternalMLXSamplePreviewItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+
+    private var metadataText: String {
+        var parts: [String] = []
+        if let width = item.sample.width, let height = item.sample.height {
+            parts.append("\(width)×\(height)")
+        }
+        if let frames = item.sample.frameCount {
+            parts.append("\(frames) frames")
+        }
+        if let fps = item.sample.fps, fps > 0 {
+            parts.append("\(Int(fps.rounded())) fps")
+        }
+        if item.sample.hasAudio == true {
+            parts.append("Audio track")
+        }
+        if let seconds = item.sample.seconds {
+            let formatted = seconds < 1 ? String(format: "%.1f s", seconds) : "\(Int(seconds.rounded())) s"
+            parts.append("Generated in \(formatted)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Group {
+                    if item.sample.kind == .video {
+                        if let player {
+                            VideoPlayer(player: player)
+                        } else {
+                            ProgressView("Loading sample video…")
+                        }
+                    } else if let nsImage = NSImage(contentsOf: item.fileURL) {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .scaledToFit()
+                            .padding()
+                    } else {
+                        ContentUnavailableView("Sample Unavailable", systemImage: "exclamationmark.triangle",
+                                               description: Text("The sample file could not be read."))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.08))
+
+                Divider()
+
+                HStack {
+                    if !metadataText.isEmpty {
+                        Text(metadataText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Show in Finder", systemImage: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([item.fileURL])
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("\(item.title) · Sample \(item.sample.kind == .video ? "Video" : "Image")")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if item.sample.kind == .video {
+                    let avPlayer = AVPlayer(url: item.fileURL)
+                    player = avPlayer
+                    avPlayer.play()
+                }
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+        }
+        .frame(width: 640, height: 500)
+    }
+}
+
 private struct MiniMaxH3CompatibilityNotice: View {
     let package: LocalModelRecord?
     let open: (LocalModelRecord) -> Void
@@ -674,6 +1360,9 @@ private struct OperationRow: View {
 
     var body: some View {
         let result = library.readiness(record, operation)
+        let missingCLI = (record.mapping?.requiresCLI ?? true) && LocalEngine.cli() == nil
+        let engineTitle = record.mapping?.engine.title ?? StableDiffusionBuild.title
+        let engineVersion = record.mapping?.engineVersion ?? StableDiffusionBuild.version
         VStack(alignment: .leading, spacing: 4) {
             LabeledContent(operation.title) {
                 if case .checking(let checking, let message)? = library.activity[record.id], checking == operation {
@@ -683,14 +1372,14 @@ private struct OperationRow: View {
                 } else if let result {
                     HStack {
                         Label(result.state == .failed ? "Failed" : "Cancelled", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Button("Retry") { library.check(record.id, [operation]) }.disabled(library.isBusy(record.id))
+                        Button("Retry") { library.check(record.id, [operation]) }.disabled(library.isBusy(record.id) || missingCLI)
                     }
                 } else {
-                    Button("Run Check") { library.check(record.id, [operation]) }.disabled(library.isBusy(record.id) || LocalEngine.cli() == nil)
+                    Button("Run Check") { library.check(record.id, [operation]) }.disabled(library.isBusy(record.id) || missingCLI)
                 }
             }
             if let result, result.state == .ready {
-                Text("Checked \(result.checked.formatted(date: .abbreviated, time: .shortened)) · \(Int(result.seconds ?? 0)) s\(result.peakMemory.map { " · peak \(LocalModelLibrary.size(Int64($0)))" } ?? "") · revision \(record.ref.shortRevision) · \(StableDiffusionBuild.title) \(StableDiffusionBuild.version) · macOS \(result.macOS)")
+                Text("Checked \(result.checked.formatted(date: .abbreviated, time: .shortened)) · \(Int(result.seconds ?? 0)) s\(result.peakMemory.map { " · peak \(LocalModelLibrary.size(Int64($0)))" } ?? "") · revision \(record.ref.shortRevision) · \(engineTitle) \(engineVersion) · macOS \(result.macOS)")
                     .font(.caption).foregroundStyle(.secondary)
             } else if let reason = result?.reason {
                 Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(6)
@@ -754,6 +1443,68 @@ private struct MapModelSheet: View {
 
 // MARK: Engine and built-in models
 
+private struct MLXEngineDetail: View {
+    @State private var status = MLXRuntimeStatus.shared
+    @State private var unloading = false
+    @State private var feedback: String?
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Engine", value: MLXEngineBuild.title)
+                LabeledContent("Version", value: "\(MLXEngineBuild.version) · mlx-swift \(MLXEngineBuild.mlxSwiftVersion)")
+                LabeledContent("Status", value: "Built-in · Ready on Apple Silicon")
+                LabeledContent("Memory Mode", value: status.memoryModeDescription)
+                LabeledContent("Loaded Model", value: status.loadedModelTitle ?? "None")
+                if status.loadedModelTitle != nil, status.activeMemoryBytes > 0 {
+                    LabeledContent("Active Memory", value: LocalModelLibrary.size(Int64(status.activeMemoryBytes)))
+                }
+            } footer: {
+                Text("Apple MLX is built directly into Lyric Studio with no external downloads. Resident weights stay warm between consecutive frames and clips, and automatically unload after 90 seconds of inactivity or on system memory pressure.")
+            }
+            Section {
+                Button("Unload from Memory", systemImage: "memorychip") {
+                    unloading = true
+                    Task {
+                        let outcome = await MLXMediaRuntime.shared.unload()
+                        unloading = false
+                        switch outcome {
+                        case .cleared:
+                            feedback = "Unloaded Apple MLX weights from memory"
+                        case .deferred:
+                            feedback = "Will unload when the current generation finishes"
+                        case .alreadyEmpty:
+                            feedback = "No Apple MLX weights loaded"
+                        }
+                    }
+                }
+                .disabled(status.loadedModelTitle == nil || unloading)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            if unloading {
+                ProgressView("Unloading from memory…")
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let feedback {
+                Label(feedback, systemImage: "checkmark.circle.fill")
+                    .padding(12)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding()
+                    .task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        self.feedback = nil
+                    }
+            }
+        }
+    }
+}
+
 private struct EngineDetail: View {
     @State private var engine = LocalEngine.stableDiffusion
     @State private var confirmingRemove = false
@@ -768,7 +1519,7 @@ private struct EngineDetail: View {
                 LabeledContent("Download size", value: LocalModelLibrary.size(StableDiffusionBuild.archiveBytes))
                 LabeledContent("Status", value: engine.installed ? "Installed · checksum verified" : "Not installed")
             } footer: {
-                Text("A native Metal engine for FLUX image models and Wan video models. It is downloaded separately, pinned to this release and verified by its SHA-256. Changing the engine version runs every model's checks again.")
+                Text("An optional native Metal CLI engine for GGUF checkpoints, Wan video models, and legacy single-file models. It is downloaded separately, pinned to this release and verified by its SHA-256. Changing the engine version runs its models' checks again.")
             }
             Section {
                 switch engine.phase {
@@ -785,9 +1536,10 @@ private struct EngineDetail: View {
             }
         }
         .formStyle(.grouped)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .confirmationDialog("Remove \(StableDiffusionBuild.title)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button("Remove", role: .destructive) { try? engine.remove() }
-        } message: { Text("Downloaded models are kept. Local generation is unavailable until the engine is installed again.") }
+        } message: { Text("Downloaded models are kept. Models that use stable-diffusion.cpp are unavailable until the engine is installed again. Apple MLX models continue working.") }
     }
 }
 
@@ -817,7 +1569,14 @@ struct LipSyncModelDetail: View {
             Section {
                 ForEach(model.files, id: \.self) { file in
                     LabeledContent {
-                        Text(store.verifiedFiles.contains(file) ? "Installed" : LocalModelLibrary.size(file.bytes))
+                        if store.verifiedFiles.contains(file) {
+                            Text("Installed")
+                        } else if store.partialBytes(for: file) > 0 {
+                            Text("\(LocalModelLibrary.size(min(file.bytes, store.partialBytes(for: file)))) of \(LocalModelLibrary.size(file.bytes))")
+                                .monospacedDigit()
+                        } else {
+                            Text(LocalModelLibrary.size(file.bytes))
+                        }
                     } label: {
                         Link(file.title, destination: file.downloadURL)
                     }

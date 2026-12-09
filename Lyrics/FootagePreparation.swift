@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import Foundation
 import ImageIO
+import MLX
 import UniformTypeIdentifiers
 
 struct FootageProgress: Sendable {
@@ -53,46 +54,61 @@ struct FootagePreparation {
             jobs.append(Job(name: name, output: cache.appending(path: "v2-\(model.digest)-\(hash).\(ext)"), target: target,
                             asset: asset, track: track, image: image))
         }
-        let pending = Double(max(1, Set(jobs.map(\.output).filter { !manager.fileExists(atPath: $0.path) }).count))
+        let uncached = jobs.filter { !manager.fileExists(atPath: $0.output.path) }
+        let pending = Double(max(1, Set(uncached.map(\.output)).count))
         var finished = 0.0
+
+        // Ensure upscaler weights are present on disk BEFORE acquiring the shared MLX GPU gate so
+        // network downloads never block diffusion work or evict resident weights prematurely.
+        if !uncached.isEmpty {
+            await progress(FootageProgress(message: "Preparing \(model.title) model…"))
+            let weights = try await model.weights(in: models)
+
+            try await MLXGPUGate.shared.withLock(evictingDiffusion: true) {
+                defer { MLX.Memory.clearCache() }
+                var network: FootageNetwork?
+                for job in uncached {
+                    try Task.checkCancellation()
+                    let name = job.name, output = job.output, target = job.target
+                    guard !manager.fileExists(atPath: output.path) else { continue }
+                    if network == nil {
+                        network = try FootageNetwork(model: model, url: weights)
+                    }
+                    guard let network else { throw MotionVideoError.resource("Could not load the footage model.") }
+                    try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+                    let temporary = cache.appending(path: ".\(UUID().uuidString).\(output.pathExtension)")
+                    defer { try? manager.removeItem(at: temporary) }
+                    let before = finished
+                    await progress(FootageProgress(message: "Enhancing \(name) to \(Int(target.width)) × \(Int(target.height))…",
+                                                   asset: name, fraction: before / pending))
+                    let context = CIContext(options: [.cacheIntermediates: false])
+                    if let track = job.track {
+                        try await Self.movie(asset: job.asset, track: track, target: target, network: network,
+                                             context: context, output: temporary) { percent in
+                            await progress(FootageProgress(message: "Enhancing \(name) · \(percent)%", asset: name, percent: percent,
+                                                           fraction: (before + Double(percent) / 100) / pending))
+                        }
+                    } else if let image = job.image {
+                        let frame = try Self.frame(image, context: context)
+                        let result = try network.render(frame, target: target)
+                        guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil)
+                        else { throw MotionVideoError.rendering("Cannot create an enhanced still.") }
+                        CGImageDestinationAddImage(dest, result, nil)
+                        guard CGImageDestinationFinalize(dest) else { throw MotionVideoError.rendering("Cannot save the enhanced still.") }
+                    }
+                    try Task.checkCancellation()
+                    do { try manager.moveItem(at: temporary, to: output) }
+                    catch CocoaError.fileWriteFileExists { /* Another workspace finished the same asset. */ }
+                    finished += 1
+                }
+                network = nil
+            }
+        }
+
         var paths: [String: String] = [:]
-        var network: FootageNetwork?
         for job in jobs {
             try Task.checkCancellation()
             let name = job.name, output = job.output, target = job.target, movie = job.track != nil
-            if !manager.fileExists(atPath: output.path) {
-                if network == nil {
-                    await progress(FootageProgress(message: "Preparing \(model.title) model…"))
-                    let weights = try await model.weights(in: models)
-                    network = try FootageNetwork(model: model, url: weights)
-                }
-                guard let network else { throw MotionVideoError.resource("Could not load the footage model.") }
-                try manager.createDirectory(at: cache, withIntermediateDirectories: true)
-                let temporary = cache.appending(path: ".\(UUID().uuidString).\(output.pathExtension)")
-                defer { try? manager.removeItem(at: temporary) }
-                let before = finished
-                await progress(FootageProgress(message: "Enhancing \(name) to \(Int(target.width)) × \(Int(target.height))…",
-                                               asset: name, fraction: before / pending))
-                let context = CIContext(options: [.cacheIntermediates: false])
-                if let track = job.track {
-                    try await Self.movie(asset: job.asset, track: track, target: target, network: network,
-                                         context: context, output: temporary) { percent in
-                        await progress(FootageProgress(message: "Enhancing \(name) · \(percent)%", asset: name, percent: percent,
-                                                       fraction: (before + Double(percent) / 100) / pending))
-                    }
-                } else if let image = job.image {
-                    let frame = try Self.frame(image, context: context)
-                    let result = try network.render(frame, target: target)
-                    guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil)
-                    else { throw MotionVideoError.rendering("Cannot create an enhanced still.") }
-                    CGImageDestinationAddImage(dest, result, nil)
-                    guard CGImageDestinationFinalize(dest) else { throw MotionVideoError.rendering("Cannot save the enhanced still.") }
-                }
-                try Task.checkCancellation()
-                do { try manager.moveItem(at: temporary, to: output) }
-                catch CocoaError.fileWriteFileExists { /* Another workspace finished the same asset. */ }
-                finished += 1
-            }
             var media = output
             if forPreview, !movie {
                 media = cache.appending(path: "preview-1080-v1-" + output.lastPathComponent)

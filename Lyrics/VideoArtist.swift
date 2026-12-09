@@ -105,7 +105,15 @@ struct VideoArtist: Sendable {
         // A local model's engine version and settings are part of it too.
         var engine = ""
         if let local = configuration.localModel {
-            engine = await MainActor.run { StableDiffusionBuild.version + "|" + (LocalModelLibrary.shared.record(local)?.mapping?.fingerprint ?? "") }
+            engine = await MainActor.run {
+                guard let record = LocalModelLibrary.shared.record(local), let mapping = record.mapping else {
+                    return StableDiffusionBuild.version + "|"
+                }
+                if mapping.engine == .mlx {
+                    return "mlx|\(MLXEngineBuild.version)|\(mapping.mlxIdentity(files: record.files))"
+                }
+                return StableDiffusionBuild.version + "|" + mapping.fingerprint
+            }
         }
         let name = Self.layerKey(configuration, engine: engine, opaque: opaque, prompt: prompt, reference: reference) + (opaque ? ".jpg" : ".png")
         let file = cache.appendingPathComponent(name)
@@ -124,7 +132,8 @@ struct VideoArtist: Sendable {
     }
 
     /// Paints every layer of the storyboard, several at a time. Each shot's approved frame is the reference for its layers.
-    func paint(_ board: VideoStoryboard, progress: @escaping @MainActor (Int, Int) -> Void) async throws -> (assets: [String: Data], placed: [String: [VideoStoryboard.Placed]]) {
+    func paint(_ board: VideoStoryboard, excluding retainedImages: Set<String> = [],
+               progress: @escaping @MainActor (Int, Int) -> Void) async throws -> (assets: [String: Data], placed: [String: [VideoStoryboard.Placed]]) {
         struct Job: Sendable {
             let shot: String
             let index: Int
@@ -132,7 +141,7 @@ struct VideoArtist: Sendable {
             let render: @Sendable () async throws -> Layer
         }
         // A singing still supplies its own complete frames.
-        let imageShots = board.imageShots.filter { !board.hasCurrentMouthSync($0) }
+        let imageShots = board.imageShots.filter { !retainedImages.contains($0.id) && !board.hasCurrentMouthSync($0) }
         var finished: [String: [Int: Layer]] = [:]
         var jobs: [Job] = []
         if configuration.provider == .flowcy {
@@ -173,6 +182,7 @@ struct VideoArtist: Sendable {
         }
         var failures: [String] = [], done = 0
         await progress(0, jobs.count)
+        let concurrency = configuration.provider == .local ? 1 : Self.parallel
         await withTaskGroup(of: (Job, Result<Layer, any Error>).self) { group in
             var waiting = jobs.makeIterator()
             func next() {
@@ -186,7 +196,7 @@ struct VideoArtist: Sendable {
                     return (job, .failure(last ?? CancellationError()))
                 }
             }
-            for _ in 0..<Self.parallel { next() }
+            for _ in 0..<concurrency { next() }
             for await (job, result) in group {
                 switch result {
                 case .success(let layer): finished[job.shot, default: [:]][job.index] = layer; done += 1; await progress(done, jobs.count)
@@ -201,7 +211,7 @@ struct VideoArtist: Sendable {
         }
         var assets: [String: Data] = [:], placed: [String: [VideoStoryboard.Placed]] = [:]
         for (number, shot) in board.shots.enumerated() {
-            guard shot.medium == .image else { continue }
+            guard shot.medium == .image, !retainedImages.contains(shot.id) else { continue }
             if let still = board.singingStill(shot, index: number) {
                 assets.merge(still.assets) { $1 }
                 placed[shot.id] = [still.placed]

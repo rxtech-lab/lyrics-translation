@@ -348,7 +348,7 @@ enum HuggingFaceHub {
         return (value, revision)
     }
 
-    static func search(_ query: String, task: String? = nil, limit: Int = 40) async throws -> [HubSearchResult] {
+    static func search(_ query: String, task: String? = nil, tag: String? = nil, limit: Int = 40) async throws -> [HubSearchResult] {
         var components = URLComponents(url: base.appending(path: "api/models"), resolvingAgainstBaseURL: false)!
         var items = [URLQueryItem(name: "sort", value: "downloads"), URLQueryItem(name: "direction", value: "-1"),
                      URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "full", value: "false")]
@@ -356,6 +356,7 @@ enum HuggingFaceHub {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { items.append(URLQueryItem(name: "search", value: trimmed)) }
         if let task { items.append(URLQueryItem(name: "pipeline_tag", value: task)) }
+        if let tag { items.append(URLQueryItem(name: "filter", value: tag)) }
         components.queryItems = items
         let (data, _) = try await get(components.url!, repo: trimmed)
         guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw HubError.http(0) }
