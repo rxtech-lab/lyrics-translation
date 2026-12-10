@@ -571,6 +571,42 @@ final class StoryboardRenderTests: XCTestCase {
         XCTAssertEqual(workspace.files()["storyboard.ts"], staged)
     }
 
+    @MainActor func testLocalRefinementToolQueuesConversionAndPreservesItsFailureForFinalCheck() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let workspace = VideoWorkspace(root: root, probeFrame: 0)
+        defer {
+            workspace.close()
+            try? FileManager.default.removeItem(at: root)
+        }
+        var board = VideoStoryboard(track: "Original", look: .initial)
+        board.shots = [.init(id: "opening", start: 0, end: 1, title: "Opening", userMedium: .video),
+                       .init(id: "closing", start: 1, end: 2, title: "Closing")]
+        let source = try board.source([:])
+        let script = LyricVideoScript(track: board.track, files: ["storyboard.ts": source], style: "Concert", agent: "Storyboard")
+        try workspace.write(["storyboard.ts": source])
+        try VideoWorkspace.writeAssets([:], to: root)
+        let clip = VideoStoryboard.clipFilename(index: 0)
+        let png = try LocalFrames.syntheticFrame(layout: 0, width: 128, height: 96)
+        try EngineVideo.write(.init(frames: Array(repeating: png, count: 8)), fps: 8, to: workspace.assetURL(named: clip))
+
+        let missing = LocalModelRef(repo: "fixture/missing-model", revision: "fixture", variant: "fixture")
+        workspace.sceneMedia = PreviewSceneMedia(video: script, board: board, videoChoice: .local(missing))
+        workspace.expectedMedia = ["opening": .image, "closing": .video]
+        let context = AgentToolContext(threadID: .init(), workingDirectory: root)
+        let convert = try XCTUnwrap(workspace.tools.first { $0.name == "set_scene_medium" })
+        let opening = await convert.call(["id": "opening", "medium": "image"], context: context)
+        XCTAssertTrue(opening.content.hasPrefix("Queued shot opening"), opening.content)
+        let closing = await convert.call(["id": "closing", "medium": "video"], context: context)
+        XCTAssertTrue(closing.content.hasPrefix("Queued shot closing"), closing.content)
+
+        try await workspace.waitForSceneConversions()
+        XCTAssertFalse(workspace.isConvertingScene)
+        let scenes = try XCTUnwrap(PreviewScenePlan(workspace.files()["storyboard.ts"])).scenes
+        XCTAssertEqual(scenes.map(\.medium), [.image, .image])
+        let failure = await workspace.check()
+        XCTAssertEqual(failure, "Shot closing: fixture/missing-model was deleted. Choose another model.")
+    }
+
     private func ffmpeg(_ arguments: [String]) throws {
         let executable = try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first {
             FileManager.default.isExecutableFile(atPath: $0)
