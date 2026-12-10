@@ -1174,6 +1174,10 @@ struct LyricVideoView: DocumentWorkspaceContent {
                         throw error
                     }
                     if refiningPreview { previewChat.finishDirectorReply() }
+                    if workspace.isConvertingScene {
+                        status = "Finishing scene conversions…"
+                    }
+                    try await workspace.waitForSceneConversions()
                     if case .revise(_, let queuedShots, _, _) = request, queuedShots.isEmpty, previewChat.onlyReviewed,
                        workspace.designEdits.isEmpty, workspace.files() == files, try workspace.assets() == assets {
                         previewChat.endRefinement(reply: reply, succeeded: true)

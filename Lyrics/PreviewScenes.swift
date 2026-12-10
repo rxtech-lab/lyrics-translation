@@ -214,7 +214,9 @@ extension Song {
               let scene = PreviewScene(plan.shots[index]) else { throw ArtworkError("Cannot find shot \(id) in the playing version.") }
         let movement = movement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard scene.medium != medium || (medium == .video && !movement.isEmpty) else { return }
-        var staged = plan.shots[index]
+        let startingShot = plan.shots[index]
+        var staged = startingShot
+        var newAssets: [String: Data] = [:]
         let original = board?.shots.first { $0.id == id }
         let layers = staged["layers"]?.arrayValue ?? []
         if medium == .image {
@@ -222,8 +224,7 @@ extension Song {
             if layers.isEmpty {
                 let (picture, aspect) = try await openingFrame(workspace.assetURL(named: clip))
                 let name = "still-\(UUID().uuidString).jpg"
-                try Task.checkCancellation()
-                try VideoWorkspace.writeAssets([name: picture], to: workspace.root)
+                newAssets[name] = picture
                 staged["layers"] = [["src": .string(name), "role": "background", "motion": "still", "x": 0.5, "y": 0.5,
                                      "height": 1, "aspect": .number(aspect), "edges": ""]]
             }
@@ -246,14 +247,18 @@ extension Song {
             }
             let (name, clip) = try await generateClip(shot, in: context, onPercent: { workspace.onClipProgress?(id, $0) },
                                                       progress: { workspace.onActivity?($0) })
-            try Task.checkCancellation()
-            try VideoWorkspace.writeAssets([name: clip], to: workspace.root)
+            newAssets[name] = clip
             staged["clip"] = .string(name)
             staged["movement"] = .string(shot.movement)
         }
         try Task.checkCancellation()
-        guard workspace.files()["storyboard.ts"] == source else { throw ArtworkError("The shot plan changed during conversion. Read it again before retrying.") }
-        try workspace.write(["storyboard.ts": plan.replacing(index, with: staged)])
+        guard let latest = PreviewScenePlan(workspace.files()["storyboard.ts"]),
+              let latestIndex = latest.shots.firstIndex(where: { $0["id"]?.stringValue == id }),
+              latest.shots[latestIndex] == startingShot else {
+            throw ArtworkError("Shot \(id) changed during conversion. Read it again before retrying.")
+        }
+        try VideoWorkspace.writeAssets(newAssets, to: workspace.root)
+        try workspace.write(["storyboard.ts": latest.replacing(latestIndex, with: staged)])
     }
 
     private func openingFrame(_ url: URL) async throws -> (data: Data, aspect: Double) {

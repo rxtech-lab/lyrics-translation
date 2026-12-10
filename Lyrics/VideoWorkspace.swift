@@ -58,11 +58,53 @@ import RxAgentSDK
     var previewLyrics: PreviewLyrics?
     private var lyricRefreshFailure: String?
     private var conversion: Task<Void, Error>?
-    var isConvertingScene: Bool { conversion != nil }
+    private struct SceneConversion {
+        let id: String
+        let medium: StoryboardMedium
+        let movement: String
+    }
+    private var queuedConversions: [SceneConversion] = []
+    private var conversionQueue: Task<Void, Never>?
+    var isConvertingScene: Bool { conversion != nil || conversionQueue != nil }
     var expectedMedia: [String: StoryboardMedium] = [:]
     private var convertedMedia: [String: StoryboardMedium] = [:]
     private var conversionFailures: [String: String] = [:]
     private var refinementReferences: [String: Data] = [:]
+
+    /// Local generation can outlive the director's individual tool requests.
+    private func enqueueSceneConversion(_ id: String, to medium: StoryboardMedium, movement: String) throws {
+        guard !closed, sceneMedia != nil else { throw ArtworkError("Scene conversion is unavailable.") }
+        if let requested = expectedMedia[id], requested != medium { throw ArtworkError("The user selected \(requested.label) for \(id).") }
+        guard PreviewScenePlan(files()["storyboard.ts"])?.scenes.contains(where: { $0.id == id }) == true else {
+            throw ArtworkError("Cannot find shot \(id) in the playing version.")
+        }
+        if let existing = queuedConversions.first(where: { $0.id == id }) {
+            guard existing.medium == medium, existing.movement == movement else {
+                throw ArtworkError("A different conversion is already queued for shot \(id).")
+            }
+            return
+        }
+        queuedConversions.append(SceneConversion(id: id, medium: medium, movement: movement))
+        guard conversionQueue == nil else { return }
+        conversionQueue = Task {
+            defer {
+                queuedConversions.removeAll()
+                conversionQueue = nil
+            }
+            while let request = queuedConversions.first, !Task.isCancelled {
+                // convertScene records the outcome for the final check, including the underlying model error.
+                try? await convertScene(request.id, to: request.medium, movement: request.movement)
+                queuedConversions.removeFirst()
+            }
+        }
+    }
+
+    func waitForSceneConversions() async throws {
+        if let queue = conversionQueue {
+            await withTaskCancellationHandler { await queue.value } onCancel: { queue.cancel() }
+        }
+        try Task.checkCancellation()
+    }
 
     func convertScene(_ id: String, to medium: StoryboardMedium, movement: String) async throws {
         guard !closed, conversion == nil, let sceneMedia else { throw ArtworkError("Scene conversion is unavailable or already running.") }
@@ -100,6 +142,7 @@ import RxAgentSDK
 
     func close() {
         closed = true
+        conversionQueue?.cancel()
         conversion?.cancel()
         imageTask?.cancel()
         screenshotTask?.cancel()
@@ -316,7 +359,7 @@ import RxAgentSDK
         }
         do {
             if let lyricRefreshFailure { return "Retry refresh_video_lyrics to finish the lyric update. \(lyricRefreshFailure)" }
-            if conversion != nil { return "Wait for the shot conversion to finish." }
+            if isConvertingScene { return "Wait for the shot conversion to finish." }
             if let failure = conversionFailures.first { return "Shot \(failure.key): \(failure.value)" }
             for (id, medium) in expectedMedia where convertedMedia[id] != medium {
                 return "Call set_scene_medium for shot \(id) with medium \(medium.rawValue) before finishing."
@@ -505,9 +548,10 @@ import RxAgentSDK
                 try stageCharacterDesign(edit)
             })
         }
-        if sceneMedia != nil {
+        if let sceneMedia {
+            let videoChoice = sceneMedia.videoChoice
             all.append(.dynamic(name: "set_scene_medium",
-                description: "Switch a staged shot to Image or Video using the selected clip model. To regenerate an existing video shot, pass medium video and the requested movement. Pass the exact shot ID from storyboard.ts.",
+                description: "Switch a staged shot to Image or Video using the selected clip model. To regenerate an existing video shot, pass medium video and the requested movement. Pass the exact shot ID from storyboard.ts. If the app queues a local conversion, finish your other edits and reply. The app will wait for the clip and check the video.",
                 inputSchema: ["type": "object", "properties": [
                     "id": ["type": "string"], "medium": ["type": "string", "enum": ["image", "video"]],
                     "movement": ["type": "string", "description": "Requested on-screen motion when generating a clip."]
@@ -516,7 +560,12 @@ import RxAgentSDK
                         return .error("Provide a shot ID and image or video.")
                     }
                     do {
-                        try await self.convertScene(id, to: medium, movement: args["movement"]?.stringValue ?? "")
+                        let movement = args["movement"]?.stringValue ?? ""
+                        if case .local? = videoChoice {
+                            try await self.enqueueSceneConversion(id, to: medium, movement: movement)
+                            return .text("Queued shot \(id) for conversion to \(medium.label). Finish any other edits and reply. The app will wait for the conversion and check the video. Leave this shot's media fields to the app.")
+                        }
+                        try await self.convertScene(id, to: medium, movement: movement)
                         return .text("Shot \(id) now uses \(medium.label).")
                     } catch { return .error(error.localizedDescription) }
                 })
@@ -657,6 +706,9 @@ import RxAgentSDK
     }
 
     private func checkTool() async -> AgentToolResult {
+        if conversionQueue != nil {
+            return .text("Check deferred while local scene conversions are in progress. Finish your edits and reply. The app will check the rendered video once the clips are ready.")
+        }
         onActivity?("Test-rendering the video")
         if let failure = await check() { return .error("check_video failed:\n\(failure)") }
         guard !sheets.isEmpty else { return .text("OK — the video compiles and renders. Use review_scene to see screenshots.") }
