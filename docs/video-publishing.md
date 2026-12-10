@@ -20,7 +20,7 @@ Renditions target short edges of 360, 720 and 1080 pixels, preserving aspect rat
 
 - The upload endpoint also accepts `{documentId, size, streamID: UUID, filename}`. Allowed filenames are `master.m3u8` or a numeric rendition name followed by `.m3u8` or `.ts`. Keys are scoped to owner/document/streamID. Each response signs one direct PUT with `application/vnd.apple.mpegurl` or `video/mp2t` and the declared size. Original MP4 uploads keep the existing contract.
 - `lyricVideo` now optionally includes `streaming: {id: UUID, files: string[]}` with a master playlist and paired rendition playlists/media (at most seven objects). Publishing verifies every object's existence, type and size. All media upload before publication metadata changes. Existing publications without streaming metadata continue to play MP4.
-- The web player prefers HLS, using Safari's native HLS or hls.js Media Source playback. Fatal streaming errors fall back to the original MP4. Silent streaming video continues following the Apple Music clock.
+- The web player prefers hls.js Media Source playback, then tries native HLS when available. It falls back to the original MP4 if neither HLS path works. Silent streaming video continues following the Apple Music clock.
 
 Storage/CDN requirements: serve correct signed MIME types, support `GET`, `HEAD`, and byte-range requests (`206 Partial Content`); allow cross-origin GET/HEAD from the website and expose `Content-Length`, `Content-Range`, and `Accept-Ranges`. Permit the `Range` request header in CORS. These apply to playlists and rendition objects as well as the original MP4. Unconfigured CORS or range serving will prevent adaptive playback and trigger fallback. No media passes through Next.js.
 
