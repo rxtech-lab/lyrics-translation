@@ -35,23 +35,37 @@ export default function Karaoke({open, onClose, lines, getTime, onSeek, title, a
     const element = videoElement.current;
     if (!present || !videoMode || !element || !video) return;
     setVideoError(false);
+    const {streamingURL, url: mp4URL} = video;
     let hls: Hls | undefined;
-    const fallback = () => {
-      hls?.destroy(); hls = undefined;
-      element.src = video.url;
+    const playMP4 = () => {
+      element.src = mp4URL;
       element.load();
     };
-    if (video.streamingURL && element.canPlayType('application/vnd.apple.mpegurl')) {
-      element.src = video.streamingURL;
-      element.addEventListener('error', fallback, {once: true});
-    } else if (video.streamingURL && Hls.isSupported()) {
-      hls = new Hls();
-      hls.loadSource(video.streamingURL);
-      hls.attachMedia(element);
-      hls.on(Hls.Events.ERROR, (_event, data) => { if (data.fatal) fallback(); });
-    } else element.src = video.url;
+    const playNativeOrMP4 = () => {
+      if (streamingURL && element.canPlayType('application/vnd.apple.mpegurl')) {
+        element.addEventListener('error', playMP4, {once: true});
+        element.src = streamingURL;
+      } else {
+        playMP4();
+      }
+    };
+    // Some browsers advertise native HLS but fail to play byte-range renditions.
+    if (streamingURL && Hls.isSupported()) {
+      const engine = new Hls();
+      hls = engine;
+      engine.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data.fatal || hls !== engine) return;
+        hls = undefined;
+        engine.destroy();
+        playNativeOrMP4();
+      });
+      engine.loadSource(streamingURL);
+      engine.attachMedia(element);
+    } else {
+      playNativeOrMP4();
+    }
     return () => {
-      element.removeEventListener('error', fallback);
+      element.removeEventListener('error', playMP4);
       hls?.destroy();
       element.removeAttribute('src');
       element.load();
