@@ -517,7 +517,9 @@ struct WordTimingEditor: View {
                         .labelsHidden().fixedSize()
                     }
                     Button("Clear Word", systemImage: "eraser", role: .destructive) {
-                        words[selection].start = nil; words[selection].end = nil; commit()
+                        words[selection].start = nil; words[selection].end = nil
+                        words[selection].startSource = nil; words[selection].endSource = nil
+                        commit()
                     }
                     .disabled(!word.isTimed)
                 }
@@ -730,12 +732,20 @@ struct WordTimingEditor: View {
         switch edge {
         case .start:
             word.start = time
-            if let end = word.end, end < time + 0.03 { word.end = time + 0.03 }
-            if word.end == nil { word.end = nextStart(after: selection).map { max(time + 0.03, $0) } ?? time + 0.4 }
+            word.startSource = .manual
+            if let end = word.end, end < time + 0.03 { word.end = time + 0.03; word.endSource = .manual }
+            if word.end == nil {
+                word.end = nextStart(after: selection).map { max(time + 0.03, $0) } ?? time + 0.4
+                word.endSource = .interpolated
+            }
         case .end:
             word.end = time
-            if let start = word.start, start > time - 0.03 { word.start = max(0, time - 0.03) }
-            if word.start == nil { word.start = max(0, time - 0.4) }
+            word.endSource = .manual
+            if let start = word.start, start > time - 0.03 { word.start = max(0, time - 0.03); word.startSource = .manual }
+            if word.start == nil {
+                word.start = max(0, time - 0.4)
+                word.startSource = .interpolated
+            }
         case .both: break
         }
         words[selection] = word
@@ -758,9 +768,11 @@ struct WordTimingEditor: View {
         let word = words[index]
         if index > 0, let oldStart, let newStart = word.start, let previousEnd = words[index - 1].end, abs(previousEnd - oldStart) < 0.02 {
             words[index - 1].end = max((words[index - 1].start ?? 0) + 0.03, newStart)
+            words[index - 1].endSource = .manual
         }
         if index + 1 < words.count, let oldEnd, let newEnd = word.end, let nextStart = words[index + 1].start, abs(nextStart - oldEnd) < 0.02 {
             words[index + 1].start = min((words[index + 1].end ?? .infinity) - 0.03, newEnd)
+            words[index + 1].startSource = .manual
         }
     }
 
@@ -829,18 +841,24 @@ struct WordTimingEditor: View {
                     for (member, span) in drag.group {
                         edited[member].start = span.start + shift
                         edited[member].end = span.end + shift
+                        edited[member].startSource = .manual
+                        edited[member].endSource = .manual
                     }
                 } else {
                     edited[drag.index].start = start
                     edited[drag.index].end = end
+                    if drag.edge == .start { edited[drag.index].startSource = .manual }
+                    if drag.edge == .end { edited[drag.index].endSource = .manual }
                 }
                 if linkEdges {
                     let low = drag.group.keys.min()!, high = drag.group.keys.max()!
                     if let previous = drag.neighbours[low - 1], abs(previous.end - drag.start) < 0.02 {
                         edited[low - 1].end = max(previous.start + 0.03, start)
+                        edited[low - 1].endSource = .manual
                     }
                     if let next = drag.neighbours[high + 1], abs(next.start - drag.end) < 0.02 {
                         edited[high + 1].start = min(next.end - 0.03, end)
+                        edited[high + 1].startSource = .manual
                     }
                 }
                 if edited != words {

@@ -29,7 +29,7 @@ packages:
     url: https://github.com/rxtech-lab/MotionSwift.git
     exactVersion: 1.2.2
   RxAgentSDK:
-    path: ../rxlab/RxAgentSDK
+    path: ../RxAgentSDK
 targets:
   LyricStudio:
     type: application

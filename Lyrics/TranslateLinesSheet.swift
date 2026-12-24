@@ -28,7 +28,9 @@ enum LyricLineRequest: Identifiable {
 struct LyricLineSelectionSheet: View {
     let lines: [LyricLine]
     let request: LyricLineRequest
+    let targetLanguage: String
     private let eligibleIDs: Set<UUID>
+    private let usableTimingIDs: Set<UUID>
     var onSubmit: (Set<UUID>, String, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var picked: Set<UUID>
@@ -39,14 +41,21 @@ struct LyricLineSelectionSheet: View {
     @AppStorage("flowcy.useForSelectedLyrics") private var useFlowcy = false
     @AppStorage("flowcy.model.translation") private var flowcyModel = ""
 
-    init(lines: [LyricLine], request: LyricLineRequest, onSubmit: @escaping (Set<UUID>, String, Bool) -> Void) {
+    init(lines: [LyricLine], request: LyricLineRequest, targetLanguage: String = "", onSubmit: @escaping (Set<UUID>, String, Bool) -> Void) {
         self.lines = lines
         self.request = request
+        self.targetLanguage = targetLanguage
         self.onSubmit = onSubmit
-        eligibleIDs = Set(lines.filter {
+        let eligible = Set(lines.filter {
             !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.map(\.id))
-        _picked = State(initialValue: request.initialSelection.intersection(eligibleIDs))
+        eligibleIDs = eligible
+        usableTimingIDs = TimingRhythmAnalyzer.selectionSummary(for: eligible, in: lines, targetLanguage: targetLanguage).usableLineIDs
+        _picked = State(initialValue: request.initialSelection.intersection(eligible))
+    }
+
+    private var selectedTimedCount: Int {
+        picked.intersection(usableTimingIDs).count
     }
 
     private var hasTranslations: Bool { lines.contains { picked.contains($0.id) && !$0.translated.isEmpty } }
@@ -91,8 +100,15 @@ struct LyricLineSelectionSheet: View {
                                         Text(tag).font(.caption).foregroundStyle(.secondary)
                                     }
                                 } else {
-                                    Text(line.translated.isEmpty ? "Not translated" : line.translated)
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(line.translated.isEmpty ? "Not translated" : line.translated)
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        if usableTimingIDs.contains(line.id) {
+                                            Label("Timed", systemImage: "waveform")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.tint)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -108,6 +124,15 @@ struct LyricLineSelectionSheet: View {
                                 .buttonStyle(.link)
                         }
                         Button("None") { picked = [] }.buttonStyle(.link)
+                    }
+                } footer: {
+                    if !request.isAnalysis, !picked.isEmpty {
+                        Label(
+                            "\(selectedTimedCount) of \(picked.count) selected \(picked.count == 1 ? "line" : "lines") can use original word timing.",
+                            systemImage: "waveform"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                 }
             }

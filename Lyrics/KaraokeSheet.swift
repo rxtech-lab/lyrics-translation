@@ -118,6 +118,7 @@ struct KaraokeView: DocumentWorkspaceContent {
                             appleMusicDuration: song.appleMusic?.duration, playback: playback, musicID: $song.storyboardMusicID) { lines in
                 song.checkpoint("Before detecting \(track.rawValue.lowercased()) timings")
                 for index in song.lines.indices where lines.indices.contains(index) { song.lines[index].setWords(lines[index], track) }
+                if track == .original { song.invalidateStaleTimingReviews() }
                 report("Detected timings applied")
             }
         }
@@ -830,6 +831,7 @@ private struct KaraokeTimingView: View {
                 flush()
                 song.checkpoint("Before clearing \(track.rawValue.lowercased()) timings")
                 for index in song.lines.indices { song.lines[index].setWords(TimedWord.split(song.lines[index].text(track)), track) }
+                if track == .original { song.invalidateStaleTimingReviews() }
                 reloadDraft()
                 holding = nil; timingHistory = []; cursor = firstUntimed(); report("Timings cleared")
             }
@@ -849,6 +851,7 @@ private struct KaraokeTimingView: View {
     func apply(_ lines: [[TimedWord]]) {
         flush()
         for index in song.lines.indices where lines.indices.contains(index) { song.lines[index].setWords(lines[index], track) }
+        if track == .original { song.invalidateStaleTimingReviews() }
         reloadDraft()
         holding = nil; timingHistory = []; cursor = firstUntimed()
     }
@@ -954,6 +957,7 @@ private struct KaraokeTimingView: View {
         }
         dirty = []
         song.lines = lines
+        if draftTrack == .original { song.invalidateStaleTimingReviews() }
     }
 
     func update(_ position: Cursor, _ change: (inout TimedWord) -> Void) {
@@ -975,12 +979,13 @@ private struct KaraokeTimingView: View {
         let time = now
         timingHistory.removeAll { $0 == cursor }
         timingHistory.append(cursor)
-        update(cursor) { $0.start = time; $0.end = nil }
+        update(cursor) { $0.start = time; $0.startSource = .measured; $0.end = nil; $0.endSource = nil }
         if closeGapsWhileRecording, cursor.word > 0 {
             let previous = Cursor(line: cursor.line, word: cursor.word - 1)
             update(previous) { word in
                 if let start = word.start, let end = word.end, start <= end, end < time {
                     word.end = time
+                    word.endSource = .gapClosed
                 }
             }
         }
@@ -990,7 +995,7 @@ private struct KaraokeTimingView: View {
     func release() {
         guard let held = holding else { return }
         let time = now
-        update(held) { $0.end = max($0.start ?? time, time) }
+        update(held) { $0.end = max($0.start ?? time, time); $0.endSource = .measured }
         holding = nil
         // Keep the completed line selected until the user explicitly advances.
         cursor = Cursor(line: held.line, word: held.word + 1)
@@ -1055,7 +1060,7 @@ private struct KaraokeTimingView: View {
         timingHistory.removeAll { $0 == target }
         let word = words(target.line)[target.word]
         let start = word.start ?? word.end
-        update(target) { $0.start = nil; $0.end = nil }
+        update(target) { $0.start = nil; $0.end = nil; $0.startSource = nil; $0.endSource = nil }
         cursor = target
         if let start { playback.seek(to: start - offset - 2) }
         focused = true

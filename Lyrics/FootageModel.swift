@@ -32,6 +32,8 @@ enum FootageModel: String, CaseIterable, Identifiable {
         let destination = directory.appending(path: digest + ".safetensors")
         guard self != .original else { throw MotionVideoError.resource("Choose an upscaling model to download.") }
         if let cached = try? Data(contentsOf: destination), footageDigest(cached) == digest { return destination }
+        let size: Int64 = self == .animation ? 2_490_040 : 4_861_400
+        if try await SharedModelStorage.reuse(sha256: digest, size: size, at: destination) { return destination }
         let (data, response) = try await URLSession.shared.data(from: downloadURL)
         guard (response as? HTTPURLResponse)?.statusCode == 200, footageDigest(data) == digest else {
             throw MotionVideoError.resource("The downloaded \(title) weights could not be verified. Try downloading again in Video settings.")
@@ -42,7 +44,7 @@ enum FootageModel: String, CaseIterable, Identifiable {
         return destination
     }
 
-    static let directory = URL.applicationSupportDirectory.appending(path: "LyricStudio/UpscaleModels")
+    static let directory = SharedModelStorage.directory("Upscale", legacy: URL.applicationSupportDirectory.appending(path: "LyricStudio/UpscaleModels"))
 }
 
 func footageDigest(_ data: Data) -> String {

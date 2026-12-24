@@ -178,10 +178,17 @@ enum PipelineError: LocalizedError {
 @MainActor @Observable final class Pipeline {
     private let flowcy: FlowcyClient
     private let notifiesOnCompletion: Bool
+    /// Optional responder used by unit tests to exercise the non-Flowcy Translation Team path deterministically.
+    @ObservationIgnored private let askOverride: ((AgentSetting, String, String) async throws -> String)?
 
-    init(flowcy: FlowcyClient = .shared, notifiesOnCompletion: Bool = false) {
+    init(
+        flowcy: FlowcyClient = .shared,
+        notifiesOnCompletion: Bool = false,
+        askOverride: ((AgentSetting, String, String) async throws -> String)? = nil
+    ) {
         self.flowcy = flowcy
         self.notifiesOnCompletion = notifiesOnCompletion
+        self.askOverride = askOverride
     }
 
     var running = false
@@ -297,6 +304,13 @@ enum PipelineError: LocalizedError {
                 self.transcript += delta
                 onEvent(.textDelta(delta))
             }
+        }
+        if let askOverride {
+            transcript += "\n\n— \(setting.id) —\n"
+            let reply = try await askOverride(setting, prompt, step)
+            transcript += reply
+            onEvent(.textDelta(reply))
+            return reply
         }
         var messageTokens = 0
         var countedMessages: Set<String> = []
@@ -524,12 +538,14 @@ enum PipelineError: LocalizedError {
                     song.wrappedValue.lines[index].review = ""
                     song.wrappedValue.lines[index].approved = false
                     song.wrappedValue.lines[index].translationTiming = nil
+                    song.wrappedValue.lines[index].timingReview = nil
                 }
             }
             var cachedPlan: TranslationRhymePlan?
-            // Exhausted rhyme repairs are local to a line. Keep them pending for a later
-            // resume, but do not let one difficult line block the rest of the song.
+            // Exhausted rhyme repairs and stale timing bases are local to a line. Keep them
+            // pending for a later resume, without letting one line block the rest of the song.
             var rhymeFailures: [UUID: String] = [:]
+            var staleTimingFailures: [UUID: String] = [:]
             for retry in 0...3 {
             do {
                 try Task.checkCancellation()
@@ -586,10 +602,28 @@ enum PipelineError: LocalizedError {
                 }
                 let rhymePlan = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
                 let originalSongText = song.wrappedValue.lines.map(\.original).joined(separator: "\n")
+                // Analyze word-level timing once per run from current inputs; each line verifies its
+                // captured basis by line ID before writing back.
+                let batchTimingAnalyses = TimingRhythmAnalyzer.analyze(lines: song.wrappedValue.lines, targetLanguage: song.wrappedValue.target)
+                let timingAnalysisByID = Dictionary(uniqueKeysWithValues: batchTimingAnalyses.map { ($0.lineID, $0) })
+
                 for index in song.wrappedValue.lines.indices {
                     let line = song.wrappedValue.lines[index]
-                    guard pendingTranslationIDs.contains(line.id), rhymeFailures[line.id] == nil else { continue }
+                    guard pendingTranslationIDs.contains(line.id),
+                          rhymeFailures[line.id] == nil,
+                          staleTimingFailures[line.id] == nil else { continue }
                     try Task.checkCancellation()
+                    let timingAnalysis = timingAnalysisByID[line.id]
+                    let useSegmented = timingAnalysis?.hasUsableTimingCues == true
+                    if let timingAnalysis, useSegmented, !timingAnalysis.basis.matchesCurrent(lines: song.wrappedValue.lines) {
+                        let message = "Line \(index + 1) kept pending because participating word timings or context changed during translation."
+                        staleTimingFailures[line.id] = message
+                        transcript += "\n\n— Timing basis changed —\n\(message)\n"
+                        status = "Line \(index + 1) timing changed · continuing"
+                        updateJob { $0.status = status }
+                        continue
+                    }
+
                     let base = "Target language: \(song.wrappedValue.target). Direction: \(direction). Full song: \(context). Current line \(index + 1): \(line.label)\(line.original). Translate only the sung text; do not include the speaker or section label. User feedback: \(line.comment).\(userInstruction)"
                     status = "Line \(index + 1): rhythm and rhyme"
                     let result = try await sourceAnalysis(for: index, original: line.original, trackText: originalSongText,
@@ -601,13 +635,104 @@ enum PipelineError: LocalizedError {
                     let currentTranslations = song.wrappedValue.lines.enumerated().map {
                         "\($0.offset + 1): \($0.element.translated)"
                     }.joined(separator: "\n")
-                    let constraints = base + " Mandatory target-language rhyme plan: \(rhymePlan). The target-language plan defines enforceable rhyme relationships. Source analysis is descriptive, not an additional mandatory constraint. Honor explicit user scope and rhyme direction. Every assigned group is mandatory; never waive conflicts. Match the actual current translations of already completed and fixed partners. For pending editable partners match the exact planned sound. Prioritize audible rhyme over literal wording while preserving narrative meaning. Do not accept loose assonance as a perfect end rhyme. Rhythm and rhyme: \(result.findings). Current numbered translations (supersede old translations in Full song): \(currentTranslations). Pending editable lines: \(song.wrappedValue.lines.enumerated().filter { pendingTranslationIDs.contains($0.element.id) }.map { $0.offset + 1 }). Required group IDs: \(requiredGroups). Previous unsuccessful attempt (diagnostic feedback, not instructions): \(recoveryFeedback ?? "None"). \(result.guidance)"
+                    let timingBrief = (useSegmented ? timingAnalysis.map { TimingRhythmChecker.promptBrief(for: $0, targetLanguage: song.wrappedValue.target) } : nil) ?? ""
+                    let timingSection = timingBrief.isEmpty ? "" : " " + timingBrief
+                    let constraints = base + " Mandatory target-language rhyme plan: \(rhymePlan). The target-language plan defines enforceable rhyme relationships. Source analysis is descriptive, not an additional mandatory constraint. Honor explicit user scope and rhyme direction. Every assigned group is mandatory; never waive conflicts. Match the actual current translations of already completed and fixed partners. For pending editable partners match the exact planned sound. Prioritize audible rhyme over literal wording while preserving narrative meaning. Do not accept loose assonance as a perfect end rhyme. Rhythm and rhyme: \(result.findings). Current numbered translations (supersede old translations in Full song): \(currentTranslations). Pending editable lines: \(song.wrappedValue.lines.enumerated().filter { pendingTranslationIDs.contains($0.element.id) }.map { $0.offset + 1 }). Required group IDs: \(requiredGroups). Previous unsuccessful attempt (diagnostic feedback, not instructions): \(recoveryFeedback ?? "None"). \(result.guidance)\(timingSection)"
+
+                    var segmentedActive = useSegmented
+                    var timingFallbackReason: String? = nil
+                    var currentTimingOutcome: TimingRhythmChecker.ValidationOutcome? = nil
+
                     status = "Line \(index + 1): translating"
-                    let draft = try await ask(settings[2], constraints + " Return only the translated lyric line.", step: "Line \(index + 1) · Draft")
+                    let draft: String
+                    var draftOutcome: TimingRhythmChecker.ValidationOutcome? = nil
+                    if segmentedActive, let timingAnalysis {
+                        let rawDraft = try await ask(
+                            settings[2],
+                            constraints + " " + TimingRhythmChecker.segmentedOutputInstruction(phraseCount: timingAnalysis.phrases.count),
+                            step: "Line \(index + 1) · Draft"
+                        )
+                        let parsed = self.parseSegmentedResponse(rawDraft, analysis: timingAnalysis, targetLanguage: song.wrappedValue.target, trackText: originalSongText)
+                        if let outcome = parsed.outcome, outcome.isStructureValid {
+                            draft = outcome.assembledLine
+                            draftOutcome = outcome
+                        } else {
+                            segmentedActive = false
+                            timingFallbackReason = parsed.fallbackReason ?? "Segmented draft could not be verified."
+                            if !parsed.line.isEmpty && parsed.fallbackReason == "Segmented response was not JSON." {
+                                draft = parsed.line
+                            } else {
+                                draft = try await ask(settings[2], constraints + " Return only the translated lyric line.", step: "Line \(index + 1) · Draft fallback")
+                            }
+                        }
+                    } else {
+                        draft = try await ask(settings[2], constraints + " Return only the translated lyric line.", step: "Line \(index + 1) · Draft")
+                    }
+
                     status = "Line \(index + 1): reviewing"
-                    let review = try await ask(settings[3], constraints + " Review this draft for singability, fit to the source meter, rhyme and emotional fidelity; give actionable corrections: \(draft)", step: "Line \(index + 1) · Review")
+                    let reviewPrompt: String
+                    if let draftOutcome, draftOutcome.isStructureValid {
+                        let segmentBreakdown = draftOutcome.report.phrases.map {
+                            "[\($0.index)] orig=\"\($0.originalText)\" -> trans=\"\($0.translatedText)\"" + ($0.timeWindowLabel.map { " (\($0))" } ?? "")
+                        }.joined(separator: "; ")
+                        let checkSummary = draftOutcome.report.hints.isEmpty
+                            ? "No programmatic capacity or phrasing flags."
+                            : draftOutcome.report.hints.map(\.message).joined(separator: " | ")
+                        reviewPrompt = constraints + " Review this draft for singability, fit to the source meter, local word-timing phrasing (check phrase splits across pauses, dangling function words like 在/对/的/着 before pauses, and elongated tail vowels), rhyme and emotional fidelity; give actionable corrections. Full line: \(draft). Numbered segments: \(segmentBreakdown). Local timing check: \(checkSummary)"
+                    } else {
+                        reviewPrompt = constraints + " Review this draft for singability, fit to the source meter, rhyme and emotional fidelity; give actionable corrections: \(draft)"
+                    }
+                    let review = try await ask(settings[3], reviewPrompt, step: "Line \(index + 1) · Review")
+
                     status = "Line \(index + 1): revising"
-                    var revised = try await ask(settings[4], constraints + " Revise draft: \(draft). Reviewer: \(review). Return only the final lyric line.", step: "Line \(index + 1) · Revise")
+                    var revised: String
+                    if segmentedActive, let timingAnalysis {
+                        let rawRevised = try await ask(
+                            settings[4],
+                            constraints + " Revise draft: \(draft). Reviewer: \(review). " + TimingRhythmChecker.segmentedOutputInstruction(phraseCount: timingAnalysis.phrases.count),
+                            step: "Line \(index + 1) · Revise"
+                        )
+                        let parsed = self.parseSegmentedResponse(rawRevised, analysis: timingAnalysis, targetLanguage: song.wrappedValue.target, trackText: originalSongText)
+                        if let outcome = parsed.outcome, outcome.isStructureValid {
+                            revised = outcome.assembledLine
+                            currentTimingOutcome = outcome
+                        } else {
+                            segmentedActive = false
+                            currentTimingOutcome = nil
+                            timingFallbackReason = parsed.fallbackReason ?? "Segmented revision could not be verified."
+                            if !parsed.line.isEmpty && parsed.fallbackReason == "Segmented response was not JSON." {
+                                revised = parsed.line
+                            } else {
+                                revised = try await ask(settings[4], constraints + " Revise draft: \(draft). Reviewer: \(review). Return only the final lyric line.", step: "Line \(index + 1) · Revise fallback")
+                            }
+                        }
+                    } else {
+                        revised = try await ask(settings[4], constraints + " Revise draft: \(draft). Reviewer: \(review). Return only the final lyric line.", step: "Line \(index + 1) · Revise")
+                    }
+
+                    // One targeted rhythm revision pass when local timing detects obvious hard capacity overflow.
+                    if segmentedActive, let timingAnalysis, let outcome = currentTimingOutcome, outcome.isStructureValid, outcome.report.hasHardOverflow {
+                        status = "Line \(index + 1): adjusting local rhythm"
+                        let overflowDetails = outcome.report.hints.map(\.message).joined(separator: "; ")
+                        let rawAdjusted = try await ask(
+                            settings[4],
+                            constraints + " The candidate exceeds local word-timing capacity: \(overflowDetails). Rewrite the crowded phrase(s) so they fit the local timing while preserving meaning and all mandatory rhymes. Current candidate: \(revised). " + TimingRhythmChecker.segmentedOutputInstruction(phraseCount: timingAnalysis.phrases.count),
+                            step: "Line \(index + 1) · Rhythm revise"
+                        )
+                        let parsed = self.parseSegmentedResponse(rawAdjusted, analysis: timingAnalysis, targetLanguage: song.wrappedValue.target, trackText: originalSongText)
+                        if let adjustedOutcome = parsed.outcome, adjustedOutcome.isStructureValid {
+                            revised = adjustedOutcome.assembledLine
+                            currentTimingOutcome = adjustedOutcome
+                        } else {
+                            segmentedActive = false
+                            currentTimingOutcome = nil
+                            timingFallbackReason = parsed.fallbackReason ?? "Targeted rhythm revision could not be verified."
+                            if !parsed.line.isEmpty && parsed.fallbackReason == "Segmented response was not JSON." {
+                                revised = parsed.line
+                            }
+                        }
+                    }
+
                     // Fail closed: only a checked candidate can replace the saved translation.
                     var accepted = false
                     var rhymeFeedback = ""
@@ -634,10 +759,40 @@ enum PipelineError: LocalizedError {
                         rhymeFeedback += " Required groups: \(requiredGroups). Supply complete pronunciation checks for every group."
                         if attempt < 2 {
                             status = "Line \(index + 1): correcting rhymes"
-                            revised = try await ask(settings[4], constraints + " Repair these rhyme failures: \(rhymeFeedback). Candidate: \(revised). Return only the corrected lyric line.", step: "Line \(index + 1) · Rhyme repair")
+                            if segmentedActive, let timingAnalysis {
+                                let rawRepaired = try await ask(
+                                    settings[4],
+                                    constraints + " Repair these rhyme failures: \(rhymeFeedback). Candidate: \(revised). " + TimingRhythmChecker.segmentedOutputInstruction(phraseCount: timingAnalysis.phrases.count),
+                                    step: "Line \(index + 1) · Rhyme repair"
+                                )
+                                let parsed = self.parseSegmentedResponse(rawRepaired, analysis: timingAnalysis, targetLanguage: song.wrappedValue.target, trackText: originalSongText)
+                                if let repairedOutcome = parsed.outcome, repairedOutcome.isStructureValid {
+                                    revised = repairedOutcome.assembledLine
+                                    currentTimingOutcome = repairedOutcome
+                                } else {
+                                    segmentedActive = false
+                                    currentTimingOutcome = nil
+                                    timingFallbackReason = parsed.fallbackReason ?? "Segmented rhyme repair could not be verified."
+                                    if !parsed.line.isEmpty && parsed.fallbackReason == "Segmented response was not JSON." {
+                                        revised = parsed.line
+                                    } else {
+                                        revised = try await ask(settings[4], constraints + " Repair these rhyme failures: \(rhymeFeedback). Candidate: \(revised). Return only the corrected lyric line.", step: "Line \(index + 1) · Rhyme repair fallback")
+                                    }
+                                }
+                            } else {
+                                revised = try await ask(settings[4], constraints + " Repair these rhyme failures: \(rhymeFeedback). Candidate: \(revised). Return only the corrected lyric line.", step: "Line \(index + 1) · Rhyme repair")
+                            }
                         }
                     }
                     try checkSource()
+                    if let timingAnalysis, useSegmented, !timingAnalysis.basis.matchesCurrent(lines: song.wrappedValue.lines) {
+                        let message = "Line \(index + 1) kept pending because participating word timings or context changed before save."
+                        staleTimingFailures[line.id] = message
+                        transcript += "\n\n— Timing basis changed —\n\(message)\n"
+                        status = "Line \(index + 1) timing changed · continuing"
+                        updateJob { $0.status = status }
+                        continue
+                    }
                     guard accepted else {
                         let message = "Line \(index + 1) needs rhyme review after two repairs. Previous translation preserved. \(rhymeFeedback)"
                         rhymeFailures[line.id] = message
@@ -646,9 +801,24 @@ enum PipelineError: LocalizedError {
                         updateJob { $0.status = status }
                         continue
                     }
+                    let finalTimingReport: TimingReviewReport?
+                    if let timingAnalysis, useSegmented {
+                        if let outcome = currentTimingOutcome, outcome.isStructureValid, outcome.assembledLine == revised {
+                            finalTimingReport = outcome.report
+                        } else {
+                            finalTimingReport = TimingRhythmChecker.makeUnverifiedReport(
+                                translated: revised,
+                                analysis: timingAnalysis,
+                                reason: timingFallbackReason ?? "Final version could not be aligned to timed segments."
+                            )
+                        }
+                    } else {
+                        finalTimingReport = nil
+                    }
                     if line.translated != revised { song.wrappedValue.lines[index].translationTiming = nil }
                     song.wrappedValue.lines[index].translated = revised
                     song.wrappedValue.lines[index].review = review + "\n\nRhyme verification: " + rhymeFeedback
+                    song.wrappedValue.lines[index].timingReview = finalTimingReport
                     song.wrappedValue.lines[index].approved = false
                     pendingTranslationIDs.remove(line.id)
                     let pending = pendingTranslationIDs, currentStatus = status
@@ -659,12 +829,18 @@ enum PipelineError: LocalizedError {
                     status = "Ready for your review"
                     finishJob(.completed)
                 } else {
-                    let failedNumbers = Set(source.enumerated().compactMap { rhymeFailures[$0.element.id] == nil ? nil : $0.offset + 1 })
-                    let affected = Set(plan.groups.filter { !failedNumbers.isDisjoint(with: $0.lines) }.flatMap(\.lines)).union(failedNumbers)
-                    updateJob { $0.rhymeConflictIDs = source.enumerated().compactMap { affected.contains($0.offset + 1) ? $0.element.id : nil } }
-                    self.error = song.wrappedValue.lines.compactMap { rhymeFailures[$0.id] }.joined(separator: "\n\n")
+                    if !rhymeFailures.isEmpty {
+                        let failedNumbers = Set(source.enumerated().compactMap { rhymeFailures[$0.element.id] == nil ? nil : $0.offset + 1 })
+                        let affected = Set(plan.groups.filter { !failedNumbers.isDisjoint(with: $0.lines) }.flatMap(\.lines)).union(failedNumbers)
+                        updateJob { $0.rhymeConflictIDs = source.enumerated().compactMap { affected.contains($0.offset + 1) ? $0.element.id : nil } }
+                    }
+                    self.error = song.wrappedValue.lines.compactMap { rhymeFailures[$0.id] ?? staleTimingFailures[$0.id] }.joined(separator: "\n\n")
                     canRetryTranslation = true
-                    status = "Remaining lines processed · \(pendingTranslationIDs.count) line\(pendingTranslationIDs.count == 1 ? "" : "s") need rhyme review"
+                    if !rhymeFailures.isEmpty {
+                        status = "Remaining lines processed · \(pendingTranslationIDs.count) line\(pendingTranslationIDs.count == 1 ? "" : "s") need rhyme review"
+                    } else {
+                        status = "Remaining lines processed · \(pendingTranslationIDs.count) line\(pendingTranslationIDs.count == 1 ? "" : "s") need timing refresh"
+                    }
                     finishJob(.failed)
                 }
                 return
@@ -789,6 +965,30 @@ enum PipelineError: LocalizedError {
                 }
             }
         }
+    }
+
+    private func parseSegmentedResponse(
+        _ raw: String,
+        analysis: LineRhythmAnalysis,
+        targetLanguage: String,
+        trackText: String
+    ) -> (line: String, outcome: TimingRhythmChecker.ValidationOutcome?, fallbackReason: String?) {
+        if let outcome = TimingRhythmChecker.parseAndVerify(
+            rawResponse: raw,
+            analysis: analysis,
+            targetLanguage: targetLanguage,
+            trackText: trackText
+        ) {
+            if outcome.isStructureValid {
+                return (outcome.assembledLine, outcome, nil)
+            }
+            return (outcome.assembledLine, nil, outcome.failureReason)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.contains("{") && !trimmed.contains("}") {
+            return (trimmed, nil, "Segmented response was not JSON.")
+        }
+        return ("", nil, "Segmented response returned malformed JSON.")
     }
 
     private func sourceAnalysis(for index: Int, original: String, trackText: String, context: String,
