@@ -103,7 +103,15 @@ struct StudioView: View {
                                 .foregroundStyle(selection.contains(line.id) ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
                         }
                         Text("\(index + 1)  \(line.original)").lineLimit(2)
-                        Text(line.approved ? "Approved" : line.translated.isEmpty ? "Original" : "Awaiting review").font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(line.approved ? "Approved" : line.translated.isEmpty ? "Original" : "Awaiting review")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let timing = line.activeTimingReview(in: document.song.lines), timing.status != .verified {
+                                Label(timing.status == .unverified ? "Timing unverified" : "Audition rhythm", systemImage: "waveform")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                     }.padding(.vertical, 5).tag(line.id)
                 }
             }
@@ -314,6 +322,8 @@ struct StudioView: View {
                         document.song.lines[index].translated = ""
                         document.song.lines[index].review = ""
                         document.song.lines[index].approved = false
+                        document.song.lines[index].translationTiming = nil
+                        document.song.lines[index].timingReview = nil
                     }
                     pipeline.status = "Deleted \(ids.count) translation\(ids.count == 1 ? "" : "s")"
                 }
@@ -345,7 +355,7 @@ struct StudioView: View {
             TranslationTeamSheet(song: $document.song, startsTranslation: team ?? false) { resume in pipeline.start(song: $document.song, resume: resume) }
         }
         .sheet(item: $lineRequest) { request in
-            LyricLineSelectionSheet(lines: document.song.lines, request: request) { ids, instruction, useFlowcy in
+            LyricLineSelectionSheet(lines: document.song.lines, request: request, targetLanguage: document.song.target) { ids, instruction, useFlowcy in
                 switch request {
                 case .analyze: pipeline.analyze(song: $document.song, lines: ids)
                 case .translate: pipeline.start(song: $document.song, lines: ids, instruction: instruction, useFlowcy: useFlowcy)
@@ -453,7 +463,10 @@ struct StudioView: View {
     func saveTranslation(_ id: UUID, translation: String, approve: Bool) {
         guard let index = document.song.lines.firstIndex(where: { $0.id == id }) else { return }
         document.song.checkpoint("Before editing translation of line \(index + 1)")
-        if document.song.lines[index].translated != translation { document.song.lines[index].translationTiming = nil }
+        if document.song.lines[index].translated != translation {
+            document.song.lines[index].translationTiming = nil
+            document.song.lines[index].timingReview = nil
+        }
         document.song.lines[index].translated = translation
         document.song.lines[index].approved = approve && !translation.isEmpty
         pipeline.status = "Translation of line \(index + 1) saved"
@@ -461,6 +474,10 @@ struct StudioView: View {
     func saveReview(approve: Bool) {
         guard let index = document.song.lines.firstIndex(where: { selection.contains($0.id) }) else { return }
         document.song.checkpoint("Before user review")
+        if document.song.lines[index].translated != edited {
+            document.song.lines[index].translationTiming = nil
+            document.song.lines[index].timingReview = nil
+        }
         document.song.lines[index].translated = edited
         document.song.lines[index].comment = comment
         document.song.lines[index].approved = approve

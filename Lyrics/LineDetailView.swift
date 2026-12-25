@@ -38,7 +38,7 @@ struct LineDetailView: View {
                         meterCard
                         rhymeCard
                     }
-                    if !line.review.isEmpty { reviewCard }
+                    if !line.review.isEmpty || activeTimingReview != nil { reviewCard }
                 }
                 .padding(.horizontal, 40).padding(.vertical, 32)
                 .frame(width: min(900, geometry.size.width), alignment: .leading)
@@ -298,12 +298,155 @@ struct LineDetailView: View {
 
     // MARK: Review
 
+    private var activeTimingReview: TimingReviewReport? {
+        line.activeTimingReview(in: lines)
+    }
+
     var reviewCard: some View {
         Card {
-            SectionLabel(title: "Agent review", systemImage: "text.bubble")
-            MarkdownView(text: line.review)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                SectionLabel(title: "Agent review", systemImage: "text.bubble")
+                Spacer()
+                if let timing = activeTimingReview {
+                    let badge: (icon: String, tint: Color) = {
+                        switch timing.status {
+                        case .verified: ("checkmark.circle.fill", .green)
+                        case .auditionRecommended: ("exclamationmark.triangle.fill", .orange)
+                        case .unverified: ("questionmark.circle", .yellow)
+                        }
+                    }()
+                    Pill(text: timing.status.title, systemImage: badge.icon, tint: badge.tint)
+                }
+            }
+            if let timing = activeTimingReview {
+                timingReviewSection(timing)
+                if !line.review.isEmpty { Divider() }
+            }
+            if !line.review.isEmpty {
+                MarkdownView(text: line.review)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timingReviewSection(_ timing: TimingReviewReport) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !timing.phrases.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Original phrasing & pauses")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(timing.phrases.enumerated()), id: \.element.id) { offset, phrase in
+                                if offset > 0 {
+                                    let prevPause = timing.phrases[offset - 1].pauseAfter
+                                    VStack(spacing: 2) {
+                                        Image(systemName: "pause.circle")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if let prevPause {
+                                            Text(String(format: "%.2fs", prevPause))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(verbatim: phrase.originalText)
+                                            .font(.callout.weight(.medium))
+                                        if phrase.pace == .fast {
+                                            Text("Fast")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .foregroundStyle(.orange)
+                                                .background(.orange.opacity(0.14), in: Capsule())
+                                        }
+                                        if phrase.possibleElongatedTail {
+                                            Text("Held tail")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .foregroundStyle(.blue)
+                                                .background(.blue.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    if !phrase.translatedText.isEmpty {
+                                        Text(verbatim: phrase.translatedText)
+                                            .font(.callout)
+                                            .foregroundStyle(.tint)
+                                    }
+                                    if let window = phrase.timeWindowLabel {
+                                        Text(window)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 8)
+                                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                    }
+                }
+            }
+            if !timing.hints.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(timing.hints) { hint in
+                        let tint: Color = hint.isHardOverflow ? .orange : (hint.kind == .timingUnverified ? .yellow : .orange)
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: hint.isHardOverflow ? "exclamationmark.triangle.fill" : "waveform")
+                                .foregroundStyle(tint)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(hint.message)
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 8) {
+                                    if !hint.excerpt.isEmpty {
+                                        Text("“\(hint.excerpt)”")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let window = hint.timeWindowLabel {
+                                        Text(window)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if let music, let start = hint.startTime, let end = hint.endTime, end > start {
+                                Button("Audition", systemImage: "play.circle.fill") {
+                                    startingPlayback = true
+                                    Task { @MainActor in
+                                        defer { startingPlayback = false }
+                                        do {
+                                            try await MusicPlayback.shared.load(music)
+                                            try await MusicPlayback.shared.playRange(start: start, end: end)
+                                        } catch { playbackError = error.localizedDescription }
+                                    }
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .font(.title3)
+                                .disabled(startingPlayback || MusicPlayback.shared.loading)
+                                .help("Audition this phrase in Apple Music")
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            } else {
+                Text(timing.summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

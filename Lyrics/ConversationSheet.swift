@@ -187,6 +187,7 @@ import RxAgentSDK
             song.wrappedValue.lines[edit.index].translated = edit.text
             song.wrappedValue.lines[edit.index].approved = false
             song.wrappedValue.lines[edit.index].translationTiming = nil
+            song.wrappedValue.lines[edit.index].timingReview = nil
             song.wrappedValue.lines[edit.index].review = "Edited by the chat agent" + (reason.isEmpty ? "." : ": \(reason)")
         }
         pipeline.status = edits.count == 1 ? "Chat agent edited line \(list)" : "Chat agent edited \(edits.count) lines"

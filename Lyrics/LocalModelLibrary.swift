@@ -623,6 +623,8 @@ struct ModelFileVerification: Equatable, Sendable {
     var checked: Int64 = 0
     let total: Int64?
 
+    init(total: Int64?) { self.total = total }
+
     init(_ url: URL) {
         total = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
     }
@@ -631,7 +633,7 @@ struct ModelFileVerification: Equatable, Sendable {
 /// Models on this Mac: what is installed, what is downloading, and which operations are ready.
 @MainActor @Observable final class LocalModelLibrary {
     static let shared = LocalModelLibrary()
-    nonisolated static let root = URL.applicationSupportDirectory.appending(path: "LyricStudio/Models")
+    nonisolated static let root = SharedModelStorage.directory("LyricStudio", legacy: URL.applicationSupportDirectory.appending(path: "LyricStudio/Models"))
 
     enum Activity: Equatable {
         case downloading(file: String, received: Int64, total: Int64?, bytesPerSecond: Int64? = nil)
@@ -1070,6 +1072,26 @@ struct ModelFileVerification: Equatable, Sendable {
                 let hasCompletePartial = file.size.map { expected in
                     expected > 0 && manager.fileExists(atPath: partial.path) && existingPartial == expected
                 } ?? false
+                if !hasCompletePartial, file.sha256 != nil {
+                    let check = ModelFileVerification(total: file.size)
+                    blobJobs[blob]?.verification = check
+                    for (id, waiter) in blobJobs[blob]?.waiters ?? [:] {
+                        activity[id] = .verifying(file: waiter.path, check)
+                    }
+                    let reused = try await SharedModelStorage.reuse(sha256: file.sha256, size: file.size, at: destination) { checked in
+                        Task { @MainActor in self.reportBlobVerification(blob, generation: generation, checked: checked) }
+                    }
+                    if reused {
+                        try IntegrityMarker.write(destination, key: file.integrityKey)
+                        try? manager.removeItem(at: partial)
+                        finishBlobJob(blob, .success(()))
+                        return
+                    }
+                    blobJobs[blob]?.verification = nil
+                    for (id, waiter) in blobJobs[blob]?.waiters ?? [:] {
+                        activity[id] = .downloading(file: waiter.path, received: waiter.base + existingPartial, total: waiter.total)
+                    }
+                }
                 if !hasCompletePartial {
                     try await fetcher(url, repo, partial) { written in
                         let time = ContinuousClock.now

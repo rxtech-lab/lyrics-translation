@@ -117,6 +117,12 @@ enum MusicPlaybackError: LocalizedError {
         let ranges = TimedWord.resolve(words).compactMap { $0 }
         guard let start = ranges.map(\.lowerBound).min(),
               let end = ranges.map(\.upperBound).max(), end > start else { return }
+        try await playRange(start: start, end: end)
+    }
+
+    /// Audition a specific original-song time window (e.g. one timed phrase from the review card).
+    func playRange(start: Double, end: Double) async throws {
+        guard end > start else { return }
         pause()
         seek(to: start)
         try await play()

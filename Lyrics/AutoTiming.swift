@@ -294,6 +294,8 @@ enum AutoTiming {
             lastStart = start
             output[position.line][position.word].start = start
             output[position.line][position.word].end = end
+            output[position.line][position.word].startSource = .measured
+            output[position.line][position.word].endSource = .measured
             matched += 1
         }
         let before = output.joined().filter(\.isTimed).count
@@ -329,8 +331,16 @@ enum AutoTiming {
             let ranges = TimedWord.resolve(lines[index])
             for word in lines[index].indices {
                 guard let range = ranges[word] else { continue }
-                lines[index][word].start = range.lowerBound
-                lines[index][word].end = max(range.upperBound, range.lowerBound + 0.05)
+                let resolvedStart = range.lowerBound
+                let resolvedEnd = max(range.upperBound, range.lowerBound + 0.05)
+                if lines[index][word].start == nil || lines[index][word].start != resolvedStart {
+                    lines[index][word].start = resolvedStart
+                    lines[index][word].startSource = .interpolated
+                }
+                if lines[index][word].end == nil || lines[index][word].end != resolvedEnd {
+                    lines[index][word].end = resolvedEnd
+                    lines[index][word].endSource = .interpolated
+                }
             }
         }
         // 2. Walk the song as one sequence and fill each run of untimed words.
@@ -353,11 +363,24 @@ enum AutoTiming {
             guard let previous, let previousStart = lines[previous.line][previous.word].start,
                   let previousEnd = lines[previous.line][previous.word].end,
                   var start = lines[position.line][position.word].start, var end = lines[position.line][position.word].end else { continue }
+            let originalStart = start, originalEnd = end
             if start < previousStart + 0.03 { start = min(previousEnd, previousStart + 0.03) }
-            if previousEnd > start { lines[previous.line][previous.word].end = max(previousStart + 0.03, start) }
+            if previousEnd > start {
+                let adjustedPreviousEnd = max(previousStart + 0.03, start)
+                if adjustedPreviousEnd != previousEnd {
+                    lines[previous.line][previous.word].end = adjustedPreviousEnd
+                    lines[previous.line][previous.word].endSource = .interpolated
+                }
+            }
             end = max(end, start + 0.03)
-            lines[position.line][position.word].start = start
-            lines[position.line][position.word].end = end
+            if start != originalStart {
+                lines[position.line][position.word].start = start
+                lines[position.line][position.word].startSource = .interpolated
+            }
+            if end != originalEnd {
+                lines[position.line][position.word].end = end
+                lines[position.line][position.word].endSource = .interpolated
+            }
         }
         return lines
     }
@@ -377,6 +400,7 @@ enum AutoTiming {
                 let previousStart = lines[left.line][left.word].start ?? leftEnd
                 from = max(previousStart + 0.08, rightStart - natural)
                 lines[left.line][left.word].end = from
+                lines[left.line][left.word].endSource = .interpolated
             }
             distribute(run, from: from, to: rightStart, weight: weight, in: &lines)
             return
@@ -404,6 +428,8 @@ enum AutoTiming {
             let length = (to - from) * weight(position) / total
             lines[position.line][position.word].start = cursor
             lines[position.line][position.word].end = cursor + length
+            lines[position.line][position.word].startSource = .interpolated
+            lines[position.line][position.word].endSource = .interpolated
             cursor += length
         }
     }

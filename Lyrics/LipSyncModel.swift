@@ -75,7 +75,7 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
 /// Downloads, verifies and loads the lip sync models in Application Support.
 @MainActor @Observable final class LipSyncModelStore {
     static let shared = LipSyncModelStore()
-    nonisolated static let directory = URL.applicationSupportDirectory.appending(path: "LyricStudio/LipSyncModels")
+    nonisolated static let directory = SharedModelStorage.directory("LipSync", legacy: URL.applicationSupportDirectory.appending(path: "LyricStudio/LipSyncModels"))
 
     enum Phase: Equatable {
         case idle
@@ -207,7 +207,7 @@ enum LipSyncModelFile: String, CaseIterable, Sendable {
                     }
                     let hasCompleteStaging = FileManager.default.fileExists(atPath: staging.path) && existing == file.bytes
                     phase = .downloading(file: file.title, received: base + min(file.bytes, existing), total: total)
-                    if !hasCompleteStaging {
+                    if !hasCompleteStaging, !(try await SharedModelStorage.reuse(sha256: file.digest, size: file.bytes, at: staging)) {
                         try await fetcher(file.downloadURL, file.repository, staging) { written in
                             Task { @MainActor in
                                 if case .downloading(let title, _, _) = self.phase, title == file.title {

@@ -35,10 +35,18 @@ struct LyricLine: Codable, Identifiable, Hashable {
     var originalTiming: [TimedWord]?
     /// Word-level karaoke timing of the translated text.
     var translationTiming: [TimedWord]?
+    /// Timing-assisted rhythm verification report from the latest translation. Optional so older documents still open.
+    var timingReview: TimingReviewReport? = nil
     /// Display tag such as "Chorus · Hamilton".
     var tag: String? { let parts = [section, speaker].compactMap { $0 }; return parts.isEmpty ? nil : parts.joined(separator: " · ") }
     /// Prompt prefix such as "[Chorus] Hamilton: ".
     var label: String { (section.map { "[\($0)] " } ?? "") + (speaker.map { "\($0): " } ?? "") }
+
+    /// Returns the saved timing review only while the translation and its analyzed timing inputs still match.
+    func activeTimingReview(in lines: [LyricLine]) -> TimingReviewReport? {
+        guard let timingReview, timingReview.isValid(for: self, in: lines) else { return nil }
+        return timingReview
+    }
 
     /// Resolve from the current original so older documents can discard stale syllable estimates.
     func japaneseMeter(trackText: String) -> (count: Int?, morae: [String], beats: String?)? {
@@ -303,11 +311,22 @@ struct Song: Codable {
     }
 
     /// A rename follows every current line assigned to that speaker. Removal unassigns those lines.
+    /// Drops saved timing reviews whose translated text or participating timing inputs no longer match.
+    mutating func invalidateStaleTimingReviews() {
+        let snapshot = lines
+        for index in lines.indices {
+            if let report = lines[index].timingReview, !report.isValid(for: snapshot[index], in: snapshot) {
+                lines[index].timingReview = nil
+            }
+        }
+    }
+
     @discardableResult mutating func replaceSpeaker(_ old: String, with name: String?) -> Bool {
         guard speakers.contains(old), name.map({ canNameSpeaker($0, replacing: old) }) ?? true else { return false }
         checkpoint(name == nil ? "Before removing speaker" : "Before renaming speaker")
         speakerNames = speakers.filter { $0 != old } + [name].compactMap { $0 }
         for index in lines.indices where lines[index].speaker == old { lines[index].speaker = name }
+        invalidateStaleTimingReviews()
         return true
     }
 
@@ -317,6 +336,7 @@ struct Song: Codable {
         checkpoint("Before changing speaker on line \(index + 1)")
         speakerNames = speakers
         lines[index].speaker = speaker
+        invalidateStaleTimingReviews()
         return true
     }
 
@@ -328,6 +348,7 @@ struct Song: Codable {
         checkpoint("Before inserting line")
         lines.insert(line, at: after ? index + 1 : index)
         remapRhymePartners(from: previousIDs)
+        invalidateStaleTimingReviews()
         return line.id
     }
 
@@ -335,6 +356,7 @@ struct Song: Codable {
         let previousIDs = lines.map(\.id)
         lines.removeAll { ids.contains($0.id) }
         remapRhymePartners(from: previousIDs)
+        invalidateStaleTimingReviews()
     }
 
     /// Rhyme links are saved as one-based positions. Follow surviving lines by identity after an edit.
@@ -374,10 +396,12 @@ struct Song: Codable {
         merged.syllables = 0; merged.moraCount = nil; merged.stress = ""; merged.rhymes = []
         merged.originalTiming = parts.allSatisfy { $0.originalTiming != nil } ? parts.flatMap { $0.originalTiming ?? [] } : nil
         merged.translationTiming = !merged.translated.isEmpty && parts.allSatisfy { $0.translationTiming != nil } ? parts.flatMap { $0.translationTiming ?? [] } : nil
+        merged.timingReview = nil
         let previousIDs = lines.map(\.id)
         for index in indices.reversed() { lines.remove(at: index) }
         lines.insert(merged, at: first)
         remapRhymePartners(from: previousIDs, excluding: [merged.id])
+        invalidateStaleTimingReviews()
         return merged.id
     }
     /// Replaces one line with several. Translations are kept only when there is one per new line.
@@ -391,6 +415,7 @@ struct Song: Codable {
         let previousIDs = lines.map(\.id)
         lines.replaceSubrange(index...index, with: pieces)
         remapRhymePartners(from: previousIDs)
+        invalidateStaleTimingReviews()
         return pieces.map(\.id)
     }
 

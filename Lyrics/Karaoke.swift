@@ -3,7 +3,15 @@ import UniformTypeIdentifiers
 import NaturalLanguage
 
 /// One sung word (or CJK character) with the time it starts and stops, in seconds into the recording.
-struct TimedWord: Codable, Hashable {
+struct TimedWord: Codable, Hashable, Sendable {
+    /// How a saved word endpoint was produced. Optional on `TimedWord` so older documents decode as unknown (`nil`).
+    enum EndpointSource: String, Codable, Hashable, Sendable {
+        case measured
+        case manual
+        case interpolated
+        case gapClosed
+    }
+
     var text: String
     /// Whether a space follows the word when the line is written out.
     var space = false
@@ -11,6 +19,10 @@ struct TimedWord: Codable, Hashable {
     var end: Double?
     /// Explicit editor track, saved only when the user groups words onto a track.
     var timingTrack: Int?
+    /// Provenance of `start`; `nil` for legacy timings with unknown origin.
+    var startSource: EndpointSource? = nil
+    /// Provenance of `end`; `nil` for legacy timings with unknown origin.
+    var endSource: EndpointSource? = nil
 }
 
 /// Apple Music catalog song linked to the document.
@@ -167,6 +179,7 @@ extension TimedWord {
                   let next = words[index + 1].start,
                   start <= end, end < next else { continue }
             result[index].end = next
+            result[index].endSource = .gapClosed
         }
         return result
     }
@@ -538,7 +551,12 @@ extension LyricLine {
 
     mutating func setWords(_ words: [TimedWord], _ track: KaraokeTrack) {
         let value = words.contains(where: \.isTimed) ? words : nil
-        if track == .original { originalTiming = value } else { translationTiming = value }
+        if track == .original {
+            if originalTiming != value { timingReview = nil }
+            originalTiming = value
+        } else {
+            translationTiming = value
+        }
     }
 
     /// When the line starts and stops, if any of its words are timed.

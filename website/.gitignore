@@ -1,4 +1,7 @@
 .next/
+.open-next/
+.wrangler/
+/wrangler.jsonc
 node_modules/
 .env*
 !.env.example

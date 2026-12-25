@@ -6,6 +6,12 @@ Next.js App Router, Turso/libSQL and RxAuth OAuth with PKCE. Public translation 
 
 `bun install`, copy `.env.example` to `.env.local`, then `bun run dev`. Local development uses `file:local.db`; tables initialize automatically. Run `bun run build` for production validation.
 
+## Cloudflare previews
+
+Workers Builds runs `bun run build` from `website/` before `npx wrangler preview`. On branches other than `main`, `WORKERS_CI_BRANCH` selects the OpenNext preview build. It copies `cloudflare/wrangler.jsonc` to the build root and leaves preview bindings to the dashboard. To test in a clean checkout, run `WORKERS_CI_BRANCH=preview bun run build` followed by `bunx wrangler deploy --dry-run`.
+
+Production runs OpenNext migration before the Next.js build. Keep the generated root `wrangler.jsonc` out of Git so migration can create its production configuration.
+
 ## Configure production
 
 - Set `SITE_URL` to the deployed HTTPS domain and `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` to a Turso database. File-backed SQLite is for local development only.

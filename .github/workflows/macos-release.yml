@@ -50,9 +50,8 @@ jobs:
           repository: rxtech-lab/RxAgentSDK
           token: ${{ secrets.RELEASE_TOKEN }}
           path: dependencies/RxAgentSDK
-      - name: Configure CI package paths
-        run: |
-          sed -i '' 's|../rxlab/|dependencies/|g' project.yml
+      - name: Use the CI checkout of RxAgentSDK
+        run: sed -i '' 's|\.\./RxAgentSDK$|dependencies/RxAgentSDK|' project.yml
       - name: Validate release configuration
         env:
           SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
@@ -94,7 +93,7 @@ jobs:
           GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           xcodegen generate --spec project.yml
-          xcodebuild -project LyricStudio.xcodeproj -scheme LyricStudio -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" LYRICSTUDIO_PROVISIONING_PROFILE="$LYRICSTUDIO_PROVISIONING_PROFILE" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" archive
+          python3 scripts/ci/xcodebuild.py -project LyricStudio.xcodeproj -scheme LyricStudio -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" LYRICSTUDIO_PROVISIONING_PROFILE="$LYRICSTUDIO_PROVISIONING_PROFILE" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" archive
           bash scripts/ci/sign-sparkle.sh
       - name: Package and notarize
         run: bash scripts/ci/notary.sh
