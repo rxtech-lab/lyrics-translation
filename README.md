@@ -1,6 +1,6 @@
 # Lyric Studio
 
-Native SwiftUI document app for Apple Silicon Macs running macOS 26 or later, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../rxlab/RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
+Native SwiftUI document app for Apple Silicon Macs running macOS 26 or later, using RxAgentSDK. Open `LyricStudio.xcodeproj`, select LyricStudio, and Run. Requires the sibling SDK checkout at `../RxAgentSDK` (Swift 6.3). Regenerate project settings with `xcodegen generate`.
 
 1. Add original lyrics in the Original sheet.
 2. Set the target language and each specialist’s client and model in **Translation Team**. Install ACP clients from **Settings → ACP Clients**. Each installed client has a **Manage…** menu for signing in, signing out, listing models, and uninstalling. Select the client by name in Translation Team, Chat, or Lyric Video. Choose a model it advertises, or keep **Provider default**. **Reload Models** refreshes the list after an account change.
