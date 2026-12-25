@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "sh scripts/build.sh",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "db:migrate": "bun scripts/migrate.ts"
@@ -20,10 +20,12 @@
     "zod": "latest"
   },
   "devDependencies": {
-    "typescript": "latest",
+    "@opennextjs/cloudflare": "1.21.2",
+    "@types/node": "latest",
     "@types/react": "latest",
     "@types/react-dom": "latest",
-    "@types/node": "latest"
+    "typescript": "latest",
+    "wrangler": "4.176.0"
   },
   "packageManager": "bun@1.4.0"
 }
