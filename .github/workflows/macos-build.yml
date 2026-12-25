@@ -34,7 +34,7 @@ jobs:
           # MotionSwift's upstream test fixtures are not needed by the app.
           GIT_LFS_SKIP_SMUDGE: "1"
         run: >-
-          xcodebuild -project LyricStudio.xcodeproj -scheme LyricStudio
+          python3 scripts/ci/xcodebuild.py -project LyricStudio.xcodeproj -scheme LyricStudio
           -configuration Release -destination 'generic/platform=macOS'
           -derivedDataPath build/DerivedData
           CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
